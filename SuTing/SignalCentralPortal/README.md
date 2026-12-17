@@ -1,8 +1,15 @@
 # Signal Central
 
-Run `npm install`, then `npm run dev`. Open http://localhost:5173.
+The API and the React page run in **one Node.js process on one port (3002)**. One command starts everything:
 
-Development mode restarts the API when its JavaScript files change. If an API process was already running before an update, stop it and start `npm run dev` again; a page reload alone does not update the running API. The production `npm start` process must also be restarted after server changes.
+| Command | Use | Open |
+|---|---|---|
+| `npm run dev` | Development. Page changes hot-reload; the server restarts by itself when server files change. | http://localhost:3002 |
+| `npm start` | Production-like run on a server without the launcher: builds the page, then serves page + API. | http://localhost:3002 |
+| `npm run release -- -Version 1.0.4 -Notes "..."` | Build an auto-update package (`signalcentral-1.0.4.zip`), see AUTO-UPDATE.md. | |
+
+Run `npm install` once first. Set `PORT` to use another port. Under the launcher (auto-update, IIS) the
+launcher starts `server.mjs` itself; see [AUTO-UPDATE.md](AUTO-UPDATE.md).
 
 - The **Admin** button opens `#/admin` in a separate browser tab with a Flow Checking SQL timeout and editable network path name/value pairs.
 - **Monitoring** is the workspace landing page. **Flow Checking** and **Folder monitoring** remain available in the sidebar.
@@ -11,7 +18,7 @@ the application, with no authentication. They can change configuration, test
 connections, and configure SQL queries executed under the API service account.
 Restrict network access to trusted users while this is enabled. To restore the
 host-only boundary, set `TEMPORARY_ALLOW_REMOTE_ADMIN` to `false` in
-`local-access.mjs` and restart both the API and Vite. Host-only access checks the
+`local-access.mjs` and restart the server. Host-only access checks the
 actual socket address, not forwarded headers; a reverse proxy that makes remote
 clients appear local defeats that restriction.
 

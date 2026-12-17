@@ -6,6 +6,9 @@
   Keep this file ASCII-only: Windows PowerShell 5.1 reads BOM-less UTF-8 as ANSI,
   so non-ASCII text (e.g. Chinese) breaks parsing.
 
+  The API and the React client run in one Node process (server.mjs serves dist\),
+  so the launcher starts a single entry and there is nothing else to start.
+
   Package layout (what the launcher expects):
     version.json      {"version":"1.0.3","entry":"server.mjs",...}
     server.mjs, *.mjs, *.ps1, package.json, package-lock.json
@@ -18,6 +21,10 @@
 .EXAMPLE
   # Generate 3 fake packages for testing
   0..2 | ForEach-Object { .\tools\New-SignalCentralRelease.ps1 -Version "1.0.$_" -Notes "Test package 1.0.$_" }
+
+.EXAMPLE
+  # Same thing from SuTing\SignalCentralPortal
+  npm run release -- -Version 1.0.3 -Notes "Fix overdue tiles"
 #>
 param(
     [Parameter(Mandatory = $true)]

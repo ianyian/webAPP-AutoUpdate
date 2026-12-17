@@ -1,6 +1,7 @@
 import express from 'express';
 import { execFile } from 'node:child_process';
 import { connect as connectSocket } from 'node:net';
+import { createServer as createHttpServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
 import { userInfo } from 'node:os';
@@ -200,7 +201,9 @@ export function createApp({
     (process.env.APP_DATA_DIR && join(process.env.APP_DATA_DIR, 'configuration.json')) ||
     fileURLToPath(new URL('./data/configuration.json', import.meta.url)),
   sqlOperation = runSqlOperation,
-  platform = process.platform
+  platform = process.platform,
+  // false: API only (dev mode mounts Vite instead of the built dist folder).
+  client = true
 } = {}) {
 const app = express();
 const drilldownKey = randomBytes(32);
@@ -790,14 +793,35 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
   }
 });
 
-serveClient(app);
+if (client) serveClient(app);
 return app;
 }
 
-const app = createApp();
+// One process serves both the API and the React page on one port.
+//   node server.mjs        production: serves the built dist\ folder (npm start, launcher)
+//   node server.mjs --dev  development: Vite runs inside this process with hot reload (npm run dev)
+const devMode = process.argv.includes('--dev');
+const app = createApp({ client: !devMode });
 const port = process.env.PORT || 3002;
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  app.listen(port, () => console.log(`Signal Central API listening on port ${port}`));
+  const server = createHttpServer(app);
+  if (devMode) {
+    // Vite is a dev dependency; it is not in release packages and is only loaded here.
+    const { createServer } = await import('vite');
+    const vite = await createServer({
+      root: dirname(fileURLToPath(import.meta.url)),
+      // Hot reload uses this same port, so dev needs only port 3002.
+      server: { middlewareMode: true, hmr: { server } },
+      appType: 'spa',
+      // Load vite.config.js in memory: the default loader writes a temp file, which
+      // makes 'node --watch' restart the server in a loop.
+      configLoader: 'native'
+    });
+    // Unknown /api URLs get a 404, as in production, instead of Vite's index.html fallback.
+    app.use('/api', (_req, res) => res.status(404).json({ message: 'Not found' }));
+    app.use(vite.middlewares);
+  }
+  server.listen(port, () => console.log(`Signal Central listening on http://localhost:${port}` + (devMode ? ' (dev mode, hot reload)' : '')));
 }
 
 export default app;

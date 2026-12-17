@@ -2,11 +2,25 @@
   "version": "0.2.0",
   "configurations": [
     {
+      "name": "Signal Central (dev, one command)",
+      "type": "node",
+      "request": "launch",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": [
+        "run",
+        "dev"
+      ],
+      "cwd": "${workspaceFolder}/SuTing/SignalCentralPortal",
+      "console": "integratedTerminal"
+    },
+    {
       "name": "Signal Central (launcher, auto-update)",
       "type": "node",
       "request": "launch",
       "program": "${workspaceFolder}/launcher/launcher.js",
-      "args": ["config.signalcentral.example.json"],
+      "args": [
+        "config.signalcentral.example.json"
+      ],
       "cwd": "${workspaceFolder}",
       "console": "integratedTerminal"
     },
