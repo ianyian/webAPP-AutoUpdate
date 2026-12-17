@@ -1,0 +1,155 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { newFileSignal } from './monitoring-settings.mjs';
+import { inspectFileSignal } from './file-monitoring.mjs';
+import { createApp } from './server.mjs';
+
+test('Failure messages follow the selected rule instead of unrelated timing rules', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'file-monitoring-selected-rule-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, 'item.json');
+  await writeFile(file, '{}');
+  const created = (await stat(file)).birthtime.getTime();
+  const signal = { ...newFileSignal(), code: 'ITEM', pattern: '*.json', format: 'JSON',
+    frequency: 1, maxWip: 1, overdue: 0, failedWhen: 'Parse error',
+    paths: [{ role: 'WIP / Active', path: root, subfolders: false }] };
+  const result = await inspectFileSignal(signal, 24, created + 120000);
+  assert.equal(result.status, 'OK');
+  assert.deepEqual(result.reasons, []);
+});
+
+test('File monitoring applies time, path, format and error rules without partial success', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'file-monitoring-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const wip = join(root, 'wip');
+  const archive = join(root, 'archive');
+  const errors = join(root, 'error');
+  await Promise.all([wip, archive, errors].map(path => mkdir(path)));
+  await mkdir(join(wip, 'nested'));
+  await writeFile(join(wip, 'nested', 'ITEM-one.json'), '{"valid":true}');
+  await writeFile(join(wip, 'ignored.txt'), 'ignored');
+  const created = (await stat(join(wip, 'nested', 'ITEM-one.json'))).birthtimeMs;
+  const signal = { ...newFileSignal(), code: 'ITEM', pattern: 'item-*.json', format: 'JSON',
+    frequency: 5, maxWip: 3, overdue: 2, failedWhen: 'Parse error',
+    paths: [{ role: 'WIP / Active', path: wip, subfolders: true }, { role: 'Archive', path: archive, subfolders: false }, { role: 'Error', path: errors, subfolders: false }] };
+  let result = await inspectFileSignal(signal, 1, created + 60000);
+  assert.equal(result.status, 'OK');
+  assert.equal(result.count, 1);
+  assert.equal(result.paths[0].files.length, 1);
+  result = await inspectFileSignal(signal, 1, created + 2.5 * 60000);
+  assert.equal(result.status, 'Overdue');
+  result = await inspectFileSignal({ ...signal, failedWhen: 'Stay in WIP too long' }, 1, created + 4 * 60000);
+  assert.equal(result.status, 'Failed');
+  assert.match(result.reasons.join(' '), /WIP/);
+  result = await inspectFileSignal({ ...signal, maxWip: 0 }, 1, created + 6 * 60000);
+  assert.equal(result.status, 'Overdue');
+  assert.doesNotMatch(result.reasons.join(' '), /Expected signal/);
+  result = await inspectFileSignal({ ...signal, maxWip: 0, frequency: 0, overdue: 0 }, 1, created + 2 * 3600000);
+  assert.equal(result.status, 'OK');
+  assert.equal(result.count, 0);
+  await writeFile(join(wip, 'nested', 'ITEM-one.json'), '{invalid');
+  result = await inspectFileSignal(signal, 1, created + 60000);
+  assert.equal(result.status, 'Failed');
+  assert.match(result.reasons.join(' '), /Parse error/);
+  await writeFile(join(wip, 'nested', 'ITEM-one.json'), '{}');
+  await writeFile(join(errors, 'item-error.json'), '{}');
+  result = await inspectFileSignal({ ...signal, failedWhen: 'File lands in Error path' }, 1);
+  assert.equal(result.status, 'Failed');
+  assert.match(result.reasons.join(' '), /Error path/);
+  result = await inspectFileSignal({ ...signal, paths: [{ role: 'WIP / Active', path: join(root, 'missing'), subfolders: false }] }, 1);
+  assert.equal(result.status, 'Unknown');
+  assert.equal(result.count, null);
+  result = await inspectFileSignal({ ...signal, paths: [{ role: 'WIP / Active', path: archive, subfolders: false }] }, 1);
+  assert.equal(result.status, 'Overdue');
+  assert.doesNotMatch(result.reasons.join(' '), /Expected signal/);
+});
+
+test('Each failure rule reports only selected conditions, including any-of', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'file-monitoring-rule-matrix-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const wip = join(root, 'wip');
+  const error = join(root, 'error');
+  await Promise.all([mkdir(wip), mkdir(error)]);
+  const file = join(wip, 'broken.json');
+  await writeFile(file, '{invalid');
+  const created = (await stat(file)).birthtime.getTime();
+  await writeFile(join(error, 'error.json'), '{}');
+  const signal = { ...newFileSignal(), code: 'ITEM', pattern: '*.json', format: 'JSON',
+    frequency: 1, maxWip: 1, overdue: 0,
+    paths: [{ role: 'WIP / Active', path: wip, subfolders: false }, { role: 'Error', path: error, subfolders: false }] };
+  for (const [rule, expected] of [
+    ['File lands in Error path', ['Error path']],
+    ['Stay in WIP too long', ['WIP longer']],
+    ['Parse error', ['Parse error']],
+    ['Any of the above', ['WIP longer', 'Error path', 'Parse error']]
+  ]) {
+    const result = await inspectFileSignal({ ...signal, failedWhen: rule }, 24, created + 120000);
+    assert.equal(result.status, 'Failed', rule);
+    assert.equal(result.reasons.length, expected.length, rule);
+    for (const text of expected) assert.ok(result.reasons.some(reason => reason.includes(text)), `${rule}: ${text}`);
+    assert.doesNotMatch(result.reasons.join(' '), /Expected signal/);
+  }
+  const noWipLimit = await inspectFileSignal({ ...signal, maxWip: 0, failedWhen: 'Stay in WIP too long' }, 24, created + 120000);
+  assert.equal(noWipLimit.status, 'OK');
+  const exact = await inspectFileSignal({ ...signal, failedWhen: 'Stay in WIP too long' }, 24, created + 60000);
+  assert.equal(exact.status, 'OK');
+  const exceeded = await inspectFileSignal({ ...signal, failedWhen: 'Stay in WIP too long' }, 24, created + 60001);
+  assert.equal(exceeded.status, 'Failed');
+});
+
+test('Monitoring API exposes enabled signals and only configured matching files', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'file-monitoring-api-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const wip = join(root, 'wip');
+  await mkdir(wip);
+  await writeFile(join(wip, 'item.txt'), 'searchable content');
+  await writeFile(join(wip, 'other.json'), 'private');
+  const signal = { ...newFileSignal(), code: 'ITEM', pattern: '*.txt', format: 'TXT', frequency: 0, maxWip: 0, overdue: 0, paths: [{ role: 'WIP / Active', path: wip, subfolders: false }] };
+  const config = { connection: { server: 'SQL', database: 'DB', timeout: 30 }, paths: [], flowChecks: [], fileSignals: [signal, { ...signal, code: 'DISABLED', enabled: false }] };
+  const configFile = join(root, 'config.json');
+  await writeFile(configFile, JSON.stringify(config));
+  const server = createApp({ configurationFile: configFile }).listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}/api/monitoring`;
+  assert.deepEqual((await (await fetch(base)).json()).map(item => item.code), ['ITEM']);
+  assert.equal((await fetch(`${base}/ITEM?hours=2`)).status, 400);
+  assert.equal((await fetch(`${base}/DISABLED?hours=24`)).status, 404);
+  const result = await (await fetch(`${base}/ITEM?hours=24`)).json();
+  assert.equal(result.count, 1);
+  assert.equal(result.paths[0].files.length, 1);
+  assert.equal('absolutePath' in result.paths[0].files[0], false);
+  const file = await fetch(`${base}/ITEM/files/${result.paths[0].files[0].id}`);
+  assert.equal(await file.text(), 'searchable content');
+  assert.deepEqual((await (await fetch(`${base}/ITEM/search?q=searchable`)).json()).matches, [result.paths[0].files[0].id]);
+  assert.deepEqual((await (await fetch(`${base}/ITEM/search?q=item`)).json()).matches, [result.paths[0].files[0].id]);
+  assert.deepEqual((await (await fetch(`${base}/ITEM/search?q=private`)).json()).matches, []);
+  const forged = Buffer.from(JSON.stringify([0, 'other.json'])).toString('base64url');
+  assert.equal((await fetch(`${base}/ITEM/files/${forged}`)).status, 404);
+  const traversal = Buffer.from(JSON.stringify([0, '..\\config.json'])).toString('base64url');
+  assert.equal((await fetch(`${base}/ITEM/files/${traversal}`)).status, 404);
+});
+
+test('Parse-error rule validates configured formats', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'file-monitoring-formats-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(root, 'file.txt');
+  const signal = { ...newFileSignal(), code: 'FORMAT', pattern: '*.txt', frequency: 0, maxWip: 0, overdue: 0, failedWhen: 'Parse error', paths: [{ role: 'WIP / Active', path: root, subfolders: false }] };
+  for (const [format, valid, invalid] of [
+    ['XML', '<root><item/></root>', '<root><item></root>'],
+    ['JSON', '{"ok":true}', '{"ok":'],
+    ['CSV', 'a,b\n1,2', '"unfinished'],
+    ['HTML', '<!doctype html><html><head></head><body>ok</body></html>', '<!doctype html><html><body>\u0000</body></html>']
+  ]) {
+    await writeFile(path, valid);
+    assert.equal((await inspectFileSignal({ ...signal, format }, 24)).status, 'OK', `${format} valid`);
+    await writeFile(path, invalid);
+    assert.equal((await inspectFileSignal({ ...signal, format }, 24)).status, 'Failed', `${format} invalid`);
+  }
+  await writeFile(path, 'arbitrary text');
+  assert.equal((await inspectFileSignal({ ...signal, format: 'TXT' }, 24)).status, 'OK');
+});

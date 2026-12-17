@@ -1,0 +1,796 @@
+import express from 'express';
+import { execFile } from 'node:child_process';
+import { connect as connectSocket } from 'node:net';
+import { fileURLToPath } from 'node:url';
+import { dirname, join, resolve } from 'node:path';
+import { userInfo } from 'node:os';
+import { mkdir, opendir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { localAdminBoundary } from './local-access.mjs';
+import { defaultFlowTypeId, defaultFlowTypes, validateFlowTypes } from './flow-types.mjs';
+import { validateConnectionSettings, validateFileSignals, validateSqlSignals } from './monitoring-settings.mjs';
+import { inspectFileSignal, publicMonitoringResult, scanSignalPaths } from './file-monitoring.mjs';
+
+function validateConnection(connection) {
+  if (!connection || typeof connection.server !== 'string' || !connection.server.trim() ||
+      typeof connection.database !== 'string' || !connection.database.trim()) {
+    return 'Server and database are required.';
+  }
+  if (!Number.isInteger(connection.timeout) || connection.timeout < 1 || connection.timeout > 120) {
+    return 'Connection timeout must be between 1 and 120 seconds.';
+  }
+  return null;
+}
+
+function validateConnectionTimeout(connection) {
+  if (!connection || !Number.isInteger(connection.timeout) || connection.timeout < 1 || connection.timeout > 120) {
+    return 'Connection timeout must be between 1 and 120 seconds.';
+  }
+  return null;
+}
+
+function protectSecret(secret, platform) {
+  if (platform !== 'win32') return Promise.reject(new Error('Credential storage requires Windows DPAPI and a Windows-hosted API.'));
+  return new Promise((resolveSecret, rejectSecret) => {
+    const script = "$ErrorActionPreference='Stop'; $value=[Console]::In.ReadToEnd(); ConvertTo-SecureString -String $value -AsPlainText -Force | ConvertFrom-SecureString";
+    const child = execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+      timeout: 10000, maxBuffer: 1024 * 1024, windowsHide: true
+    }, (error, stdout, stderr) => {
+      if (error) rejectSecret(new Error(stderr.trim() || 'Unable to protect a credential with Windows DPAPI.'));
+      else resolveSecret(stdout.trim());
+    });
+    child.stdin.on('error', rejectSecret);
+    child.stdin.end(secret);
+  });
+}
+
+function unprotectSecret(secret, platform) {
+  if (platform !== 'win32') return Promise.reject(new Error('Credential access requires Windows DPAPI and a Windows-hosted API.'));
+  return new Promise((resolveSecret, rejectSecret) => {
+    const script = "$ErrorActionPreference='Stop'; $value=[Console]::In.ReadToEnd(); $secure=ConvertTo-SecureString -String $value; $pointer=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure); try { [Console]::Out.Write([Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer)) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer) }";
+    const child = execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+      timeout: 10000, maxBuffer: 1024 * 1024, windowsHide: true
+    }, (error, stdout, stderr) => {
+      if (error) rejectSecret(new Error(stderr.trim() || 'Unable to read a credential from Windows DPAPI.'));
+      else resolveSecret(stdout);
+    });
+    child.stdin.on('error', rejectSecret);
+    child.stdin.end(secret);
+  });
+}
+
+function publicConnectionSettings(configuration) {
+  const result = { ...configuration };
+  if (Array.isArray(configuration.sqlConnections)) {
+    result.sqlConnections = configuration.sqlConnections.map(({ _secret, ...item }) => ({ ...item, hasSecret: Boolean(_secret) }));
+  }
+  if (Array.isArray(configuration.sftpServers)) {
+    result.sftpServers = configuration.sftpServers.map(({ _secret, ...item }) => ({ ...item, hasSecret: Boolean(_secret) }));
+  }
+  return result;
+}
+
+export function substituteSqlSignalPlaceholders(query, frequency, overdue, hours = 24, now = Date.now()) {
+  return query.replaceAll('{ExpectedFrequencyInMin}', String(frequency))
+    .replaceAll('{OverdueWhenNothingInMin}', String(overdue))
+    .replaceAll('{LastUTCTimeStamp}', new Date(now - hours * 3600000).toISOString());
+}
+
+function migrateSqlSignal(signal) {
+  if (!signal || typeof signal !== 'object' || signal.query !== undefined || typeof signal.procedure !== 'string') return signal;
+  const { procedure, ...rest } = signal;
+  const name = procedure.trim().replaceAll("'", "''").replaceAll('{', "' + NCHAR(123) + N'").replaceAll('}', "' + NCHAR(125) + N'");
+  return { ...rest, query: name ? `DECLARE @__signalProcedure nvarchar(500) = N'${name}';\nEXEC @__signalProcedure @ExpectedFrequencyInMin = {ExpectedFrequencyInMin}, @OverdueWhenNothingInMin = {OverdueWhenNothingInMin};` : '' };
+}
+
+export function firstFlowQueryTable(query) {
+  const tokens = [];
+  const pattern = /--[^\r\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'|\[(?:\]\]|[^\]])*\]|"(?:[^"]|"")*"|[\p{L}_@#$][\p{L}\p{N}_@#$]*|[^\s]/gu;
+  for (const match of query.matchAll(pattern)) {
+    const text = match[0];
+    if (text.startsWith('--') || text.startsWith('/*')) continue;
+    if (text.startsWith("'")) tokens.push({ type: 'literal', text });
+    else if (text.startsWith('[') || text.startsWith('"')) tokens.push({ type: 'identifier', text });
+    else if (/^[\p{L}_@#$]/u.test(text)) tokens.push({ type: 'word', text });
+    else tokens.push({ type: 'punctuation', text });
+  }
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i].type !== 'word' || tokens[i].text.toLowerCase() !== 'from') continue;
+    const parts = [];
+    let j = i + 1;
+    while (j < tokens.length && (tokens[j].type === 'word' || tokens[j].type === 'identifier')) {
+      parts.push(tokens[j].text);
+      j++;
+      if (tokens[j]?.text !== '.') break;
+      if (tokens[j + 1]?.type !== 'word' && tokens[j + 1]?.type !== 'identifier') break;
+      parts.push('.');
+      j++;
+    }
+    if (parts.length && tokens[j]?.text !== '(') return parts.join('');
+  }
+  return null;
+}
+
+function validResultTables(resultSets) {
+  return Array.isArray(resultSets) && resultSets.every(set => set &&
+      Array.isArray(set.columns) && set.columns.every(column => typeof column === 'string') &&
+      Array.isArray(set.rows) && set.rows.every(row => Array.isArray(row) && row.length === set.columns.length &&
+        row.every(cell => cell === null || typeof cell === 'string')));
+}
+
+function validResultSets(result) {
+  return typeof result?.hasRecords === 'boolean' &&
+    validResultTables(result.resultSets) &&
+    result.hasRecords === result.resultSets.some(set => set.rows.length > 0);
+}
+
+function drilldownTable(column) {
+  if (typeof column !== 'string' || column.length <= 2 || !/id$/i.test(column)) return null;
+  const prefixes = /^signalxmlid$/i.test(column) ? ['fbit'] : ['ff', 'lu', 'fbit', 'fs'];
+  const tables = prefixes.map(prefix => `${prefix}${column.slice(0, -2)}`).filter(table => table.length <= 128);
+  return tables.length ? tables : null;
+}
+
+async function flowFileExists(folder, fileName) {
+  if (typeof folder !== 'string' || !folder.trim()) throw new Error('The file check network path is not configured.');
+  if (typeof fileName !== 'string' || !fileName.trim()) throw new Error('The query did not return a file name in the first column.');
+  const name = fileName.trim();
+  if (/[\\/:]/.test(name) || name === '.' || name === '..') throw new Error(`The returned file name "${name}" is not a plain file name.`);
+  const directory = await stat(folder.trim()).catch(error => {
+    throw new Error(`Unable to access network path "${folder.trim()}": ${error.message}`);
+  });
+  if (!directory.isDirectory()) throw new Error(`Network path "${folder.trim()}" is not a folder.`);
+  const filePath = join(folder.trim(), name);
+  try {
+    return { found: (await stat(filePath)).isFile(), filePath };
+  } catch (error) {
+    if (error.code === 'ENOENT') return { found: false, filePath };
+    throw new Error(`Unable to check file "${name}": ${error.message}`);
+  }
+}
+
+async function monitorFolder(path) {
+  try {
+    let fileCount = 0;
+    let earliest = null;
+    const directory = await opendir(path.value);
+    for await (const entry of directory) {
+      if (!entry.isFile()) continue;
+      const file = await stat(join(path.value, entry.name));
+      if (!file.isFile()) throw new Error('A file changed during folder monitoring.');
+      if (!Number.isFinite(file.birthtimeMs)) throw new Error('A file has an invalid creation time.');
+      fileCount++;
+      if (earliest === null || file.birthtimeMs < earliest) earliest = file.birthtimeMs;
+    }
+    return { name: path.name, path: path.value, threshold: path.threshold, fileCount, earliestCreated: earliest === null ? null : new Date(earliest).toISOString(), error: null };
+  } catch (error) {
+    console.error(`Failed to monitor folder "${path.name}":`, error.message);
+    return { name: path.name, path: path.value, threshold: path.threshold, fileCount: null, earliestCreated: null, error: 'Unable to read folder or file details. Check that the path is available and the API account has access.' };
+  }
+}
+
+function runSqlOperation(connection, operation, parameters = {}) {
+  return new Promise((resolveOperation, rejectOperation) => {
+    const child = execFile('powershell.exe', [
+      '-NoProfile', '-NonInteractive',
+      '-File', fileURLToPath(new URL('./sql-server.ps1', import.meta.url))
+    ], { timeout: (connection.timeout * 2 + 10) * 1000, maxBuffer: 64 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
+      if (error) {
+        rejectOperation(new Error(error.killed ? 'SQL Server operation timed out.' : stderr.trim() || error.message));
+      } else {
+        resolveOperation(stdout);
+      }
+    });
+    child.stdin.on('error', rejectOperation);
+    child.stdin.end(JSON.stringify({
+      server: connection.server.trim(),
+      database: connection.database.trim(),
+      timeout: connection.timeout,
+      operation,
+      ...parameters
+    }));
+  });
+}
+
+export function createApp({
+  configurationFile = process.env.SIGNAL_CONFIG_PATH ||
+    fileURLToPath(new URL('./data/configuration.json', import.meta.url)),
+  sqlOperation = runSqlOperation,
+  platform = process.platform
+} = {}) {
+const app = express();
+const drilldownKey = randomBytes(32);
+const drilldownSignature = (index, check, column, value, expires) =>
+  createHmac('sha256', drilldownKey).update(JSON.stringify([index, check, column, value, expires])).digest('base64url');
+const signDrilldownCells = (resultSets, index, check, expires) => resultSets.map(set => {
+  if (!set.columns.some(drilldownTable)) return set;
+  return { ...set, drilldowns: set.rows.map(row => row.map((value, i) =>
+    value !== null && drilldownTable(set.columns[i])
+      ? `${expires}.${drilldownSignature(index, check, set.columns[i], value, expires)}` : null)) };
+});
+app.use(localAdminBoundary);
+app.use(express.json({ limit: '10mb' }));
+app.use((error, _req, res, next) => {
+  if (error.type === 'entity.too.large') {
+    return res.status(413).json({ success: false, message: 'Configuration request exceeds the 10 MiB limit.' });
+  }
+  next(error);
+});
+
+async function readConfiguration() {
+  try {
+    const configuration = JSON.parse(await readFile(configurationFile, 'utf8'));
+    if (configuration.connection) configuration.connection = { timeout: configuration.connection.timeout };
+    if (configuration.fileSignals === undefined) configuration.fileSignals = [];
+    if (configuration.flowChecks === undefined) configuration.flowChecks = [];
+    if (configuration.flowTypes === undefined) configuration.flowTypes = defaultFlowTypes();
+    if (Array.isArray(configuration.sqlSignals)) configuration.sqlSignals = configuration.sqlSignals.map(migrateSqlSignal);
+    if (Array.isArray(configuration.flowChecks)) {
+      configuration.flowChecks = configuration.flowChecks.map(check => check && ({
+        ...check,
+        enabled: check.enabled === undefined ? true : check.enabled,
+        checkFileExists: check.checkFileExists === undefined ? false : check.checkFileExists,
+        filePath: check.filePath === undefined ? '' : check.filePath
+      }));
+    }
+    if (Array.isArray(configuration.paths)) {
+      configuration.paths = configuration.paths.map(path => path && ({
+        ...path, monitoring: path.monitoring === undefined ? true : path.monitoring,
+        signalType: path.signalType === undefined ? 'SFCCOM' : path.signalType,
+        threshold: path.threshold === undefined ? 100 : path.threshold
+      }));
+    }
+    return configuration;
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      return { connection: { timeout: 30 }, paths: [], flowChecks: [], flowTypes:defaultFlowTypes(), fileSignals: [] };
+    }
+    throw error;
+  }
+}
+
+app.get('/api/health', (_req, res) => {
+  res.json({ status: 'ok' });
+});
+
+app.get('/api/admin/runtime-user', (_req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    const { username } = userInfo();
+    if (typeof username !== 'string' || !username.trim()) throw new Error('The operating system returned an empty username.');
+    res.json({ username });
+  } catch (error) {
+    console.error('Unable to determine the API process user:', error.message);
+    res.status(500).json({ message: 'Unable to determine the API process user.' });
+  }
+});
+
+app.post('/api/flow-checking', async (req, res) => {
+  const serialNumber = req.body?.serialNumber;
+  if (typeof serialNumber !== 'string' || !serialNumber.trim()) {
+    return res.status(400).json({ message: 'Enter a Serial Number.' });
+  }
+  try {
+    const { flowChecks, flowTypes, connection } = await readConfiguration();
+    if (!Array.isArray(flowChecks)) throw new Error('Saved flow checks are invalid.');
+    const typeError = validateFlowTypes(flowTypes, flowChecks);
+    if (typeError) throw new Error(typeError);
+    const flowTypeId = req.body.flowTypeId ?? flowTypes[0]?.id;
+    if (typeof flowTypeId !== 'string' || !flowTypes.some(type => type.id === flowTypeId)) {
+      return res.status(400).json({ message:'Select an existing flow type.' });
+    }
+    if (flowChecks.some(check => check && typeof check.enabled !== 'boolean')) throw new Error('Saved flow check enable settings are invalid.');
+    const enabledChecks = flowChecks.map((check, index) => ({ check, index })).filter(entry =>
+      entry.check?.enabled !== false && (entry.check?.flowTypeId ?? defaultFlowTypeId) === flowTypeId);
+    const runCheck = async (check, index) => {
+      const name = typeof check?.name === 'string' ? check.name : 'Invalid flow check';
+      try {
+        if (!check || ['name', 'server', 'database', 'query'].some(field => typeof check[field] !== 'string' || !check[field].trim())) {
+          throw new Error('This flow check has invalid configuration.');
+        }
+        if (platform !== 'win32') throw new Error('Windows hosting is required to execute flow checks.');
+        const timeout = connection?.timeout ?? 30;
+        const settings = { server: check.server, database: check.database, timeout };
+        const validationError = validateConnection(settings);
+        if (validationError) throw new Error(validationError);
+        const fileCheck = check.checkFileExists === true;
+        const result = JSON.parse(await sqlOperation(settings, 'flow', { query: check.query, serialNumber: serialNumber.trim(), includeRows: !fileCheck }));
+        if (typeof result.hasRecords !== 'boolean') throw new Error('SQL Server returned an invalid flow result.');
+        if (!fileCheck) {
+          if (!validResultSets(result)) {
+            throw new Error('SQL Server returned invalid flow result rows.');
+          }
+          const expires = Date.now() + 30 * 60 * 1000;
+          const resultSets = signDrilldownCells(result.resultSets, index, check, expires);
+          const source = firstFlowQueryTable(check.query) || 'the SQL query';
+          return { name, hasRecords: result.hasRecords, error: null, resultSets, source, ...(result.hasRecords ? { checkIndex: index } : {}) };
+        }
+        if (typeof check.filePath !== 'string' || !check.filePath.trim()) throw new Error('The file check network path is not configured.');
+        if (!result.hasRecords) {
+          return { name, hasRecords: false, error: null, source: check.filePath };
+        }
+        const file = await flowFileExists(check.filePath, result.firstValue);
+        return { name, hasRecords: file.found, error: null, ...(file.found ? { filePath: file.filePath } : { source: file.filePath }) };
+      } catch (error) {
+        console.error(`Flow check "${name}" failed:`, error.message);
+        return { name, hasRecords: null, error: error.message };
+      }
+    };
+    const results = new Array(enabledChecks.length);
+    let nextIndex = 0;
+    const runChecks = async () => {
+      while (nextIndex < enabledChecks.length) {
+        const index = nextIndex++;
+        const entry = enabledChecks[index];
+        results[index] = await runCheck(entry.check, entry.index);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(5, enabledChecks.length) }, () => runChecks()));
+    res.set('Cache-Control', 'no-store').json({ serialNumber: serialNumber.trim(), results });
+  } catch (error) {
+    console.error('Unable to run flow checking:', error.message);
+    res.status(500).json({ message: 'Unable to load flow checking configuration.' });
+  }
+});
+
+app.get('/api/flow-types', async (_req, res) => {
+  try {
+    const { flowTypes, flowChecks } = await readConfiguration();
+    const error = validateFlowTypes(flowTypes, flowChecks);
+    if (error) throw new Error(error);
+    res.set('Cache-Control', 'no-store').json(flowTypes);
+  } catch (error) {
+    console.error('Unable to load flow types:', error.message);
+    res.status(500).json({ message:'Unable to load flow types.' });
+  }
+});
+
+app.post('/api/flow-checking/drilldown', async (req, res) => {
+  const { index, column, value, token } = req.body || {};
+  const tables = drilldownTable(column);
+  const match = typeof token === 'string' && /^(\d{13})\.([A-Za-z0-9_-]{43})$/.exec(token);
+  if (!Number.isSafeInteger(index) || index < 0 || !tables || typeof value !== 'string' || !match) {
+    return res.status(400).json({ message: 'Invalid drill-down request.' });
+  }
+  try {
+    const { flowChecks, connection } = await readConfiguration();
+    const check = Array.isArray(flowChecks) ? flowChecks[index] : null;
+    const expires = Number(match[1]);
+    if (!check || !check.enabled || check.checkFileExists || expires < Date.now()) {
+      return res.status(400).json({ message: 'This result has expired or its configuration has changed. Run the search again.' });
+    }
+    const actual = Buffer.from(match[2], 'base64url');
+    const expected = Buffer.from(drilldownSignature(index, check, column, value, expires), 'base64url');
+    if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
+      return res.status(400).json({ message: 'Invalid drill-down request or changed configuration. Run the search again.' });
+    }
+    if (platform !== 'win32') throw new Error('Windows hosting is required to execute flow checks.');
+    const settings = { server: check.server, database: check.database, timeout: connection?.timeout ?? 30 };
+    const validationError = validateConnection(settings);
+    if (validationError) throw new Error(validationError);
+    const errors = [];
+    for (const table of tables) {
+      let output;
+      try {
+        output = await sqlOperation(settings, 'drilldown', { table, value });
+      } catch (error) {
+        console.error(`Flow drill-down lookup in "${table}" failed:`, error.message);
+        errors.push(`${table}: ${error.message}`);
+        continue;
+      }
+      const result = JSON.parse(output);
+      if (!validResultSets(result)) throw new Error('SQL Server returned invalid drill-down result rows.');
+      return res.set('Cache-Control', 'no-store').json({ table, resultSets: signDrilldownCells(result.resultSets, index, check, expires) });
+    }
+    throw new Error(`Unable to retrieve related records. ${errors.join(' | ')}`);
+  } catch (error) {
+    console.error('Flow drill-down failed:', error.message);
+    res.status(500).json({ message: error.message });
+  }
+});
+
+app.post('/api/admin/test-connection', async (req, res) => {
+  const { server, database, timeout = 30 } = req.body || {};
+  const validationError = validateConnection({ server, database, timeout });
+  if (validationError) {
+    return res.status(400).json({ success: false, message: validationError });
+  }
+  if (platform !== 'win32') {
+    return res.status(501).json({ success: false, message: 'Windows authentication requires the API to run on Windows.' });
+  }
+  try {
+    await runSqlOperation({ server, database, timeout }, 'test');
+    res.json({ success: true, message: 'Connection successful.' });
+  } catch (error) {
+    console.error('SQL Server connection test failed:', error.message);
+    res.status(502).json({ success: false, message: error.message });
+  }
+});
+
+app.post('/api/admin/test-sql-connection', async (req, res) => {
+  const { id, server, database, timeout = 30, authentication, username = '' } = req.body || {};
+  let { password = '' } = req.body || {};
+  const validationError = validateConnection({ server, database, timeout });
+  if (validationError) return res.status(400).json({ success: false, message: validationError });
+  if (!['Windows (service account)', 'SQL account'].includes(authentication) ||
+      typeof username !== 'string' || typeof password !== 'string' ||
+      (authentication === 'SQL account' && !username.trim())) {
+    return res.status(400).json({ success: false, message: 'Provide a valid authentication method and its required credentials.' });
+  }
+  if (platform !== 'win32') {
+    return res.status(501).json({ success: false, message: 'SQL Server connection tests require the API to run on Windows.' });
+  }
+  try {
+    if (authentication === 'SQL account' && !password) {
+      const saved = await readConfiguration();
+      const item = saved.sqlConnections.find(connection => connection.id === id);
+      if (!item?._secret) return res.status(400).json({ success: false, message: 'Enter the SQL account password to test this connection.' });
+      password = await unprotectSecret(item._secret, platform);
+    }
+    await sqlOperation({ server, database, timeout }, 'test', { authentication, username, password });
+    res.json({ success: true, message: 'Connection successful.' });
+  } catch (error) {
+    console.error('SQL Server connection test failed:', error.message);
+    res.status(502).json({ success: false, message: error.message });
+  }
+});
+
+app.post('/api/admin/test-sftp-server', async (req, res) => {
+  const { host, port = 22 } = req.body || {};
+  if (typeof host !== 'string' || !host.trim() || host.trim().length > 253 ||
+      !Number.isInteger(port) || port < 1 || port > 65535) {
+    return res.status(400).json({ success: false, message: 'Enter a valid SFTP host and port.' });
+  }
+  const socket = connectSocket({ host: host.trim(), port });
+  const timer = setTimeout(() => socket.destroy(new Error('Connection timed out.')), 5000);
+  socket.once('connect', () => {
+    clearTimeout(timer);
+    socket.destroy();
+    res.json({ success: true, message: 'Host reachable; SSH authentication was not verified.' });
+  });
+  socket.once('error', error => {
+    clearTimeout(timer);
+    res.status(502).json({ success: false, message: `Unable to reach SFTP host: ${error.message}` });
+  });
+});
+
+app.get('/api/admin/configuration', async (_req, res) => {
+  try {
+    res.set('Cache-Control', 'no-store').json(publicConnectionSettings(await readConfiguration()));
+  } catch (error) {
+    console.error('Failed to load configuration:', error.message);
+    res.status(500).json({ success: false, message: 'Unable to load saved configuration.' });
+  }
+});
+
+async function monitoringSignals() {
+  const { fileSignals } = await readConfiguration();
+  const error = validateFileSignals(fileSignals);
+  if (error) throw new Error(error);
+  return fileSignals.filter(signal => signal.enabled);
+}
+
+async function monitoringSqlConfiguration() {
+  const configuration = await readConfiguration();
+  const signals = configuration.sqlSignals === undefined ? [] : configuration.sqlSignals;
+  const connections = configuration.sqlConnections === undefined ? [] : configuration.sqlConnections;
+  const error = validateSqlSignals(signals, connections);
+  if (error) throw new Error(error);
+  return { signals: signals.filter(signal => signal.enabled), connections };
+}
+
+app.get('/api/monitoring', async (_req, res) => {
+  try {
+    const [signals, sql] = await Promise.all([monitoringSignals(), monitoringSqlConfiguration()]);
+    const publicSignal = ({ code, description, group, direction, tileOrder, colour, autoRefresh }) =>
+      ({ code, description, group, direction, tileOrder, colour, autoRefresh });
+    res.set('Cache-Control', 'no-store').json([
+      ...signals.map(publicSignal),
+      ...sql.signals.map(signal => {
+        const { server, database } = sql.connections.find(connection => connection.id === signal.connectionId);
+        return { ...publicSignal(signal), type: 'sql', server, database };
+      })
+    ]);
+  } catch (error) {
+    console.error('Failed to load monitoring signals:', error.message);
+    res.status(500).json({ message: 'Unable to load monitoring signals.' });
+  }
+});
+
+app.get('/api/monitoring-sql/:code', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const hoursText = req.query.hours === undefined ? '24' : req.query.hours;
+  if (typeof hoursText !== 'string' || !['1', '6', '24', '168', '720'].includes(hoursText)) {
+    return res.status(400).json({ message: 'Invalid monitoring time window.' });
+  }
+  const hours = Number(hoursText);
+  try {
+    const { signals, connections } = await monitoringSqlConfiguration();
+    const signal = signals.find(item => item.code === req.params.code);
+    if (!signal) return res.status(404).json({ message: 'SQL Server signal not found.' });
+    if (platform !== 'win32') return res.status(501).json({ message: 'SQL Server monitoring requires the API to run on Windows.' });
+    const connection = connections.find(item => item.id === signal.connectionId);
+    const validation = validateConnectionSettings([connection], []);
+    if (validation) throw new Error(validation);
+    let password = '';
+    if (connection.authentication === 'SQL account') {
+      if (!connection._secret) throw new Error('The saved SQL Server connection has no password.');
+      password = await unprotectSecret(connection._secret, platform);
+    }
+    const output = await sqlOperation(connection, 'monitoring-query', {
+      authentication: connection.authentication, username: connection.username, password,
+      query: substituteSqlSignalPlaceholders(signal.query, signal.frequency, signal.overdue, hours)
+    });
+    const result = JSON.parse(output);
+    if (!validResultTables(result?.resultSets)) throw new Error('The query returned invalid result tables.');
+    const first = result.resultSets[0];
+    const statusColumns = first ? first.columns.flatMap((column, index) => column.toLowerCase() === 'status' ? [index] : []) : [];
+    const messageColumns = first ? first.columns.flatMap((column, index) => column.toLowerCase() === 'errormessage' ? [index] : []) : [];
+    const status = first?.rows[0]?.[statusColumns[0]];
+    const errorMessage = first?.rows[0]?.[messageColumns[0]];
+    if (statusColumns.length !== 1 || messageColumns.length !== 1 ||
+        typeof status !== 'string' || !['OK', 'Failed', 'Overdue', 'Unknown'].includes(status.trim())) {
+      return res.status(502).json({ message: 'The first result table must contain a row with one valid Status and one ErrorMessage column.',
+        resultSets: result.resultSets, checkedAt: new Date().toISOString() });
+    }
+    res.json({ status: status.trim(), errorMessage, resultSets: result.resultSets, checkedAt: new Date().toISOString() });
+  } catch (error) {
+    console.error('SQL Server monitoring failed:', error.message);
+    res.status(502).json({ message: 'Unable to load SQL Server signal. Check the connection and SQL query result.' });
+  }
+});
+
+app.get('/api/monitoring/:code/files/:id', async (req, res) => {
+  try {
+    const signal = (await monitoringSignals()).find(item => item.code === req.params.code);
+    if (!signal) return res.status(404).json({ message: 'Signal not found.' });
+    const paths = await scanSignalPaths(signal);
+    const publicPaths = publicMonitoringResult({ paths }).paths;
+    for (let index = 0; index < paths.length; index++) {
+      const fileIndex = publicPaths[index].files.findIndex(file => file.id === req.params.id);
+      if (fileIndex !== -1) {
+        const content = await readFile(paths[index].files[fileIndex].absolutePath, 'utf8');
+        return res.set('Cache-Control', 'no-store').type('text/plain').send(content);
+      }
+    }
+    if (paths.some(path => path.error)) return res.status(503).json({ message: 'A configured path could not be read.' });
+    return res.status(404).json({ message: 'File not found. Refresh the file list.' });
+  } catch (error) {
+    console.error('Failed to load monitoring file:', error.message);
+    res.status(500).json({ message: 'Unable to read the file.' });
+  }
+});
+
+app.get('/api/monitoring/:code/search', async (req, res) => {
+  const query = typeof req.query.q === 'string' ? req.query.q.trim().toLocaleLowerCase() : '';
+  if (!query) return res.status(400).json({ message: 'A search term is required.' });
+  try {
+    const signal = (await monitoringSignals()).find(item => item.code === req.params.code);
+    if (!signal) return res.status(404).json({ message: 'Signal not found.' });
+    const paths = await scanSignalPaths(signal);
+    if (paths.some(path => path.error)) return res.status(503).json({ message: 'A configured path could not be read.' });
+    const publicPaths = publicMonitoringResult({ paths }).paths;
+    const matches = [];
+    for (let pathIndex = 0; pathIndex < paths.length; pathIndex++) {
+      for (let fileIndex = 0; fileIndex < paths[pathIndex].files.length; fileIndex++) {
+        const file = paths[pathIndex].files[fileIndex];
+        if (file.name.toLocaleLowerCase().includes(query) ||
+            (await readFile(file.absolutePath, 'utf8')).toLocaleLowerCase().includes(query)) {
+          matches.push(publicPaths[pathIndex].files[fileIndex].id);
+        }
+      }
+    }
+    res.set('Cache-Control', 'no-store').json({ matches });
+  } catch (error) {
+    console.error('Failed to search monitoring files:', error.message);
+    res.status(500).json({ message: 'Unable to search the configured files.' });
+  }
+});
+
+app.get('/api/monitoring/:code', async (req, res) => {
+  const hours = Number(req.query.hours);
+  if (![1, 6, 24, 168, 720].includes(hours)) return res.status(400).json({ message: 'Invalid monitoring time window.' });
+  try {
+    const signal = (await monitoringSignals()).find(item => item.code === req.params.code);
+    if (!signal) return res.status(404).json({ message: 'Signal not found.' });
+    const result = await inspectFileSignal(signal, hours);
+    res.set('Cache-Control', 'no-store').json(publicMonitoringResult(result));
+  } catch (error) {
+    console.error('Failed to check monitoring signal:', error.message);
+    res.status(500).json({ message: 'Unable to check this signal.' });
+  }
+});
+
+app.get('/api/folder-monitoring', async (_req, res) => {
+  try {
+    const { paths } = await readConfiguration();
+    if (!Array.isArray(paths) || paths.some(path => !path || typeof path.name !== 'string' || !path.name.trim() ||
+      typeof path.value !== 'string' || !path.value.trim())) {
+      throw new Error('Saved network paths are invalid.');
+    }
+    if (paths.some(path => typeof path.monitoring !== 'boolean')) throw new Error('Saved monitoring settings are invalid.');
+    if (paths.some(path => !Number.isSafeInteger(path.threshold) || path.threshold < 0)) throw new Error('Saved thresholds are invalid.');
+    if (paths.some(path => typeof path.signalType !== 'string')) throw new Error('Saved signal types are invalid.');
+    const folderCheck = Promise.all(paths.filter(path => path.monitoring).map(async path => ({
+      ...await monitorFolder(path), signalType: path.signalType
+    })));
+    const folders = await folderCheck;
+    res.set('Cache-Control', 'no-store').json({ folders });
+  } catch (error) {
+    console.error('Failed to load folder monitoring:', error.message);
+    res.status(500).json({ message: 'Unable to load folder monitoring configuration.' });
+  }
+});
+
+app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/admin/configuration/import'], async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const importing = req.path.endsWith('/import');
+  const exporting = req.path.endsWith('/export');
+  if (importing) {
+    if (req.body?.format !== 'signal-central-configuration' || req.body?.version !== 1 ||
+        !req.body.configuration || typeof req.body.configuration !== 'object') {
+      return res.status(400).json({ success:false, message:'Select a valid Signal Central configuration export (version 1).' });
+    }
+    req.body = req.body.configuration;
+    if (['paths','flowChecks','fileSignals','sqlSignals','sqlConnections','sftpServers'].some(key => !Array.isArray(req.body[key]))) {
+      return res.status(400).json({ success:false, message:'The import must contain all configuration sections.' });
+    }
+  }
+  const { connection, paths, flowChecks = [] } = req.body || {};
+  const validationError = validateConnectionTimeout(connection);
+  if (validationError) {
+    return res.status(400).json({ success: false, message: validationError });
+  }
+  if (!Array.isArray(paths) || paths.some(path =>
+    !path || typeof path.name !== 'string' || !path.name.trim() ||
+    path.name.trim().length > 200 || typeof path.value !== 'string' || !path.value.trim() ||
+    path.value.trim().length > 200 ||
+    (path.monitoring !== undefined && typeof path.monitoring !== 'boolean') ||
+    (path.signalType !== undefined && (typeof path.signalType !== 'string' || path.signalType.trim().length > 200)))) {
+    return res.status(400).json({ success: false, message: 'Each path requires a display name and network path of up to 200 characters, a boolean Monitoring setting, and a SignalType of up to 200 characters.' });
+  }
+  if (paths.some(path => path.threshold !== undefined && (!Number.isSafeInteger(path.threshold) || path.threshold < 0))) {
+    return res.status(400).json({ success: false, message: 'Threshold must be a non-negative safe integer.' });
+  }
+  const names = paths.map(path => path.name.trim().toLowerCase());
+  if (new Set(names).size !== names.length) {
+    return res.status(400).json({ success: false, message: 'Network path display names must be unique.' });
+  }
+  if (!Array.isArray(flowChecks) || flowChecks.some(check => !check ||
+    ['name', 'server', 'database'].some(field => typeof check[field] !== 'string' || !check[field].trim() || check[field].trim().length > 200) ||
+    typeof check.query !== 'string' || !check.query.trim() ||
+    (check.enabled !== undefined && typeof check.enabled !== 'boolean') ||
+    (check.checkFileExists !== undefined && typeof check.checkFileExists !== 'boolean') ||
+    (check.checkFileExists === true && (typeof check.filePath !== 'string' || !check.filePath.trim() || check.filePath.trim().length > 200)))) {
+    return res.status(400).json({ success: false, message: 'Each flow check requires a name, server and database of up to 200 characters, a SQL query, and a boolean Enable setting. When file checking is enabled, enter a network path of up to 200 characters.' });
+  }
+  let savedConfiguration;
+  try { savedConfiguration = await readConfiguration(); }
+  catch (error) {
+    console.error('Failed to load configuration before saving:', error.message);
+    return res.status(500).json({ success: false, message: 'Unable to load saved configuration before saving.' });
+  }
+  const fileSignals = req.body?.fileSignals === undefined ? savedConfiguration.fileSignals : req.body.fileSignals;
+  const signalError = validateFileSignals(fileSignals);
+  if (signalError) return res.status(400).json({ success: false, message: signalError });
+  const sqlConnections = req.body?.sqlConnections === undefined ? (savedConfiguration.sqlConnections || []) : req.body.sqlConnections;
+  const sftpServers = req.body?.sftpServers === undefined ? (savedConfiguration.sftpServers || []) : req.body.sftpServers;
+  const settingsError = validateConnectionSettings(sqlConnections, sftpServers);
+  if (settingsError) return res.status(400).json({ success: false, message: settingsError });
+  const sqlSignals = req.body?.sqlSignals === undefined ? (savedConfiguration.sqlSignals === undefined ? [] : savedConfiguration.sqlSignals) : req.body.sqlSignals;
+  const flowTypes = req.body?.flowTypes === undefined ? (importing ? defaultFlowTypes() : savedConfiguration.flowTypes) : req.body.flowTypes;
+  const flowTypeError = validateFlowTypes(flowTypes, flowChecks);
+  if (flowTypeError) return res.status(400).json({ success:false, message:flowTypeError });
+  const sqlSignalError = validateSqlSignals(sqlSignals, sqlConnections);
+  if (sqlSignalError) return res.status(400).json({ success: false, message: sqlSignalError });
+  const oldSqlSecrets = new Map((savedConfiguration.sqlConnections || []).map(item => [item.id, item._secret]));
+  const oldSftpSecrets = new Map((savedConfiguration.sftpServers || []).map(item => [item.id, item._secret]));
+  const storedSqlConnections = [];
+  const storedSftpServers = [];
+  for (const item of [...sqlConnections, ...sftpServers]) {
+    if (item.protectedSecret !== undefined) {
+      if (typeof item.protectedSecret !== 'string' || !item.protectedSecret || item.protectedSecret.length > 20000) {
+        return res.status(400).json({ success:false, message:'Invalid encrypted connection credential.' });
+      }
+      try { await unprotectSecret(item.protectedSecret, platform); }
+      catch (error) {
+        console.error('Unable to import encrypted credential:', error.message);
+        return res.status(400).json({ success:false, message:`Cannot decrypt the credential for "${item.name}". Import using the same Windows account and machine that created the export.` });
+      }
+    }
+  }
+  try {
+    for (const item of sqlConnections) {
+      let secret;
+      if (item.authentication === 'SQL account') {
+        secret = item.password ? await protectSecret(item.password, platform) : item.protectedSecret || (importing ? undefined : oldSqlSecrets.get(item.id));
+        if (!secret) return res.status(400).json({ success: false, message: `Enter a password for SQL connection "${item.name}".` });
+      }
+      const { password: _password, hasSecret: _hasSecret, protectedSecret: _protectedSecret, _secret: _ignoredSecret, ...settings } = item;
+      storedSqlConnections.push({ ...settings, name: item.name.trim(), server: item.server.trim(), database: item.database.trim(), username: item.username.trim(), _secret: secret });
+    }
+    for (const item of sftpServers) {
+      let secret;
+      if (item.authentication === 'Password' || item.password || item.hasSecret || item.protectedSecret) {
+        secret = item.password ? await protectSecret(item.password, platform) : item.protectedSecret || (importing ? undefined : oldSftpSecrets.get(item.id));
+        if (item.authentication === 'Password' && !secret) return res.status(400).json({ success: false, message: `Enter a password for SFTP server "${item.name}".` });
+      }
+      const { password: _password, hasSecret: _hasSecret, protectedSecret: _protectedSecret, _secret: _ignoredSecret, ...settings } = item;
+      storedSftpServers.push({ ...settings, name: item.name.trim(), host: item.host.trim(), username: item.username.trim(), privateKeyFile: item.privateKeyFile.trim(), _secret: secret });
+    }
+  } catch (error) {
+    console.error('Failed to protect a connection credential:', error.message);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+  const configuration = {
+    connection: { timeout: connection.timeout },
+    flowTypes:flowTypes.map(type => ({ id:type.id, name:type.name.trim(), description:type.description.trim() })),
+    flowChecks: flowChecks.map(check => ({
+      ...(check.flowTypeId !== undefined ? { flowTypeId:check.flowTypeId } : {}),
+      name: check.name.trim(), server: check.server.trim(), database: check.database.trim(), query: check.query,
+      enabled: check.enabled === undefined ? true : check.enabled,
+      checkFileExists: check.checkFileExists === true,
+      filePath: check.checkFileExists === true ? check.filePath.trim() : ''
+    })),
+    fileSignals: fileSignals.map(signal => ({
+      code:signal.code.trim(), description:signal.description.trim(), group:signal.group, direction:signal.direction,
+      tileOrder:signal.tileOrder, colour:signal.colour, pattern:signal.pattern.trim(), format:signal.format,
+      recordPath:signal.recordPath.trim(), keyField:signal.keyField.trim(),
+      paths:signal.paths.map(path=>({role:path.role,path:path.path.trim(),subfolders:path.subfolders})),
+      autoRefresh:signal.autoRefresh, frequency:signal.frequency, failedWhen:signal.failedWhen,
+      maxWip:signal.maxWip, overdue:signal.overdue, enabled:signal.enabled
+    })),
+    ...(req.body?.sqlSignals !== undefined || savedConfiguration.sqlSignals !== undefined ? { sqlSignals: sqlSignals.map(signal => ({
+      code:signal.code.trim(), description:signal.description.trim(), group:signal.group, direction:signal.direction,
+      tileOrder:signal.tileOrder, colour:signal.colour, connectionId:signal.connectionId,
+      keyColumn:signal.keyColumn.trim(), query:signal.query,
+      autoRefresh:signal.autoRefresh, frequency:signal.frequency, overdue:signal.overdue, enabled:signal.enabled
+    })) } : {}),
+    ...(req.body?.sqlConnections !== undefined || savedConfiguration.sqlConnections !== undefined ? { sqlConnections: storedSqlConnections } : {}),
+    ...(req.body?.sftpServers !== undefined || savedConfiguration.sftpServers !== undefined ? { sftpServers: storedSftpServers } : {}),
+    paths: paths.map(path => ({
+      name: path.name.trim(), value: path.value.trim(),
+      monitoring: path.monitoring === undefined ? true : path.monitoring,
+      signalType: path.signalType === undefined ? 'SFCCOM' : path.signalType.trim(),
+      threshold: path.threshold === undefined ? 100 : path.threshold
+    }))
+  };
+  if (importing || exporting) {
+    const transferable = {
+      ...configuration,
+      sqlSignals:configuration.sqlSignals || [],
+      sqlConnections:storedSqlConnections.map(({ _secret, ...item }) => ({ ...item, hasSecret:Boolean(_secret), ...(_secret ? { protectedSecret:_secret } : {}) })),
+      sftpServers:storedSftpServers.map(({ _secret, ...item }) => ({ ...item, hasSecret:Boolean(_secret), ...(_secret ? { protectedSecret:_secret } : {}) }))
+    };
+    if (importing) return res.json({ success:true, configuration:transferable });
+    res.set('Content-Disposition', 'attachment; filename="signal-central-configuration.json"');
+    return res.json({ format:'signal-central-configuration', version:1, configuration:transferable });
+  }
+  const temporaryFile = `${configurationFile}.${randomUUID()}.tmp`;
+  try {
+    await mkdir(dirname(configurationFile), { recursive: true });
+    await writeFile(temporaryFile, `${JSON.stringify(configuration, null, 2)}\n`, { flag: 'wx' });
+    await rename(temporaryFile, configurationFile);
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Failed to save configuration:', error.message);
+    res.status(500).json({ success: false, message: 'Unable to save configuration. Check the API account has write access to the configuration folder.' });
+  } finally {
+    try {
+      await rm(temporaryFile, { force: true });
+    } catch (error) {
+      console.error('Failed to clean up temporary configuration:', error.message);
+    }
+  }
+});
+
+return app;
+}
+
+const app = createApp();
+const port = process.env.PORT || 3002;
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  app.listen(port, () => console.log(`Signal Central API listening on port ${port}`));
+}
+
+export default app;
