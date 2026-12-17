@@ -6,7 +6,10 @@ import FlowResultTables from './ResultTables.jsx';
 import AppUpdate, { VersionBadge } from './AppUpdate.jsx';
 import { defaultFlowTypeId, defaultFlowTypes } from '../flow-types.mjs';
 import { validateFileSignals, validateSqlSignals } from '../monitoring-settings.mjs';
+import Settings from './Settings.jsx';
+import { watchTheme } from './theme.js';
 import './styles.css';
+import './theme-dark.css';
 
 const Icon = ({ name, size = 20 }) => {
   const paths = {
@@ -14,7 +17,9 @@ const Icon = ({ name, size = 20 }) => {
     signal: 'M5 16.5a10 10 0 0 1 14 0M8.5 13a5.5 5.5 0 0 1 7 0M12 9h.01M12 16a2 2 0 1 0 0-4 2 2 0 0 0 0 4',
     database: 'M12 3c4.4 0 8 1.3 8 3s-3.6 3-8 3-8-1.3-8-3 3.6-3 8-3zm-8 3v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3',
     folder: 'M3 7h7l2 2h9v10H3z',
-    settings: 'M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zm0-13v3m0 13v3M4.2 4.2l2.1 2.1m11.4 11.4 2.1 2.1M2 12h3m14 0h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1',
+    // Gear: Admin. (The old sun-like icon read as a light/dark toggle.)
+    settings: 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z',
+    sliders: 'M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6',
     search: 'M10.5 18a7.5 7.5 0 1 1 0-15 7.5 7.5 0 0 1 0 15zm5.5-2 5 5',
     external: 'M14 3h7v7m0-7L10 14M19 14v6H4V5h6',
     check: 'M20 6 9 17l-5-5',
@@ -63,24 +68,25 @@ async function getConfiguration() {
   return configuration;
 }
 
-function Landing({canAdmin=false,flowChecking=false,folderMonitoring=false} = {}) {
+function Landing({canAdmin=false,flowChecking=false,folderMonitoring=false,settings=false} = {}) {
   return (
     <div className="app-shell">
       <aside className="sidebar">
         <div className="brand"><div className="brand-mark"><Icon name="signal" size={24}/></div><span>Signal<span>Central</span></span></div>
         <nav>
-          <button className={`nav-item ${!flowChecking&&!folderMonitoring?'active':''}`} onClick={()=>{window.location.hash='#/monitoring'}}><Icon name="signal"/>Monitoring</button>
+          <button className={`nav-item ${!flowChecking&&!folderMonitoring&&!settings?'active':''}`} onClick={()=>{window.location.hash='#/monitoring'}}><Icon name="signal"/>Monitoring</button>
           <button className={`nav-item ${flowChecking?'active':''}`} onClick={()=>{window.location.hash='#/flow-checking'}}><Icon name="check"/>Flow Checking</button>
           <button className={`nav-item ${folderMonitoring?'active':''}`} onClick={()=>{window.location.hash='#/folder-monitoring'}}><Icon name="folder"/>Folder monitoring</button>
+          <button className={`nav-item ${settings?'active':''}`} onClick={()=>{window.location.hash='#/settings'}}><Icon name="sliders"/>Settings</button>
         </nav>
       </aside>
       <main className="main">
         <header className="topbar">
-          <div className="breadcrumbs">Workspace <Icon name="chevron" size={14}/> <strong>{flowChecking?'Flow Checking':folderMonitoring?'Folder monitoring':'Monitoring'}</strong></div>
+          <div className="breadcrumbs">Workspace <Icon name="chevron" size={14}/> <strong>{flowChecking?'Flow Checking':folderMonitoring?'Folder monitoring':settings?'Settings':'Monitoring'}</strong></div>
           <div className="top-actions"><VersionBadge/><button className="icon-button"><Icon name="search"/></button>{canAdmin&&<button className="admin-button" onClick={() => window.open('#/admin', '_blank')}><Icon name="settings" size={17}/> Admin</button>}<div className="avatar">JD</div></div>
         </header>
         <div className="content landing-content">
-          {flowChecking?<FlowChecking/>:folderMonitoring?<FolderMonitoring/>:<Monitoring/>}
+          {flowChecking?<FlowChecking/>:folderMonitoring?<FolderMonitoring/>:settings?<Settings/>:<Monitoring/>}
         </div>
       </main>
     </div>
@@ -524,12 +530,14 @@ function App(){
    load();
    return()=>controller.abort();
  },[]);
+ useEffect(()=>watchTheme(),[]);
  useEffect(()=>{const h=()=>setRoute(getRoute());window.addEventListener('hashchange',h);return()=>window.removeEventListener('hashchange',h)},[]);
  if(accessError)return <p className="connection-result error" role="alert">{accessError}</p>;
  if(!access)return <p role="status">Checking access...</p>;
  if(route==='admin')return access.canAdmin?<Admin/>:<p className="connection-result error" role="alert">Administration is available only from a browser on the hosting server.</p>;
  if(route==='flow-checking')return <Landing canAdmin={access.canAdmin} flowChecking/>;
  if(route==='folder-monitoring')return <Landing canAdmin={access.canAdmin} folderMonitoring/>;
+ if(route==='settings')return <Landing canAdmin={access.canAdmin} settings/>;
  return <Landing canAdmin={access.canAdmin}/>;
 }
 
