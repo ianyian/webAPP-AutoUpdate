@@ -10,17 +10,17 @@
     "test:e2e": "playwright test"
   },
   "dependencies": {
-    "@vitejs/plugin-react": "latest",
-    "concurrently": "latest",
     "csv-parse": "^7.0.3",
     "express": "latest",
     "parse5": "^8.1.1",
-    "react": "latest",
-    "react-dom": "latest",
-    "saxes": "^6.0.0",
-    "vite": "latest"
+    "saxes": "^6.0.0"
   },
   "devDependencies": {
-    "@playwright/test": "^1.65.2"
+    "@playwright/test": "^1.65.2",
+    "@vitejs/plugin-react": "latest",
+    "concurrently": "latest",
+    "react": "latest",
+    "react-dom": "latest",
+    "vite": "latest"
   }
 }

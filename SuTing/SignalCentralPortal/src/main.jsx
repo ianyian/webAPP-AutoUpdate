@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import MonitoringSettings from './MonitoringSettings.jsx';
 import Monitoring from './Monitoring.jsx';
 import FlowResultTables from './ResultTables.jsx';
+import AppUpdate, { VersionBadge } from './AppUpdate.jsx';
 import { defaultFlowTypeId, defaultFlowTypes } from '../flow-types.mjs';
 import { validateFileSignals, validateSqlSignals } from '../monitoring-settings.mjs';
 import './styles.css';
@@ -76,7 +77,7 @@ function Landing({canAdmin=false,flowChecking=false,folderMonitoring=false} = {}
       <main className="main">
         <header className="topbar">
           <div className="breadcrumbs">Workspace <Icon name="chevron" size={14}/> <strong>{flowChecking?'Flow Checking':folderMonitoring?'Folder monitoring':'Monitoring'}</strong></div>
-          <div className="top-actions"><button className="icon-button"><Icon name="search"/></button>{canAdmin&&<button className="admin-button" onClick={() => window.open('#/admin', '_blank')}><Icon name="settings" size={17}/> Admin</button>}<div className="avatar">JD</div></div>
+          <div className="top-actions"><VersionBadge/><button className="icon-button"><Icon name="search"/></button>{canAdmin&&<button className="admin-button" onClick={() => window.open('#/admin', '_blank')}><Icon name="settings" size={17}/> Admin</button>}<div className="avatar">JD</div></div>
         </header>
         <div className="content landing-content">
           {flowChecking?<FlowChecking/>:folderMonitoring?<FolderMonitoring/>:<Monitoring/>}
@@ -276,7 +277,7 @@ function FolderMonitoring() {
 function Admin() {
   const [draggedFlow,setDraggedFlow]=useState(null);
   const [collapsedFlowTypes,setCollapsedFlowTypes]=useState({});
-  const [collapsed,setCollapsed]=useState({connection:true,paths:true,flows:true,monitoring:true});
+  const [collapsed,setCollapsed]=useState({update:false,connection:true,paths:true,flows:true,monitoring:true});
   const toggleCard=(key,label)=><button type="button" className="card-toggle" aria-label={`${collapsed[key]?'Expand':'Collapse'} ${label}`} aria-expanded={!collapsed[key]} aria-controls={`admin-${key}`} onClick={()=>setCollapsed(current=>({...current,[key]:!current[key]}))}><Icon name="chevron" size={18}/></button>;
   const [saved,setSaved]=useState(false);
   const [connection,setConnection]=useState({timeout:'30'});
@@ -446,12 +447,16 @@ function Admin() {
       <nav><button className="nav-item active"><Icon name="database"/>Connections</button><button className="nav-item"><Icon name="folder"/>Network paths</button></nav>
     </aside>
     <main className="admin-main">
-      <header className="topbar"><div className="breadcrumbs">Administration <Icon name="chevron" size={14}/> <strong>Configuration</strong></div><button className="close-button" onClick={()=>window.close()}>×</button></header>
+      <header className="topbar"><div className="breadcrumbs">Administration <Icon name="chevron" size={14}/> <strong>Configuration</strong></div><div className="top-actions"><VersionBadge/><button className="close-button" onClick={()=>window.close()}>×</button></div></header>
       <div className="content admin-content">
         <div className="page-heading"><div><p className="eyebrow">SYSTEM CONFIGURATION</p><h1>Administration</h1></div>{saved&&<span className="saved-toast"><Icon name="check" size={16}/> Configuration saved</span>}</div>
         {loading&&<p className="connection-result" role="status">Loading saved configuration...</p>}
         {saveMessage&&<p className="connection-result error" role="alert">{saveMessage}</p>}
         {transferMessage&&<p className="connection-result" role="status">{transferMessage}</p>}
+        <article className="panel admin-panel">
+          <div className="panel-heading"><div className="panel-title-icon"><Icon name="settings"/></div><div><h2>Application update</h2><p>Install a release package from the release share, or roll back to a previous version</p></div>{toggleCard('update','Application update')}</div>
+          <div id="admin-update" hidden={collapsed.update}><AppUpdate/></div>
+        </article>
         <article className="panel admin-panel">
           <div className="panel-heading"><div className="panel-title-icon"><Icon name="database"/></div><div><h2>SQL Server connection</h2><p>Configure the timeout for Flow Checking queries and drill-downs</p></div>{toggleCard('connection','SQL Server connection')}</div>
           <div id="admin-connection" hidden={collapsed.connection}>

@@ -11,29 +11,39 @@ const path = require('path');
 const http = require('http');
 const { fork, execFile } = require('child_process');
 
+// 用法: node launcher/launcher.js [配置文件]
+//   不带参数时读取 config.json（没有则读 config.example.json）。
+//   一台服务器可以跑多个 launcher，每个应用一个配置文件（不同端口、不同 runtimeDir、不同 packagePrefix）。
 const ROOT = path.resolve(__dirname, '..');
-const RUNTIME = path.join(ROOT, 'runtime');
-const RELEASES = path.join(RUNTIME, 'releases');
-const STAGING = path.join(RUNTIME, 'staging');
-const CURRENT_FILE = path.join(RUNTIME, 'current.json');
-const STATUS_FILE = path.join(RUNTIME, 'status.json');
 const VERSION_RE = /^\d+\.\d+\.\d+$/;
 
-const config = loadConfig();
+const config = loadConfig(process.argv[2]);
+const PREFIX = config.packagePrefix;
 const SHARE = path.resolve(ROOT, config.releaseShare);
 const PORT = Number(process.env.PORT || config.port || 3001);
+const RUNTIME = path.resolve(ROOT, config.runtimeDir);
+const RELEASES = path.join(RUNTIME, 'releases');
+const STAGING = path.join(RUNTIME, 'staging');
+const DATA_DIR = path.join(RUNTIME, 'data'); // 跨版本保留的数据目录（配置文件等），不会随版本切换丢失
+const CURRENT_FILE = path.join(RUNTIME, 'current.json');
+const STATUS_FILE = path.join(RUNTIME, 'status.json');
+const ZIP_RE = new RegExp(`^${PREFIX.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-(\\d+\\.\\d+\\.\\d+)\\.zip$`);
 
 let child = null;
 let childVersion = null;
 let stopping = false;
 let updating = false;
 
-function loadConfig() {
-  const defaults = { releaseShare: './sample-releases', port: 3001, keepVersions: 5, healthTimeoutSeconds: 30 };
-  for (const name of ['config.json', 'config.example.json']) {
-    const file = path.join(ROOT, name);
-    if (fs.existsSync(file)) return { ...defaults, ...readJson(file) };
+function loadConfig(file) {
+  const defaults = {
+    packagePrefix: 'webapp', releaseShare: './sample-releases', runtimeDir: './runtime',
+    port: 3001, keepVersions: 5, healthTimeoutSeconds: 30,
+  };
+  const candidates = file ? [path.resolve(file)] : ['config.json', 'config.example.json'].map((n) => path.join(ROOT, n));
+  for (const f of candidates) {
+    if (fs.existsSync(f)) return { ...defaults, ...readJson(f) };
   }
+  if (file) throw new Error(`找不到配置文件 ${file}`);
   return defaults;
 }
 
@@ -72,33 +82,43 @@ function isInstalled(version) {
 function shareVersions() {
   if (!fs.existsSync(SHARE)) return [];
   return fs.readdirSync(SHARE)
-    .map((f) => /^webapp-(\d+\.\d+\.\d+)\.zip$/.exec(f))
+    .map((f) => ZIP_RE.exec(f))
     .filter(Boolean)
     .map((m) => m[1])
     .sort(compareVersions);
 }
 
-function extractZip(zip, dest) {
+function run(cmd, args) {
   return new Promise((resolve, reject) => {
-    const done = (err, stdout, stderr) => (err ? reject(new Error(stderr || err.message)) : resolve());
-    if (process.platform === 'win32') {
-      const q = (s) => s.replace(/'/g, "''");
-      execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-        `Expand-Archive -LiteralPath '${q(zip)}' -DestinationPath '${q(dest)}' -Force`], done);
-    } else {
-      execFile('unzip', ['-q', '-o', zip, '-d', dest], done);
-    }
+    execFile(cmd, args, { maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) =>
+      (err ? reject(new Error(stderr || err.message)) : resolve()));
   });
+}
+
+async function extractZip(zip, dest) {
+  if (process.platform !== 'win32') return run('unzip', ['-q', '-o', zip, '-d', dest]);
+  // Windows 10 / Server 2019 起自带 tar.exe，解压含 node_modules 的大包比 Expand-Archive 快很多
+  const tar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+  if (fs.existsSync(tar)) return run(tar, ['-xf', zip, '-C', dest]);
+  const q = (s) => s.replace(/'/g, "''");
+  return run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    `Expand-Archive -LiteralPath '${q(zip)}' -DestinationPath '${q(dest)}' -Force`]);
+}
+
+function entryOf(dir) {
+  // 发布包的 version.json 可以用 "entry" 指定启动文件，默认 server/index.js
+  const info = readJson(path.join(dir, 'version.json'));
+  return path.join(dir, info.entry || path.join('server', 'index.js'));
 }
 
 // 从共享目录安装一个版本到 runtime/releases/<version>（已安装则跳过）
 async function installRelease(version) {
   if (isInstalled(version)) return;
-  const src = path.join(SHARE, `webapp-${version}.zip`);
+  const src = path.join(SHARE, `${PREFIX}-${version}.zip`);
   if (!fs.existsSync(src)) throw new Error(`共享目录中找不到 ${src}`);
 
   fs.mkdirSync(STAGING, { recursive: true });
-  const localZip = path.join(STAGING, `webapp-${version}.zip`);
+  const localZip = path.join(STAGING, `${PREFIX}-${version}.zip`);
   fs.copyFileSync(src, localZip); // 先复制到本地，避免网络中断时解压出半个包
 
   const tmpDir = path.join(RELEASES, `${version}.tmp-${Date.now()}`);
@@ -107,7 +127,7 @@ async function installRelease(version) {
     await extractZip(localZip, tmpDir);
     const info = readJson(path.join(tmpDir, 'version.json'));
     if (info.version !== version) throw new Error(`包内 version.json 是 ${info.version}，文件名是 ${version}`);
-    if (!fs.existsSync(path.join(tmpDir, 'server', 'index.js'))) throw new Error('包内缺少 server/index.js');
+    if (!fs.existsSync(entryOf(tmpDir))) throw new Error(`包内缺少启动文件 ${info.entry || 'server/index.js'}`);
     fs.renameSync(tmpDir, path.join(RELEASES, version));
   } catch (err) {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -122,9 +142,13 @@ function startApp(version) {
   log(`启动版本 ${version}`);
   stopping = false;
   childVersion = version;
-  child = fork(path.join(dir, 'server', 'index.js'), [], {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  child = fork(entryOf(dir), [], {
     cwd: dir,
-    env: { ...process.env, PORT: String(PORT), RUNTIME_DIR: RUNTIME, RELEASE_SHARE: SHARE },
+    env: {
+      ...process.env, PORT: String(PORT), RUNTIME_DIR: RUNTIME, RELEASE_SHARE: SHARE,
+      PACKAGE_PREFIX: PREFIX, APP_DATA_DIR: DATA_DIR,
+    },
   });
   const me = child;
   child.on('message', (msg) => {
@@ -220,6 +244,7 @@ async function handleUpdate(version) {
 
 async function main() {
   fs.mkdirSync(RELEASES, { recursive: true });
+  log(`应用: ${PREFIX}  运行目录: ${RUNTIME}`);
   log(`发布包共享目录: ${SHARE}`);
   log(`应用端口: ${PORT}`);
 
@@ -228,7 +253,7 @@ async function main() {
     // 第一次运行：自动安装共享目录里最新的版本
     const latest = shareVersions().pop();
     if (!latest) {
-      log(`共享目录里没有 webapp-x.y.z.zip，请先生成发布包。`);
+      log(`共享目录里没有 ${PREFIX}-x.y.z.zip，请先生成发布包。`);
       process.exit(1);
     }
     log(`首次运行，安装最新版本 ${latest}`);

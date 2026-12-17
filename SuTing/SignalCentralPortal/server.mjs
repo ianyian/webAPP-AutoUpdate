@@ -10,6 +10,7 @@ import { localAdminBoundary } from './local-access.mjs';
 import { defaultFlowTypeId, defaultFlowTypes, validateFlowTypes } from './flow-types.mjs';
 import { validateConnectionSettings, validateFileSignals, validateSqlSignals } from './monitoring-settings.mjs';
 import { inspectFileSignal, publicMonitoringResult, scanSignalPaths } from './file-monitoring.mjs';
+import { registerAppUpdate, serveClient } from './app-update.mjs';
 
 function validateConnection(connection) {
   if (!connection || typeof connection.server !== 'string' || !connection.server.trim() ||
@@ -193,7 +194,10 @@ function runSqlOperation(connection, operation, parameters = {}) {
 }
 
 export function createApp({
+  // Under the launcher each version runs from its own folder, so keep the configuration in
+  // APP_DATA_DIR (shared by all versions) unless SIGNAL_CONFIG_PATH is set explicitly.
   configurationFile = process.env.SIGNAL_CONFIG_PATH ||
+    (process.env.APP_DATA_DIR && join(process.env.APP_DATA_DIR, 'configuration.json')) ||
     fileURLToPath(new URL('./data/configuration.json', import.meta.url)),
   sqlOperation = runSqlOperation,
   platform = process.platform
@@ -252,6 +256,8 @@ async function readConfiguration() {
 app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok' });
 });
+
+registerAppUpdate(app);
 
 app.get('/api/admin/runtime-user', (_req, res) => {
   res.set('Cache-Control', 'no-store');
@@ -784,6 +790,7 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
   }
 });
 
+serveClient(app);
 return app;
 }
 

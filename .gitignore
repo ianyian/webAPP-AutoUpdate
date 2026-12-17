@@ -3,3 +3,5 @@ app/client/dist/
 runtime/
 config.json
 *.log
+runtime-*/
+config.signalcentral.json
