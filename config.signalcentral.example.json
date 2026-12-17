@@ -2,6 +2,7 @@
   "packagePrefix": "signalcentral",
   "releaseShare": "./sample-releases",
   "runtimeDir": "./runtime-signalcentral",
+  "dataDir": "./SuTing/SignalCentralPortal/data",
   "port": 3002,
   "keepVersions": 5,
   "healthTimeoutSeconds": 60

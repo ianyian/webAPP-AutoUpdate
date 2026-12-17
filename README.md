@@ -96,6 +96,7 @@ npm config delete strict-ssl   # 如果之前设置过 strict-ssl false，改回
 | 字段 | 说明 | 默认 |
 |---|---|---|
 | `packagePrefix` | 发布包文件名前缀（`<前缀>-x.y.z.zip`） | `webapp` |
+| `dataDir` | 共用数据目录（配置文件等），所有版本共用，升级不覆盖。相对路径以仓库根目录为准 | `<runtimeDir>\data` |
 | `runtimeDir` | 版本目录、状态文件和共用数据（`data\`）的位置 | `./runtime` |
 | `releaseShare` | 发布包所在目录（可以是 UNC 共享路径） | `./sample-releases` |
 | `port` | Node 应用端口（IIS 转发到这里） | `3001` |

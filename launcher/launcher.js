@@ -24,7 +24,8 @@ const PORT = Number(process.env.PORT || config.port || 3001);
 const RUNTIME = path.resolve(ROOT, config.runtimeDir);
 const RELEASES = path.join(RUNTIME, 'releases');
 const STAGING = path.join(RUNTIME, 'staging');
-const DATA_DIR = path.join(RUNTIME, 'data'); // 跨版本保留的数据目录（配置文件等），不会随版本切换丢失
+// 跨版本保留的数据目录（配置文件等），不会随版本切换丢失。可在配置里用 dataDir 指定，默认 <runtimeDir>/data
+const DATA_DIR = config.dataDir ? path.resolve(ROOT, config.dataDir) : path.join(RUNTIME, 'data');
 const CURRENT_FILE = path.join(RUNTIME, 'current.json');
 const STATUS_FILE = path.join(RUNTIME, 'status.json');
 const ZIP_RE = new RegExp(`^${PREFIX.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-(\\d+\\.\\d+\\.\\d+)\\.zip$`);

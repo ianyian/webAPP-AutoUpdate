@@ -6,7 +6,8 @@ Signal Central 由仓库根目录的 `launcher\launcher.js` 启动和更新，�
 - 页面右上角显示当前版本号（例如 `v1.0.2`；用 `npm run dev` / `npm start` 启动时显示 `dev build`）。
 - **Admin → Application update**：点 **Refresh list** 读取发布包目录，列出所有 `signalcentral-x.y.z.zip`；
   点 **Update to vX** 或某一行的 **Install / Roll back**，自动复制、解压、重启，完成后页面自动刷新。
-- 配置文件（SQL 连接、路径、信号等）保存在 `runtime\data\configuration.json`，**所有版本共用**，升级不会丢失。
+- 配置文件（SQL 连接、路径、信号等）保存在配置项 `dataDir` 指定的目录（没写时是 `<runtimeDir>\data`），**所有版本共用**，升级不会丢失。发布包里不含配置文件，安装新版本不会覆盖设置。
+- 本地测试用的 `config.signalcentral.example.json` 把 `dataDir` 设成 `SuTing\SignalCentralPortal\data`，所以 `npm run dev` 和 launcher 用的是**同一份设置**。
 
 ---
 
