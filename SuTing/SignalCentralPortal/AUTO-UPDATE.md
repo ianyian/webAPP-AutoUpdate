@@ -99,6 +99,6 @@ npm run release -- -Version 1.0.4 -Notes "fix xxx" -OutDir \\BUILD-PC\releases
 
 - 经 IIS 反向代理后，所有请求在 Node 看来都来自本机，所以 `local-access.mjs` 的「仅本机可用 Admin」限制不再有效
   （目前 `TEMPORARY_ALLOW_REMOTE_ADMIN = true`，本来就对所有人开放）。正式使用前需要给 Admin 加登录认证。
-- `npm run dev` 开发模式下 Admin 里能看到发布包列表，但不能执行更新。
+- `npm run dev` / `npm start` 不是由 launcher 启动的：Admin 里能看到 `sample-releases\` 的发布包列表，但按钮显示 **Update needs launcher**，不能安装。要测试升级/回滚，请用 launcher 方式启动。
 - 不用 launcher、直接在服务器上跑也可以：`npm install` 后 `npm start`（先构建前端，再启动），同样是一个进程。没有自动更新。
 - 本地测试用的发布包是在 Linux 上生成的，只含纯 JavaScript 依赖，可以直接在 Windows 上运行。
