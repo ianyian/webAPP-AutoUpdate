@@ -22,7 +22,7 @@ host-only boundary, set `TEMPORARY_ALLOW_REMOTE_ADMIN` to `false` in
 actual socket address, not forwarded headers; a reverse proxy that makes remote
 clients appear local defeats that restriction.
 
-The **SQL Server connection** card configures the timeout for Flow Checking queries and drill-downs. Each flow check supplies its own server and database. SQL Server signals use their own named connections and timeouts in **Monitoring Settings → Connections**. Existing configurations and imports containing the former server and database fields remain compatible; those fields are discarded when saved or exported.
+The **Flow Checking** card configures the timeout (default 30 seconds) for Flow Checking queries and drill-downs. Each flow check supplies its own server and database. SQL Server signals use their own named connections and timeouts in **Monitoring Settings → Connections**. Existing configurations and imports containing the former server and database fields remain compatible; those fields are discarded when saved or exported.
 
 Run the API under a Windows account with access to the SQL Server and database. This is the API process identity, not an impersonated remote browser user. Remote-user Windows authentication requires a separately configured authenticated host and delegation.
 The Admin sidebar displays the operating-system account running the API process. For remote visitors this is the host or service account, not the browser user's identity, and it does not indicate an authenticated Administrator role.

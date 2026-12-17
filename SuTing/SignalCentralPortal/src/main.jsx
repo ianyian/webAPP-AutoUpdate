@@ -69,6 +69,22 @@ async function getConfiguration() {
 }
 
 function Landing({canAdmin=false,flowChecking=false,folderMonitoring=false,settings=false} = {}) {
+  const [runtimeUser,setRuntimeUser]=useState('');
+  const [runtimeUserError,setRuntimeUserError]=useState('');
+  useEffect(()=>{
+    const controller=new AbortController();
+    const loadRuntimeUser=async()=>{
+      try{
+        const response=await fetch('/api/admin/runtime-user',{cache:'no-store',signal:controller.signal});
+        const result=await response.json();
+        if(!response.ok)throw new Error(result.message||'Unable to determine the API process user.');
+        if(typeof result.username!=='string'||!result.username.trim())throw new Error('The API returned an invalid process user.');
+        if(!controller.signal.aborted)setRuntimeUser(result.username);
+      }catch(error){if(!controller.signal.aborted)setRuntimeUserError(error.message)}
+    };
+    loadRuntimeUser();
+    return()=>controller.abort();
+  },[]);
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -83,7 +99,7 @@ function Landing({canAdmin=false,flowChecking=false,folderMonitoring=false,setti
       <main className="main">
         <header className="topbar">
           <div className="breadcrumbs">Workspace <Icon name="chevron" size={14}/> <strong>{flowChecking?'Flow Checking':folderMonitoring?'Folder monitoring':settings?'Settings':'Monitoring'}</strong></div>
-          <div className="top-actions"><VersionBadge/><button className="icon-button"><Icon name="search"/></button>{canAdmin&&<button className="admin-button" onClick={() => window.open('#/admin', '_blank')}><Icon name="settings" size={17}/> Admin</button>}<div className="avatar">JD</div></div>
+          <div className="top-actions"><VersionBadge/><button className="icon-button"><Icon name="search"/></button>{canAdmin&&<button className="admin-button" onClick={() => window.open('#/admin', '_blank')}><Icon name="settings" size={17}/> Admin</button>}<div className="avatar" title={runtimeUser||runtimeUserError||'Loading user...'}>{runtimeUser?Array.from(runtimeUser.trim())[0].toLocaleUpperCase():'?'}</div></div>
         </header>
         <div className="content landing-content">
           {flowChecking?<FlowChecking/>:folderMonitoring?<FolderMonitoring/>:settings?<Settings/>:<Monitoring/>}
@@ -283,7 +299,7 @@ function FolderMonitoring() {
 function Admin() {
   const [draggedFlow,setDraggedFlow]=useState(null);
   const [collapsedFlowTypes,setCollapsedFlowTypes]=useState({});
-  const [collapsed,setCollapsed]=useState({update:false,connection:true,paths:true,flows:true,monitoring:true});
+  const [collapsed,setCollapsed]=useState({update:false,paths:true,flows:true,monitoring:true});
   const toggleCard=(key,label)=><button type="button" className="card-toggle" aria-label={`${collapsed[key]?'Expand':'Collapse'} ${label}`} aria-expanded={!collapsed[key]} aria-controls={`admin-${key}`} onClick={()=>setCollapsed(current=>({...current,[key]:!current[key]}))}><Icon name="chevron" size={18}/></button>;
   const [saved,setSaved]=useState(false);
   const [connection,setConnection]=useState({timeout:'30'});
@@ -464,15 +480,6 @@ function Admin() {
           <div id="admin-update" hidden={collapsed.update}><AppUpdate/></div>
         </article>
         <article className="panel admin-panel">
-          <div className="panel-heading"><div className="panel-title-icon"><Icon name="database"/></div><div><h2>SQL Server connection</h2><p>Configure the timeout for Flow Checking queries and drill-downs</p></div>{toggleCard('connection','SQL Server connection')}</div>
-          <div id="admin-connection" hidden={collapsed.connection}>
-          <div className="form-grid">
-            <label>Connection timeout<div className="input-suffix"><input aria-label="Connection timeout" name="timeout" type="number" min="1" max="120" value={connection.timeout} disabled={busy} onChange={e=>updateConnection('timeout',e.target.value)}/><span>seconds</span></div></label>
-          </div>
-          <p className="connection-result certificate-warning">Connection encryption is enabled, but server certificate validation is skipped. Use only on trusted internal networks.</p>
-          </div>
-        </article>
-        <article className="panel admin-panel">
           <div className="panel-heading"><div className="panel-title-icon purple"><Icon name="folder"/></div><div><h2>Network file paths</h2><p>Monitoring controls folder monitoring visibility; SignalType selects the signal's file-search locations</p></div><button className="add-button" hidden={collapsed.paths} disabled={busy} onClick={addPath}>+ Add path</button>{toggleCard('paths','Network file paths')}</div>
           <div className="path-table" id="admin-paths" hidden={collapsed.paths}>
             <div className="path-head"><span>DISPLAY NAME</span><span>NETWORK PATH</span><span>MONITORING</span><span>SIGNALTYPE</span><span>THRESHOLD</span><span></span></div>
@@ -482,9 +489,14 @@ function Admin() {
         <article className="panel admin-panel flow-checking-panel">
           <div className="panel-heading"><div className="panel-title-icon"><Icon name="check"/></div><div><h2>Flow Checking</h2><p>Manage flow types and their query checks</p></div><button className="add-button" hidden={collapsed.flows} disabled={busy} onClick={addFlowType}>+ Add flow type</button>{toggleCard('flows','Flow Checking')}</div>
           <div id="admin-flows" hidden={collapsed.flows}>
-          {flowTypes.length===0&&<p>No flow types configured.</p>}
+          <div className="flow-settings">
+            <div className="flow-settings-text"><strong>Query timeout</strong><span>Maximum time for each Flow Checking query and drill-down. Default 30 seconds.</span></div>
+            <label className="flow-timeout">Flow check timeout<div className="input-suffix"><input aria-label="Flow check timeout" name="timeout" type="number" min="1" max="120" value={connection.timeout} disabled={busy} onChange={e=>updateConnection('timeout',e.target.value)}/><span>seconds</span></div></label>
+          </div>
+          <p className="flow-note certificate-warning">Connection encryption is enabled, but server certificate validation is skipped. Use only on trusted internal networks.</p>
+          {flowTypes.length===0&&<p className="flow-check-empty">No flow types configured.</p>}
           {flowTypes.map((type,typeIndex)=><section className="flow-type" key={type.id}>
-          <div className="flow-check-heading"><h3>{type.name||'New flow type'}</h3><button className="add-button" disabled={busy} onClick={()=>{setCollapsedFlowTypes(current=>({...current,[type.id]:false}));updateFlowChecks([...flowChecks,{flowTypeId:type.id,name:'',server:'',database:'',query:'',enabled:true,checkFileExists:false,filePath:''}])}}>+ Add flow check</button><button className="text-button" disabled={busy} onClick={()=>{
+          <div className="flow-check-heading flow-type-heading"><h3>{type.name||'New flow type'}</h3><span className="flow-count">{flowChecks.filter(check=>(check.flowTypeId??defaultFlowTypeId)===type.id).length} checks</span><button className="add-button" disabled={busy} onClick={()=>{setCollapsedFlowTypes(current=>({...current,[type.id]:false}));updateFlowChecks([...flowChecks,{flowTypeId:type.id,name:'',server:'',database:'',query:'',enabled:true,checkFileExists:false,filePath:''}])}}>+ Add flow check</button><button className="text-button" disabled={busy} onClick={()=>{
             if(flowChecks.some(check=>(check.flowTypeId??defaultFlowTypeId)===type.id)){setSaveMessage('Remove the checks in this flow type before removing it.');return}
             updateFlowTypes(flowTypes.filter(item=>item.id!==type.id));
           }}>Remove flow type</button><button type="button" className="card-toggle" aria-label={`${collapsedFlowTypes[type.id]?'Expand':'Collapse'} flow type ${type.name||'New flow type'}`} aria-expanded={!collapsedFlowTypes[type.id]} aria-controls={`flow-type-${type.id}`} onClick={()=>setCollapsedFlowTypes(current=>({...current,[type.id]:!current[type.id]}))}><Icon name="chevron" size={18}/></button></div>
@@ -492,9 +504,9 @@ function Admin() {
           <div className="form-grid"><label>Flow type<input aria-label={`Flow type ${typeIndex+1}`} maxLength={200} value={type.name} disabled={busy} onChange={event=>updateFlowTypes(flowTypes.map(item=>item.id===type.id?{...item,name:event.target.value}:item))}/></label><label>Description<input aria-label={`Flow type description ${typeIndex+1}`} maxLength={500} value={type.description} disabled={busy} onChange={event=>updateFlowTypes(flowTypes.map(item=>item.id===type.id?{...item,description:event.target.value}:item))}/></label></div>
           {!flowChecks.some(check=>(check.flowTypeId??defaultFlowTypeId)===type.id)&&<p className="flow-check-empty">No flow checks configured.</p>}
           {flowChecks.map((check,index)=>(check.flowTypeId??defaultFlowTypeId)===type.id&&<div className={`flow-check-entry ${draggedFlow===index?'dragging':''}`} data-flow-index={index} key={index}>
-            <div className="flow-check-heading"><button type="button" className="flow-drag-handle" disabled={busy} aria-label={`Reorder flow check ${index+1}`} title="Drag to reorder, or use Up and Down arrow keys" onPointerDown={event=>{if(event.button!==0)return;event.currentTarget.setPointerCapture(event.pointerId);setDraggedFlow(index)}} onPointerUp={event=>{if(draggedFlow===null)return;const target=document.elementFromPoint(event.clientX,event.clientY)?.closest('[data-flow-index]');if(target)moveFlowCheck(draggedFlow,Number(target.dataset.flowIndex));setDraggedFlow(null)}} onPointerCancel={()=>setDraggedFlow(null)} onLostPointerCapture={()=>setDraggedFlow(null)} onKeyDown={event=>{if(event.key==='ArrowUp'||event.key==='ArrowDown'){event.preventDefault();moveFlowCheck(index,index+(event.key==='ArrowUp'?-1:1))}}}>::</button><strong>Flow check {index+1}</strong><label className="flow-enable"><input type="checkbox" aria-label={`Enable flow check ${index+1}`} checked={check.enabled} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,enabled:event.target.checked}:item))}/>Enable</label><button className="text-button" disabled={busy} aria-label={`Remove flow check ${index+1}`} onClick={()=>updateFlowChecks(flowChecks.filter((_,i)=>i!==index))}>Remove</button></div>
+            <div className="flow-check-heading"><button type="button" className="flow-drag-handle" disabled={busy} aria-label={`Reorder flow check ${index+1}`} title="Drag to reorder, or use Up and Down arrow keys" onPointerDown={event=>{if(event.button!==0)return;event.currentTarget.setPointerCapture(event.pointerId);setDraggedFlow(index)}} onPointerUp={event=>{if(draggedFlow===null)return;const target=document.elementFromPoint(event.clientX,event.clientY)?.closest('[data-flow-index]');if(target)moveFlowCheck(draggedFlow,Number(target.dataset.flowIndex));setDraggedFlow(null)}} onPointerCancel={()=>setDraggedFlow(null)} onLostPointerCapture={()=>setDraggedFlow(null)} onKeyDown={event=>{if(event.key==='ArrowUp'||event.key==='ArrowDown'){event.preventDefault();moveFlowCheck(index,index+(event.key==='ArrowUp'?-1:1))}}}>⋮⋮</button><strong>Flow check {index+1}{check.name.trim()&&<span className="flow-check-name"> · {check.name}</span>}</strong><label className="flow-enable"><input type="checkbox" aria-label={`Enable flow check ${index+1}`} checked={check.enabled} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,enabled:event.target.checked}:item))}/>Enable</label><button className="text-button" disabled={busy} aria-label={`Remove flow check ${index+1}`} onClick={()=>updateFlowChecks(flowChecks.filter((_,i)=>i!==index))}>Remove</button></div>
             <div className="form-grid">{[['name','Flow Checking Name'],['server','Server Name'],['database','DB Name']].map(([field,label])=><label key={field}>{label}<input aria-label={`${label} ${index+1}`} maxLength={200} value={check[field]} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,[field]:event.target.value}:item))}/></label>)}</div>
-            <label className="flow-query-label">SQL Query<textarea aria-label={`SQL Query ${index+1}`} rows={6} value={check.query} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,query:event.target.value}:item))}/></label>
+            <label className="flow-query-label">SQL Query<textarea spellCheck={false} aria-label={`SQL Query ${index+1}`} rows={6} value={check.query} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,query:event.target.value}:item))}/></label>
             <label className="flow-file-toggle"><input type="checkbox" checked={check.checkFileExists} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,checkFileExists:event.target.checked}:item))}/>check file exists in path</label>
             {check.checkFileExists&&<label className="flow-query-label">Network path<input aria-label={`File network path ${index+1}`} maxLength={200} value={check.filePath} disabled={busy} placeholder="\\server\share" onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,filePath:event.target.value}:item))}/></label>}
           </div>)}

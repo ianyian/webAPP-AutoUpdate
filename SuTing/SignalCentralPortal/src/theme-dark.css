@@ -821,3 +821,13 @@ html[data-theme=dark] .theme-option small {
 html[data-theme=dark] .settings-note {
     color: #97a0b1
 }
+html[data-theme=dark] .flow-settings{background:#161b22;border-color:#3b4047}
+html[data-theme=dark] .flow-settings-text strong,html[data-theme=dark] .flow-type-heading h3{color:#e6edf3}
+html[data-theme=dark] .flow-settings-text span,html[data-theme=dark] .flow-timeout,html[data-theme=dark] .flow-check-name{color:#97a0b1}
+html[data-theme=dark] .flow-note{background:#2b2411;border-color:#5a4a1c}
+html[data-theme=dark] .flow-checking-panel .flow-type,html[data-theme=dark] .flow-checking-panel .flow-check-entry{background:#0d1117;border-color:#3b4047}
+html[data-theme=dark] .flow-checking-panel .flow-type-heading,html[data-theme=dark] .flow-checking-panel .flow-check-entry>.flow-check-heading{background:#161b22;border-color:#3b4047}
+html[data-theme=dark] .flow-count{background:#1c2a44;color:#9db8ee}
+html[data-theme=dark] .flow-checking-panel .flow-query-label textarea{background:#161b22}
+html[data-theme=dark] .flow-checking-panel .flow-enable{background:#14291b;color:#6fcf8a}
+html[data-theme=dark] .flow-checking-panel .text-button{color:#e67272}
