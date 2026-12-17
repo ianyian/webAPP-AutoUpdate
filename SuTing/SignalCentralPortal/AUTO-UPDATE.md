@@ -46,9 +46,77 @@ node launcher\launcher.js config.signalcentral.example.json
 > 发布包目录在配置文件 `releaseShare` 里设置。本地测试默认是仓库里的 `sample-releases\`，
 > 也可以改成任意本地文件夹，例如 `"C:\\temp\\releases"`。
 
-## 第二步：部署到 IIS 服务器
+## 第二步：部署到 IIS 服务器（一键安装脚本）
 
 发布包放在另一台机器的共享目录（例如 `\\BUILD-PC\releases`），IIS 服务器只需要能读取它。
+
+在 IIS 服务器上把仓库复制或 `git clone` 到任意位置，**以管理员身份**打开 Windows PowerShell，执行：
+
+```powershell
+cd C:\project\github\webAPP-AutoUpdate
+Set-ExecutionPolicy -Scope Process Bypass -Force
+.\tools\Install-SignalCentral.ps1
+```
+
+脚本会逐项询问设置，方括号里是默认值，**直接按 Enter 就用默认值**：
+
+| 参数 | 问题 | 默认值 |
+|---|---|---|
+| `-ReleaseShare` | 打包机的发布包共享目录（UNC） | 无，必须填，例如 `\\BUILD-PC\releases` |
+| `-ServiceAccount` | 服务运行账号 | `LocalSystem`（填 `DOMAIN\用户名` 时会弹出密码框，密码不会出现在命令行里） |
+| `-InstallDir` | 安装目录 | `C:\SignalCentral` |
+| `-ServiceName` | Windows 服务名 | `SignalCentral` |
+| `-Port` | Node 内部端口 | `3002` |
+| `-SiteName` | IIS 站点名（也是应用程序池名） | `SignalCentral` |
+| `-SitePort` | IIS 站点端口 | `80` |
+| `-HostName` | IIS 主机名绑定 | 空（任何主机名） |
+
+也可以直接在命令行给出，给出的就不再询问，例如：
+
+```powershell
+.\tools\Install-SignalCentral.ps1 -ReleaseShare \\BUILD-PC\releases -ServiceAccount CORP\svc-signalcentral
+```
+
+确认设置后，脚本**会显示要在打包机上授权哪个账号**：
+
+- 用 `LocalSystem`（默认）时，访问其他服务器用的是**这台电脑的计算机账号**，例如 `CORP\IISSERVER01$`。
+- 用 `CORP\svc-signalcentral` 时，就是这个账号。
+
+在打包机上，把共享目录的**共享权限**和**文件夹安全（NTFS）权限**都给这个账号「读取」。
+脚本会**用服务账号本身**实际读一次共享目录，读不到会明确提示要授权给谁；授权后重新运行脚本即可。
+
+脚本自动完成以下步骤（已经做过的会跳过，可以重复运行）：
+
+1. 检查 Node.js 18+（没有就提示去 nodejs.org 下载安装）
+2. 安装 IIS 角色、IIS 管理控制台、IIS 脚本工具；下载并安装 **URL Rewrite** 和 **ARR**；打开 ARR 的 *Enable proxy*
+3. 复制 `launcher\`、`iis-signalcentral\` 到安装目录，生成 `config.signalcentral.json`
+4. 下载 NSSM（放在 `<安装目录>\tools\nssm.exe`）
+5. 用服务账号测试能否读取共享目录
+6. 把 launcher 装成**开机自动启动**的 Windows 服务（日志：`<安装目录>\logs\service.log`）
+7. 新建 IIS 应用程序池和站点（反向代理到 `localhost:3002`），开放防火墙端口
+8. 检查 `http://localhost:3002/api/version` 和经过 IIS 的 `/api/version`，显示当前版本号
+
+完成后打开 `http://<服务器名>/` → Admin → Application update，确认能看到共享目录里的发布包。
+
+**服务器不能上网 / 公司代理拦截下载时**：在能上网的电脑下载以下文件，放进同一个文件夹（例如 `D:\installers`），
+运行时加 `-OfflineDir D:\installers`：
+
+- URL Rewrite：`rewrite_amd64_en-US.msi`（https://www.iis.net/downloads/microsoft/url-rewrite ）
+- ARR：`requestRouter_amd64.msi`（https://www.iis.net/downloads/microsoft/application-request-routing ）
+- NSSM：`nssm-2.24-101-g897c7ad.zip`（https://nssm.cc/download ）或解压出来的 `nssm.exe`
+- 可选 Node.js：`node-v22.x.x-x64.msi`（服务器没装 Node 时自动安装）
+
+**其他选项**：`-SkipIis`（只装服务，不动 IIS）、`-StopDefaultSite`（80 端口被 Default Web Site 占用时把它停掉）、
+`-AcceptDefaults`（不询问，全部用命令行参数和默认值，适合自动化）、`-DataDir`（另外指定数据目录）。
+
+**卸载**：`.\tools\Install-SignalCentral.ps1 -Uninstall` 删除 Windows 服务、IIS 站点和应用程序池；
+安装目录里的文件（包括 `runtime\data` 里的设置）保留，需要时手动删除。
+
+**注意**：服务账号装好后**不要更换**：Signal Central 用 Windows DPAPI 加密保存的密码只有同一个账号能解密。
+服务账号还需要能访问 SQL Server 和被监控的网络路径。
+
+<details>
+<summary>手动部署步骤（脚本做的就是这些，仅供参考）</summary>
 
 1. **复制代码**到服务器，例如 `D:\SignalCentral\`（只需要 `launcher\`、`iis-signalcentral\` 和配置文件；应用本身由 launcher 从发布包安装）。
 2. **配置**：复制 `config.signalcentral.example.json` 为 `config.signalcentral.json`，修改：
@@ -62,18 +130,17 @@ node launcher\launcher.js config.signalcentral.example.json
      "healthTimeoutSeconds": 60
    }
    ```
-3. **装成 Windows 服务**（推荐 [NSSM](https://nssm.cc/)）：
+3. **装成 Windows 服务**（[NSSM](https://nssm.cc/)）：
    ```powershell
    nssm install SignalCentral "C:\Program Files\nodejs\node.exe" "D:\SignalCentral\launcher\launcher.js" "D:\SignalCentral\config.signalcentral.json"
    nssm set SignalCentral AppDirectory D:\SignalCentral
    nssm set SignalCentral ObjectName DOMAIN\svc-signalcentral <密码>
    nssm start SignalCentral
    ```
-   服务账号需要：读取发布包共享目录、访问 SQL Server 和监控的网络路径。
-   **之后不要更换这个账号**：Signal Central 用 Windows DPAPI 加密保存的密码只有同一个账号能解密。
 4. **IIS**：安装 URL Rewrite 和 ARR，在 ARR 的 Server Proxy Settings 勾选 *Enable proxy*；
    新建站点，物理路径指向 `D:\SignalCentral\iis-signalcentral\`（请求会转发到 `localhost:3002`）。
-5. 打开站点 → Admin → Application update，确认能看到共享目录里的发布包。
+
+</details>
 
 ### 从现有部署迁移配置
 
