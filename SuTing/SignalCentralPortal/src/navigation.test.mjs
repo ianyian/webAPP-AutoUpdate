@@ -19,7 +19,7 @@ function renderPage(hash) {
   const openedTabs = [];
   let root;
   const context = vm.createContext({
-    validateFileSignals, validateSqlSignals, defaultFlowTypeId, defaultFlowTypes, MonitoringSettings: () => null, Monitoring: () => React.createElement('h1', null, 'Signals'),
+    validateFileSignals, validateSqlSignals, defaultFlowTypeId, defaultFlowTypes, MonitoringSettings: () => null, AppUpdate: () => null, VersionBadge: () => null, Monitoring: () => React.createElement('h1', null, 'Signals'),
     React: {
       ...React,
       createElement(type, props, ...children) {
@@ -77,7 +77,7 @@ function componentControls(fetch, configuration = {
   let cleanup;
   const events = new Map();
   const context = vm.createContext({
-    validateFileSignals, validateSqlSignals, defaultFlowTypeId, defaultFlowTypes, MonitoringSettings: () => null,
+    validateFileSignals, validateSqlSignals, defaultFlowTypeId, defaultFlowTypes, MonitoringSettings: () => null, AppUpdate: () => null, VersionBadge: () => null,
     React,
     AbortController,
     useState(initial) {

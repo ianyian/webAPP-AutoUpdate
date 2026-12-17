@@ -19,6 +19,7 @@ export function localAdminBoundary(req, res, next) {
     return;
   }
   if ((path === '/api/admin/runtime-user' || path === '/api/admin/test-connection' ||
+      (path.startsWith('/api/admin/app-update') && req.method !== 'GET') ||
       ((path === '/api/admin/configuration' || path.startsWith('/api/admin/configuration/')) && req.method !== 'GET')) && !canAdmin) {
     res.writeHead(403, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ message: 'Administration is available only from a browser on the hosting server.' }));

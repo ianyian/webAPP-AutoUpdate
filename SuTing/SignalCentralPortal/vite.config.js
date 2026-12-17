@@ -3,10 +3,6 @@ import react from '@vitejs/plugin-react';
 import { localAdminPlugin } from './local-access.mjs';
 
 export default defineConfig({
-  plugins: [localAdminPlugin, react()],
-  server: {
-    proxy: {
-      '/api': 'http://localhost:3002'
-    }
-  }
+  // The API and this client run in one process (server.mjs); no proxy needed.
+  plugins: [localAdminPlugin, react()]
 });

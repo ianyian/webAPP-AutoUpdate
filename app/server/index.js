@@ -11,6 +11,7 @@ const PORT = Number(process.env.PORT || 3001);
 const RUNTIME = process.env.RUNTIME_DIR || path.join(PKG_ROOT, 'runtime');
 const SHARE = process.env.RELEASE_SHARE || path.join(PKG_ROOT, '..', 'sample-releases');
 const VERSION_RE = /^\d+\.\d+\.\d+$/;
+const PREFIX = process.env.PACKAGE_PREFIX || 'webapp';
 const STARTED_AT = new Date().toISOString();
 
 const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
@@ -46,7 +47,7 @@ function listReleases() {
   }
   const map = new Map();
   for (const f of files) {
-    const m = /^webapp-(\d+\.\d+\.\d+)\.zip$/.exec(f);
+    const m = f.startsWith(`${PREFIX}-`) && /^(\d+\.\d+\.\d+)\.zip$/.exec(f.slice(PREFIX.length + 1));
     if (!m) continue;
     const st = fs.statSync(path.join(SHARE, f));
     map.set(m[1], { version: m[1], file: f, size: st.size, modified: st.mtime.toISOString(), onShare: true });
@@ -55,7 +56,7 @@ function listReleases() {
   const releases = [...map.values()]
     .map((r) => ({ ...r, installed: installed.includes(r.version), current: r.version === VERSION_INFO.version }))
     .sort((a, b) => compareVersions(b.version, a.version));
-  return { share: SHARE, shareError, current: VERSION_INFO.version, latest: releases[0] && releases[0].version, releases };
+  return { share: SHARE, shareError, current: VERSION_INFO.version, latest: (releases.find((r) => r.onShare) || {}).version, releases };
 }
 
 function readBody(req) {

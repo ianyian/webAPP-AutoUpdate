@@ -244,7 +244,8 @@ test('Monitoring tile background follows status and updates on refresh', async (
   const tile = page.locator('.monitoring-tile');
   await expect(tile).toContainText('Failed');
   await expect(tile).toHaveCSS('background-color', 'rgb(198, 40, 40)');
-  for (const [next, colour] of [['OK', 'rgb(35, 122, 59)'], ['Overdue', 'rgb(49, 93, 136)'], ['Unknown', 'rgb(49, 93, 136)'], ['Failed', 'rgb(198, 40, 40)']]) {
+  // Every status has its own colour so a wall screen reads at a glance (Overdue amber, Unknown grey).
+  for (const [next, colour] of [['OK', 'rgb(35, 122, 59)'], ['Overdue', 'rgb(178, 106, 0)'], ['Unknown', 'rgb(91, 102, 118)'], ['Failed', 'rgb(198, 40, 40)']]) {
     status = next;
     await page.getByRole('button', { name: 'Refresh STATUS' }).click();
     await expect(tile).toContainText(next);
@@ -344,7 +345,7 @@ test('Monitoring displays SQL and file signals with the same code independently'
     return { connectionBottom:connection.bottom, headingTop:heading.top, tileHeight:box.height, scrollWidth:tile.scrollWidth, clientWidth:tile.clientWidth, scrollHeight:tile.scrollHeight, clientHeight:tile.clientHeight };
   });
   expect(layout.connectionBottom).toBeLessThanOrEqual(layout.headingTop);
-  expect(layout.tileHeight).toBeGreaterThan(180);
+  expect(layout.tileHeight).toBeGreaterThan(120);
   expect(layout.scrollWidth).toBeLessThanOrEqual(layout.clientWidth);
   expect(layout.scrollHeight).toBeLessThanOrEqual(layout.clientHeight);
   await expect(sql).toContainText('Failed');

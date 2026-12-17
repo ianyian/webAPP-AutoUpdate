@@ -95,10 +95,22 @@ npm config delete strict-ssl   # 如果之前设置过 strict-ssl false，改回
 
 | 字段 | 说明 | 默认 |
 |---|---|---|
+| `packagePrefix` | 发布包文件名前缀（`<前缀>-x.y.z.zip`） | `webapp` |
+| `runtimeDir` | 版本目录、状态文件和共用数据（`data\`）的位置 | `./runtime` |
 | `releaseShare` | 发布包所在目录（可以是 UNC 共享路径） | `./sample-releases` |
 | `port` | Node 应用端口（IIS 转发到这里） | `3001` |
 | `keepVersions` | 本地保留几个版本用于回滚 | `5` |
 | `healthTimeoutSeconds` | 新版本多少秒内没起来就回滚 | `30` |
+
+## 一台服务器跑多个应用（Signal Central）
+
+launcher 可以带一个配置文件参数，每个应用一个 launcher 进程：
+
+```powershell
+node launcher\launcher.js config.signalcentral.example.json
+```
+
+Signal Central 的接入方式、本地测试和 IIS 部署步骤见 [SuTing/SignalCentralPortal/AUTO-UPDATE.md](SuTing/SignalCentralPortal/AUTO-UPDATE.md)。
 
 ## 注意（POC 未做的部分）
 
