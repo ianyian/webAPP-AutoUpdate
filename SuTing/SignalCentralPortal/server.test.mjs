@@ -1,0 +1,1068 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { once } from 'node:events';
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { tmpdir, userInfo } from 'node:os';
+import app, { createApp, firstFlowQueryTable, substituteSqlSignalPlaceholders } from './server.mjs';
+import { isHostAddress, localAdminBoundary } from './local-access.mjs';
+import { newFileSignal, newSqlSignal, validateConnectionSettings } from './monitoring-settings.mjs';
+import { defaultFlowTypes } from './flow-types.mjs';
+import { sqlSignalSample } from './sql-signal-sample.mjs';
+
+test('File signal settings persist, validate ranges and survive legacy configuration saves', async t => {
+  const directory=await mkdtemp(join(tmpdir(),'signal-monitoring-settings-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const file=join(directory,'configuration.json');
+  const api=await serveConfiguration(t,file);
+  const config={connection:{server:'SQL',database:'DB',timeout:30},paths:[],flowChecks:[],
+    fileSignals:[{...newFileSignal(),code:'ITEM',pattern:'*.xml',autoRefresh:0,frequency:60,maxWip:1440,overdue:0,paths:[{role:'Error',path:'\\\\server\\error',subfolders:true}]}]};
+  assert.equal((await api.save(config)).status,200);
+  const restarted=await serveConfiguration(t,file);
+  assert.deepEqual((await (await restarted.get()).json()).fileSignals,config.fileSignals);
+  for(const signal of [
+    {...config.fileSignals[0],code:''},{...config.fileSignals[0],pattern:''},
+    {...config.fileSignals[0],group:'Other'},{...config.fileSignals[0],direction:'Other'},
+    {...config.fileSignals[0],format:'Other'},{...config.fileSignals[0],failedWhen:'Other'},
+    {...config.fileSignals[0],frequency:61},
+    {...config.fileSignals[0],autoRefresh:-1},{...config.fileSignals[0],maxWip:1441},
+    {...config.fileSignals[0],overdue:1.5},{...config.fileSignals[0],enabled:'yes'},
+    {...config.fileSignals[0],paths:[{role:'Error',path:'',subfolders:false}]}
+  ]) {
+    assert.equal((await api.save({...config,fileSignals:[signal]})).status,400);
+    assert.deepEqual((await (await api.get()).json()).fileSignals,config.fileSignals);
+  }
+  assert.equal((await api.save({...config,fileSignals:[config.fileSignals[0],{...config.fileSignals[0],code:' item '}]})).status,400);
+  const {fileSignals,...legacySave}=config;
+  assert.equal((await api.save(legacySave)).status,200);
+  assert.deepEqual((await (await api.get()).json()).fileSignals,fileSignals);
+  assert.equal((await api.save({...config,fileSignals:[]})).status,200);
+  assert.deepEqual((await (await api.get()).json()).fileSignals,[]);
+});
+
+test('SQL and SFTP connection settings persist without exposing protected credentials', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'signal-connection-settings-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = join(directory, 'configuration.json');
+  const api = await serveConfiguration(t, file);
+  const configuration = {
+    connection: { server: 'SQL', database: 'DB', timeout: 30 }, paths: [], flowChecks: [], fileSignals: [],
+    sqlConnections: [{
+      id: 'erp', name: 'BAAN_ERP', server: 'erpdb01', database: 'baan_prd',
+      authentication: 'Windows (service account)', username: '', timeout: 30
+    }],
+    sftpServers: [{
+      id: 'customer-a', name: 'CUST_A_SFTP', host: 'sftp.customer-a.com', port: 22,
+      username: 'plant01', authentication: 'Private key file', privateKeyFile: 'D:\\SignalPortal\\Keys\\cust_a.ppk'
+    }]
+  };
+  assert.equal((await api.save(configuration)).status, 200);
+  const publicConfiguration = await (await api.get()).json();
+  assert.deepEqual(publicConfiguration.sqlConnections, [{ ...configuration.sqlConnections[0], hasSecret: false }]);
+  assert.deepEqual(publicConfiguration.sftpServers, [{ ...configuration.sftpServers[0], hasSecret: false }]);
+  const stored = JSON.parse(await readFile(file, 'utf8'));
+  assert.deepEqual(stored.sqlConnections, configuration.sqlConnections);
+  assert.deepEqual(stored.sftpServers, configuration.sftpServers);
+  assert.equal(validateConnectionSettings([{ ...configuration.sqlConnections[0], authentication: 'Other' }], []), 'Each SQL Server connection requires a server, database, authentication method, and timeout between 1 and 120 seconds.');
+  assert.match(validateConnectionSettings([], [{ ...configuration.sftpServers[0], port: 0 }]), /valid port/);
+  assert.equal((await api.save({ ...configuration, sqlConnections: [{ ...configuration.sqlConnections[0], name: '' }] })).status, 400);
+  assert.deepEqual((await (await api.get()).json()).sqlConnections, publicConfiguration.sqlConnections);
+});
+
+test('SQL signal settings persist, validate, and protect connection references', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'signal-sql-settings-'));
+  t.after(() => rm(directory, { recursive:true, force:true }));
+  const file = join(directory, 'configuration.json');
+  const api = await serveConfiguration(t, file);
+  const sqlConnection = { id:'erp', name:'BAAN_ERP', server:'sql', database:'db', timeout:30, authentication:'Windows (service account)', username:'' };
+  const signal = { ...newSqlSignal(), code:'WO_REL', description:'Work order release', connectionId:'erp', keyColumn:'TransId', query:`SELECT 'OK' AS Status,\nNULL AS ErrorMessage -- ${'x'.repeat(600)}`, autoRefresh:15, frequency:15, overdue:60 };
+  const configuration = { connection:{ server:'SQL', database:'DB', timeout:30 }, paths:[], flowChecks:[], fileSignals:[], sqlConnections:[sqlConnection], sftpServers:[], sqlSignals:[signal] };
+  assert.equal((await api.save(configuration)).status, 200);
+  assert.deepEqual((await (await api.get()).json()).sqlSignals, [signal]);
+  const restarted = await serveConfiguration(t, file);
+  assert.deepEqual((await (await restarted.get()).json()).sqlSignals, [signal]);
+  for (const invalid of [
+    { ...signal, code:'' }, { ...signal, query:' ' }, { ...signal, query:'x'.repeat(1000001) }, { ...signal, connectionId:'missing' },
+    { ...signal, autoRefresh:61 }, { ...signal, frequency:-1 }, { ...signal, overdue:1441 },
+    { ...signal, tileOrder:1.5 }, { ...signal, enabled:'true' }, { ...signal, colour:'red' }
+  ]) {
+    assert.equal((await api.save({ ...configuration, sqlSignals:[invalid] })).status, 400);
+  }
+  assert.equal((await api.save({ ...configuration, sqlSignals:[signal, { ...signal, code:' wo_rel ' }] })).status, 400);
+  assert.equal((await api.save({ ...configuration, sqlConnections:[] })).status, 400);
+  const { sqlSignals, ...legacy } = configuration;
+  assert.equal((await api.save(legacy)).status, 200);
+  assert.deepEqual((await (await api.get()).json()).sqlSignals, sqlSignals);
+  assert.equal((await api.save({ ...configuration, sqlConnections:[{ ...sqlConnection, name:'RENAMED' }] })).status, 200);
+  assert.equal((await (await api.get()).json()).sqlSignals[0].connectionId, 'erp');
+  assert.equal((await api.save({ ...configuration, sqlConnections:[], sqlSignals:[] })).status, 200);
+});
+
+test('Legacy SQL procedure settings are migrated to queries and persisted on save', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'signal-procedure-migration-'));
+  t.after(() => rm(directory, { recursive:true, force:true }));
+  const calls = [];
+  const file = join(directory, 'configuration.json');
+  const api = await serveConfiguration(t, file, { platform:'win32',
+    sqlOperation:async (connection, operation, parameters) => { calls.push({ connection, operation, parameters }); return JSON.stringify({ resultSets:[{ columns:['Status','ErrorMessage'], rows:[['OK',null]] }] }); } });
+  const sqlConnection = { id:'erp', name:'ERP', server:'SQL', database:'DB', timeout:30, authentication:'Windows (service account)', username:'' };
+  const { query, ...legacySignal } = { ...newSqlSignal(), code:'LEGACY', connectionId:'erp', frequency:60, overdue:0 };
+  await writeFile(file, JSON.stringify({ connection:{ server:'SQL', database:'DB', timeout:30 }, paths:[], flowChecks:[], fileSignals:[], sqlConnections:[sqlConnection], sqlSignals:[{ ...legacySignal, procedure:"dbo.[pro'c{ExpectedFrequencyInMin}]" }] }));
+  const config = await (await api.get()).json();
+  assert.match(config.sqlSignals[0].query, /pro''c' \+ NCHAR\(123\) \+ N'ExpectedFrequencyInMin/);
+  assert.equal('procedure' in config.sqlSignals[0], false);
+  assert.equal((await fetch(`http://127.0.0.1:${api.server.address().port}/api/monitoring-sql/LEGACY`)).status, 200);
+  assert.match(calls[0].parameters.query, /@ExpectedFrequencyInMin = 60, @OverdueWhenNothingInMin = 0/);
+  assert.match(calls[0].parameters.query, /N'ExpectedFrequencyInMin' \+ NCHAR\(125\)/);
+  assert.equal((await api.save(config)).status, 200);
+  const stored = JSON.parse(await readFile(file, 'utf8'));
+  assert.equal(stored.sqlSignals[0].query, config.sqlSignals[0].query);
+  assert.equal('procedure' in stored.sqlSignals[0], false);
+});
+
+test('SQL timestamp placeholder uses the selected time window in UTC', () => {
+  const now = Date.parse('2026-12-16T07:16:00.000Z');
+  for (const hours of [1, 6, 24, 168, 720]) {
+    const expected = new Date(now - hours * 3600000).toISOString();
+    assert.equal(substituteSqlSignalPlaceholders("SELECT '{LastUTCTimeStamp}', '{LastUTCTimeStamp}', {ExpectedFrequencyInMin}, {OverdueWhenNothingInMin}", 0, 1440, hours, now),
+      `SELECT '${expected}', '${expected}', 0, 1440`);
+  }
+});
+
+test('Generated SQL sample is saved and substituted for monitoring', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'signal-sql-sample-'));
+  t.after(() => rm(directory, { recursive:true, force:true }));
+  let executed;
+  const resultSets = [
+    { columns:['Status','ErrorMessage'], rows:[['OK',null]] },
+    { columns:['EventName','EventTimeUTC','ExpectedFrequencyInMin','OverdueWhenNothingInMin'], rows:[['Example event','2026-01-01','15','60']] }
+  ];
+  const api = await serveConfiguration(t, join(directory, 'configuration.json'), { platform:'win32',
+    sqlOperation:async (_connection, operation, parameters) => {
+      assert.equal(operation, 'monitoring-query');
+      executed = parameters.query;
+      return JSON.stringify({ resultSets });
+    } });
+  const sqlConnection = { id:'sample', name:'Sample', server:'SQL', database:'DB', timeout:30, authentication:'Windows (service account)', username:'' };
+  const signal = { ...newSqlSignal(), code:'SAMPLE', connectionId:'sample', query:sqlSignalSample, frequency:15, overdue:60 };
+  assert.equal((await api.save({ connection:{ timeout:30 }, paths:[], flowChecks:[], sqlConnections:[sqlConnection], sqlSignals:[signal] })).status, 200);
+  assert.equal((await (await api.get()).json()).sqlSignals[0].query, sqlSignalSample);
+  const response = await fetch(`http://127.0.0.1:${api.server.address().port}/api/monitoring-sql/SAMPLE?hours=6`);
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).resultSets, resultSets);
+  assert.match(executed, /DECLARE @ExpectedFrequencyInMin int = 15;/);
+  assert.match(executed, /DECLARE @OverdueWhenNothingInMin int = 60;/);
+  assert.match(executed, /DECLARE @LastUTCTimeStamp datetimeoffset = '\d{4}-\d\d-\d\dT[^']+Z';/);
+  assert.doesNotMatch(executed, /\{(?:ExpectedFrequencyInMin|OverdueWhenNothingInMin|LastUTCTimeStamp)\}/);
+});
+
+test('SQL monitoring runs the configured query and reports its status independently of file signals', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'signal-sql-monitoring-'));
+  t.after(() => rm(directory, { recursive:true, force:true }));
+  const calls = [];
+  let output = JSON.stringify({ resultSets:[
+    { columns:['Status','ErrorMessage'], rows:[['Failed','Order missing'], ['OK',null]] },
+    { columns:['ID','Value'], rows:[['1',null], ['2','hello']] },
+    { columns:['Empty'], rows:[] }
+  ] });
+  const api = await serveConfiguration(t, join(directory, 'configuration.json'), { platform:'win32',
+    sqlOperation:async (connection, operation, parameters) => { calls.push({ connection, operation, parameters }); if (output instanceof Error) throw output; return output; } });
+  const sqlConnection = { id:'erp', name:'ERP', server:'SQL', database:'DB', timeout:30, authentication:'Windows (service account)', username:'' };
+  const query = 'DECLARE @a int = {ExpectedFrequencyInMin};\nSET @a = {ExpectedFrequencyInMin};\nSELECT {OverdueWhenNothingInMin}, {OverdueWhenNothingInMin};';
+  const sqlSignal = { ...newSqlSignal(), code:'ITEM', connectionId:'erp', query, frequency:15, overdue:120 };
+  const fileSignal = { ...newFileSignal(), code:'ITEM', pattern:'*.txt' };
+  const config = { connection:{ server:'SQL', database:'DB', timeout:30 }, paths:[], flowChecks:[],
+    fileSignals:[fileSignal], sqlConnections:[sqlConnection], sqlSignals:[sqlSignal, { ...sqlSignal, code:'DISABLED', enabled:false }] };
+  assert.equal((await api.save(config)).status, 200);
+  const base = `http://127.0.0.1:${api.server.address().port}/api/monitoring`;
+  const list = await (await fetch(base)).json();
+  assert.deepEqual(list.map(({ code, type }) => [code, type]), [['ITEM', undefined], ['ITEM', 'sql']]);
+  assert.equal(list[1].server, sqlConnection.server);
+  assert.equal(list[1].database, sqlConnection.database);
+  assert.equal('server' in list[0], false);
+  assert.equal('database' in list[0], false);
+  assert.equal('username' in list[1], false);
+  assert.equal('authentication' in list[1], false);
+  assert.equal('_secret' in list[1], false);
+  assert.equal(JSON.stringify(list).includes(query), false);
+  const sqlBase = base.replace('/api/monitoring', '/api/monitoring-sql');
+  for (const suffix of ['?hours=0', '?hours=2', '?hours=1.5', '?hours=1&hours=6', '?hours=abc']) {
+    assert.equal((await fetch(`${sqlBase}/ITEM${suffix}`)).status, 400);
+  }
+  assert.equal(calls.length, 0);
+  assert.equal((await fetch(`${sqlBase}/DISABLED`)).status, 404);
+  let response = await fetch(`${sqlBase}/ITEM`);
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('cache-control'), /no-store/);
+  let result = await response.json();
+  assert.equal(result.status, 'Failed');
+  assert.equal(result.errorMessage, 'Order missing');
+  assert.deepEqual(result.resultSets, JSON.parse(output).resultSets);
+  assert.ok(Number.isFinite(Date.parse(result.checkedAt)));
+  assert.equal(calls[0].operation, 'monitoring-query');
+  assert.deepEqual(calls[0].parameters, { authentication:'Windows (service account)', username:'', password:'', query:'DECLARE @a int = 15;\nSET @a = 15;\nSELECT 120, 120;' });
+  const updatedSignal = { ...sqlSignal, frequency:0, overdue:1440 };
+  assert.equal((await api.save({ ...config, sqlConnections:[{ ...sqlConnection, server:'SQL-NEW', database:'DB-NEW' }], sqlSignals:[updatedSignal] })).status, 200);
+  const updatedList = await (await fetch(base)).json();
+  assert.equal(updatedList[1].server, 'SQL-NEW');
+  assert.equal(updatedList[1].database, 'DB-NEW');
+  output = JSON.stringify({ resultSets:[{ columns:['STATUS','errormessage'], rows:[['OK',null]] }] });
+  result = await (await fetch(`${sqlBase}/ITEM`)).json();
+  assert.equal(result.status, 'OK');
+  assert.equal(result.errorMessage, null);
+  assert.equal(calls[1].parameters.query, 'DECLARE @a int = 0;\nSET @a = 0;\nSELECT 1440, 1440;');
+  const maxFrequency = { ...sqlSignal, frequency:60, overdue:0, query:'SELECT {ExpectedFrequencyInMin}, {OverdueWhenNothingInMin}, {Other};' };
+  assert.equal((await api.save({ ...config, sqlSignals:[maxFrequency] })).status, 200);
+  await fetch(`${sqlBase}/ITEM`);
+  assert.equal(calls[2].parameters.query, 'SELECT 60, 0, {Other};');
+  assert.equal((await api.save({ ...config, sqlSignals:[{ ...sqlSignal, query:"SELECT '{LastUTCTimeStamp}';" }] })).status, 200);
+  for (const hours of [1, 6, 24, 168, 720]) {
+    const before = Date.now();
+    assert.equal((await fetch(`${sqlBase}/ITEM?hours=${hours}`)).status, 200);
+    const after = Date.now();
+    const sent = calls.at(-1).parameters.query;
+    const timestamp = Date.parse(sent.match(/SELECT '([^']+)';/)[1]);
+    assert.ok(timestamp >= before - hours * 3600000 && timestamp <= after - hours * 3600000);
+  }
+  for (const resultSets of [
+    [], [{ columns:['Status','ErrorMessage'], rows:[] }],
+    [{ columns:['Status','ErrorMessage'], rows:[['Other',null]] }],
+    [{ columns:['Status','ErrorMessage'], rows:[[null,'error']] }],
+    [{ columns:['Status'], rows:[['OK']] }],
+    [{ columns:['Status','status','ErrorMessage'], rows:[['OK','OK',null]] }]
+  ]) {
+    output = JSON.stringify({ resultSets });
+    response = await fetch(`${sqlBase}/ITEM`);
+    assert.equal(response.status, 502);
+    const invalid = await response.json();
+    assert.match(invalid.message, /first result table/i);
+    assert.deepEqual(invalid.resultSets, resultSets);
+  }
+  output = JSON.stringify({ resultSets:[{ columns:['Status'], rows:[[42]] }] });
+  assert.equal((await fetch(`${sqlBase}/ITEM`)).status, 502);
+  output = 'invalid json';
+  assert.equal((await fetch(`${sqlBase}/ITEM`)).status, 502);
+  output = new Error('SQL execution failed');
+  assert.equal((await fetch(`${sqlBase}/ITEM`)).status, 502);
+  const script = await readFile(new URL('./sql-server.ps1', import.meta.url), 'utf8');
+  assert.match(script, /\$command\.CommandType = \[System\.Data\.CommandType\]::Text/);
+  assert.match(script, /\$command\.CommandText = \$configuration\.query/);
+  assert.match(script, /Read-SqlResultSets \$reader/);
+});
+
+test('SQL result reader serializes all tables, rows, NULLs and binary values', t => {
+  if (process.platform !== 'win32') return t.skip('Windows PowerShell is required.');
+  const helper = fileURLToPath(new URL('./sql-resultsets.ps1', import.meta.url)).replaceAll("'", "''");
+  const script = `
+    . '${helper}'
+    $data = New-Object System.Data.DataSet
+    $first = New-Object System.Data.DataTable
+    [void]$first.Columns.Add('Status', [string]); [void]$first.Columns.Add('ErrorMessage', [string])
+    $row = $first.NewRow(); $row[0] = 'OK'; $row[1] = [DBNull]::Value; $first.Rows.Add($row)
+    [void]$data.Tables.Add($first)
+    $second = New-Object System.Data.DataTable
+    [void]$second.Columns.Add('Id', [int]); [void]$second.Columns.Add('Data', [byte[]])
+    $row = $second.NewRow(); $row[0] = 42; $row[1] = [byte[]](0, 255); $second.Rows.Add($row)
+    [void]$data.Tables.Add($second)
+    $empty = New-Object System.Data.DataTable; [void]$empty.Columns.Add('Empty', [string]); [void]$data.Tables.Add($empty)
+    $reader = $data.CreateDataReader()
+    [ordered]@{ resultSets = (Read-SqlResultSets $reader) } | ConvertTo-Json -Depth 6 -Compress
+  `;
+  const actual = JSON.parse(execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding:'utf8' }));
+  assert.deepEqual(actual.resultSets, [
+    { columns:['Status','ErrorMessage'], rows:[['OK',null]] },
+    { columns:['Id','Data'], rows:[['42','AP8=']] },
+    { columns:['Empty'], rows:[] }
+  ]);
+});
+
+test('SQL and SFTP authentication credentials are DPAPI-protected and omitted from API reads', async t => {
+  if (process.platform !== 'win32') return t.skip('Windows DPAPI is required.');
+  const directory = await mkdtemp(join(tmpdir(), 'signal-protected-credentials-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = join(directory, 'configuration.json');
+  const operations = [];
+  const api = await serveConfiguration(t, file, {
+    platform: 'win32',
+    sqlOperation: async (connection, operation, parameters) => {
+      operations.push({ connection, operation, parameters });
+      if (operation === 'monitoring-query') return JSON.stringify({ resultSets:[{ columns:['Status','ErrorMessage'], rows:[['OK',null]] }] });
+      return 'tested';
+    }
+  });
+  const configuration = {
+    connection: { server: 'SQL', database: 'DB', timeout: 30 }, paths: [], flowChecks: [], fileSignals: [],
+    sqlConnections: [{
+      id: 'erp', name: 'BAAN_ERP', server: 'erpdb01', database: 'baan_prd',
+      authentication: 'SQL account', username: 'admin', password: 'sql-secret', timeout: 30
+    }],
+    sftpServers: [{
+      id: 'customer-b', name: 'CUST_B_SFTP', host: 'sftp.customer-b.net', port: 2222,
+      username: 'jb_plant', authentication: 'Password', password: 'sftp-secret', privateKeyFile: ''
+    }]
+  };
+  assert.equal((await api.save(configuration)).status, 200);
+  const publicConfiguration = await (await api.get()).json();
+  assert.equal(publicConfiguration.sqlConnections[0].hasSecret, true);
+  assert.equal(publicConfiguration.sftpServers[0].hasSecret, true);
+  assert.equal('password' in publicConfiguration.sqlConnections[0], false);
+  assert.equal('password' in publicConfiguration.sftpServers[0], false);
+  const stored = await readFile(file, 'utf8');
+  assert.doesNotMatch(stored, /sql-secret|sftp-secret/);
+  const storedConfiguration = JSON.parse(stored);
+  assert.ok(storedConfiguration.sqlConnections[0]._secret);
+  assert.ok(storedConfiguration.sftpServers[0]._secret);
+  const updated = {
+    ...configuration,
+    sqlConnections: [{ ...publicConfiguration.sqlConnections[0], password: '' }],
+    sftpServers: [{ ...publicConfiguration.sftpServers[0], password: '' }]
+  };
+  assert.equal((await api.save(updated)).status, 200);
+  assert.equal((await (await api.get()).json()).sqlConnections[0].hasSecret, true);
+  assert.equal((await (await api.get()).json()).sftpServers[0].hasSecret, true);
+  const testResult = await api.testSqlConnection({
+    id: 'erp', server: 'erpdb01', database: 'baan_prd', timeout: 30,
+    authentication: 'SQL account', username: 'admin'
+  });
+  assert.equal(testResult.status, 200);
+  assert.equal((await testResult.json()).success, true);
+  assert.deepEqual(operations[0], {
+    connection: { server: 'erpdb01', database: 'baan_prd', timeout: 30 },
+    operation: 'test',
+    parameters: { authentication: 'SQL account', username: 'admin', password: 'sql-secret' }
+  });
+  const monitoringConfig = { ...updated, sqlSignals:[{ ...newSqlSignal(), code:'SQLMON', connectionId:'erp', query:"SELECT 'OK' AS Status, NULL AS ErrorMessage" }] };
+  assert.equal((await api.save(monitoringConfig)).status, 200);
+  const monitoringResponse = await fetch(`http://127.0.0.1:${api.server.address().port}/api/monitoring-sql/SQLMON`);
+  assert.equal(operations[1].operation, 'monitoring-query');
+  assert.equal(operations[1].parameters.password, 'sql-secret');
+  assert.equal(monitoringResponse.status, 200);
+  assert.equal((await monitoringResponse.json()).status, 'OK');
+});
+
+test('Configuration export and staged import round-trip all sections without writing until save', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'signal-config-transfer-'));
+  t.after(() => rm(directory, { recursive:true, force:true }));
+  const file = join(directory, 'configuration.json');
+  const api = await serveConfiguration(t, file);
+  const transfer = (action, body) => fetch(`http://127.0.0.1:${api.server.address().port}/api/admin/configuration/${action}`, {
+    method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify(body)
+  });
+  const configuration = {
+    connection:{ server:'SQL', database:'DB', timeout:30 },
+    paths:[{ name:'Inbox', value:'C:\\signals', monitoring:false, signalType:'Custom', threshold:9 }],
+    flowChecks:[{ name:'Flow', server:'OTHER', database:'FlowDB', query:"SELECT N'Unicode \u4e2d' WHERE sn=@sn", enabled:false, checkFileExists:true, filePath:'C:\\flow' }],
+    fileSignals:[{ ...newFileSignal(), code:'FILE', pattern:'*.xml' }],
+    sqlConnections:[{ id:'sql', name:'SQL connection', server:'SERVER', database:'SIGNALS', timeout:45, authentication:'Windows (service account)', username:'' }],
+    sftpServers:[{ id:'sftp', name:'SFTP', host:'files', port:22, username:'reader', authentication:'Private key file', privateKeyFile:'C:\\keys\\reader.ppk' }],
+    sqlSignals:[{ ...newSqlSignal(), code:'SQL', connectionId:'sql', query:"SELECT 'OK' AS Status, NULL AS ErrorMessage" }]
+  };
+  assert.equal((await api.save(configuration)).status, 200);
+  const original = await readFile(file, 'utf8');
+  const response = await transfer('export', { ...configuration, connection:{ ...configuration.connection, timeout:45 } });
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('content-disposition'), /attachment/);
+  const exported = await response.json();
+  assert.equal(exported.version, 1);
+  assert.deepEqual(exported.configuration.connection, { timeout:45 });
+  for (const section of ['paths','flowChecks','fileSignals','sqlSignals']) assert.deepEqual(exported.configuration[section], configuration[section]);
+  assert.equal(await readFile(file, 'utf8'), original);
+  const imported = await transfer('import', exported);
+  assert.equal(imported.status, 200);
+  const staged = (await imported.json()).configuration;
+  assert.equal(await readFile(file, 'utf8'), original);
+  assert.equal((await api.save(staged)).status, 200);
+  assert.deepEqual((await (await api.get()).json()).connection, { timeout:45 });
+  const legacy = { ...exported, configuration: { ...exported.configuration, connection: { server:'OLD', database:'OLDDB', timeout:17 } } };
+  const legacyImport = await transfer('import', legacy);
+  assert.equal(legacyImport.status, 200);
+  assert.deepEqual((await legacyImport.json()).configuration.connection, { timeout:17 });
+  const saved = await readFile(file, 'utf8');
+  for (const invalid of [
+    {}, { ...exported, version:2 },
+    { ...exported, configuration:{ ...exported.configuration, paths:undefined } },
+    { ...exported, configuration:{ ...exported.configuration, connection:{ server:'' } } },
+    { ...exported, configuration:{ ...exported.configuration, sqlSignals:[{ ...configuration.sqlSignals[0], connectionId:'missing' }] } }
+  ]) {
+    assert.equal((await transfer('import', invalid)).status, 400);
+    assert.equal(await readFile(file, 'utf8'), saved);
+  }
+});
+
+test('Configuration transfer preserves DPAPI credentials and rejects undecryptable imports', async t => {
+  if (process.platform !== 'win32') return t.skip('Windows DPAPI is required.');
+  const directory = await mkdtemp(join(tmpdir(), 'signal-config-secret-transfer-'));
+  t.after(() => rm(directory, { recursive:true, force:true }));
+  const file = join(directory, 'configuration.json');
+  const api = await serveConfiguration(t, file, { platform:'win32' });
+  const transfer = (action, body) => fetch(`http://127.0.0.1:${api.server.address().port}/api/admin/configuration/${action}`, {
+    method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify(body)
+  });
+  const config = {
+    connection:{ server:'SQL', database:'DB', timeout:30 }, paths:[], flowChecks:[], fileSignals:[], sqlSignals:[],
+    sqlConnections:[{ id:'sql', name:'SQL', server:'SERVER', database:'DB', timeout:30, authentication:'SQL account', username:'reader', password:'sql-export-secret' }],
+    sftpServers:[{ id:'sftp', name:'SFTP', host:'files', port:22, username:'reader', authentication:'Private key file', privateKeyFile:'C:\\keys\\id', password:'key-export-secret' }]
+  };
+  assert.equal((await api.save(config)).status, 200);
+  const publicConfig = await (await api.get()).json();
+  const response = await transfer('export', publicConfig);
+  assert.equal(response.status, 200);
+  const exported = await response.json();
+  assert.doesNotMatch(JSON.stringify(exported), /sql-export-secret|key-export-secret|"password"/);
+  assert.ok(exported.configuration.sqlConnections[0].protectedSecret);
+  assert.ok(exported.configuration.sftpServers[0].protectedSecret);
+  assert.equal('protectedSecret' in publicConfig.sqlConnections[0], false);
+  const invalid = structuredClone(exported);
+  invalid.configuration.sqlConnections[0].protectedSecret = 'not-a-dpapi-secret';
+  const bad = await transfer('import', invalid);
+  assert.equal(bad.status, 400);
+  assert.match((await bad.json()).message, /same Windows account and machine/);
+  assert.equal((await api.save({ ...config, sqlConnections:[], sftpServers:[] })).status, 200);
+  const stagedResponse = await transfer('import', exported);
+  assert.equal(stagedResponse.status, 200);
+  const staged = (await stagedResponse.json()).configuration;
+  assert.equal((await (await api.get()).json()).sqlConnections.length, 0);
+  assert.equal((await api.save(staged)).status, 200);
+  const stored = JSON.parse(await readFile(file, 'utf8'));
+  assert.equal(stored.sqlConnections[0]._secret, exported.configuration.sqlConnections[0].protectedSecret);
+  assert.equal(stored.sftpServers[0]._secret, exported.configuration.sftpServers[0].protectedSecret);
+  assert.equal('protectedSecret' in stored.sqlConnections[0], false);
+});
+
+test('Flow types migrate legacy checks, persist, export, and execute only the selected type', async t => {
+  const directory=await mkdtemp(join(tmpdir(),'signal-flow-types-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const file=join(directory,'configuration.json');
+  const calls=[];
+  const api=await serveConfiguration(t,file,{platform:'win32',sqlOperation:async (_connection,_operation,parameters)=>{
+    calls.push(parameters.query);
+    return JSON.stringify({hasRecords:false,resultSets:[]});
+  }});
+  const legacy={connection:{server:'SQL',database:'DB',timeout:30},paths:[],flowChecks:[
+    {name:'Existing',server:'SQL',database:'DB',query:'SELECT * FROM Existing',enabled:true,checkFileExists:false,filePath:''}
+  ]};
+  await writeFile(file,JSON.stringify(legacy));
+  const config=await (await api.get()).json();
+  assert.deepEqual(config.flowTypes,[{id:'unit-flow-type',name:'unit flow type',description:'Unit flow checks'}]);
+  const next={...config,flowTypes:[...config.flowTypes,{id:'package',name:'Package flow',description:'Package checks'}],
+    flowChecks:[...config.flowChecks,{...config.flowChecks[0],flowTypeId:'package',name:'Package',query:'SELECT * FROM Packages'}]};
+  assert.equal((await api.save(next)).status,200);
+  const post=body=>fetch(`http://127.0.0.1:${api.server.address().port}/api/flow-checking`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  assert.equal((await post({serialNumber:'SN',flowTypeId:'package'})).status,200);
+  assert.deepEqual(calls,['SELECT * FROM Packages']);
+  const unit=await (await post({serialNumber:'SN',flowTypeId:'unit-flow-type'})).json();
+  assert.equal(unit.results[0].name,'Existing');
+  assert.deepEqual(calls,['SELECT * FROM Packages','SELECT * FROM Existing']);
+  assert.equal((await post({serialNumber:'SN',flowTypeId:'missing'})).status,400);
+  for(const invalid of [
+    {...next,flowTypes:[]},
+    {...next,flowTypes:[...next.flowTypes,{id:'duplicate',name:' PACKAGE FLOW ',description:''}]},
+    {...next,flowChecks:[{...next.flowChecks[0],flowTypeId:'missing'}]}
+  ])assert.equal((await api.save(invalid)).status,400);
+  const restarted=await serveConfiguration(t,file);
+  assert.deepEqual((await (await restarted.get()).json()).flowTypes,next.flowTypes);
+  const exported=await fetch(`http://127.0.0.1:${api.server.address().port}/api/admin/configuration/export`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(next)});
+  assert.deepEqual((await exported.json()).configuration.flowTypes,next.flowTypes);
+});
+
+test('Flow query table identification handles SQL names, comments and literals', () => {
+  for (const [query, expected] of [
+    ['SELECT * FROM Units WHERE sn=@sn', 'Units'],
+    ['SELECT * FROM [my db].[dbo].[Part Table] AS p JOIN Other o ON 1=1', '[my db].[dbo].[Part Table]'],
+    ['SELECT * FROM "dbo"."Unit"', '"dbo"."Unit"'],
+    ["SELECT 'FROM fake' AS text -- FROM nope\n FROM dbo.Real", 'dbo.Real'],
+    ['/* FROM fake */ SELECT * FROM (SELECT * FROM [Actual]) q', '[Actual]'],
+    ['WITH x AS (SELECT * FROM dbo.Source) SELECT * FROM x', 'dbo.Source'],
+    ['SELECT 1', null],
+    ['SELECT * FROM OPENJSON(@sn)', null],
+    ['SELECT * FROM #temp', '#temp']
+  ]) assert.equal(firstFlowQueryTable(query), expected, query);
+});
+
+test('Flow execution uses saved queries and bound serial numbers with independent results', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'signal-flow-run-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const calls = [];
+  const api = await serveConfiguration(t, join(directory, 'configuration.json'), {
+    platform: 'win32',
+    sqlOperation: async (...args) => {
+      calls.push(args);
+      if(args[0].server==='Broken')throw new Error('Query denied.');
+      return JSON.stringify({ hasRecords: args[0].server==='Found', resultSets: [{columns:['ID','ID'],rows:args[0].server==='Found'?[['42',null],['43','世界']]:[]}] });
+    }
+  });
+  const post=body=>fetch(`http://127.0.0.1:${api.server.address().port}/api/flow-checking`,{
+    method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)
+  });
+  assert.equal((await post({serialNumber:' '})).status,400);
+  const checks=['Found','Broken','Empty'].map(server=>({name:server,server,database:'FlowDB',query:'SELECT * FROM Units WHERE SN = @sn'}));
+  await api.save({connection:{server:'Default',database:'DefaultDB',timeout:15},paths:[],flowChecks:checks});
+  const serialNumber="SN'世界; DROP TABLE Units;--";
+  const response=await post({serialNumber,query:'untrusted client query'});
+  assert.equal(response.status,200);
+  assert.deepEqual((await response.json()).results,[
+    {name:'Found',hasRecords:true,error:null,resultSets:[{columns:['ID','ID'],rows:[['42',null],['43','世界']]}],source:'Units',checkIndex:0},{name:'Broken',hasRecords:null,error:'Query denied.'},{name:'Empty',hasRecords:false,error:null,resultSets:[{columns:['ID','ID'],rows:[]}],source:'Units'}
+  ]);
+  assert.equal(calls.length,3);
+  assert.deepEqual(calls[0],[{server:'Found',database:'FlowDB',timeout:15},'flow',{query:checks[0].query,serialNumber,includeRows:true}]);
+});
+
+test('Disabled flow checks are skipped and drill-down uses the saved check index', async t => {
+  const directory=await mkdtemp(join(tmpdir(),'signal-enabled-flow-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const calls=[];
+  const api=await serveConfiguration(t,join(directory,'configuration.json'),{
+    platform:'win32',
+    sqlOperation:async (settings,operation,params)=>{
+      calls.push({server:settings.server,operation});
+      if(operation==='drilldown')return JSON.stringify({hasRecords:true,resultSets:[{columns:['ID'],rows:[[params.value]]}]});
+      return JSON.stringify({hasRecords:true,resultSets:[{columns:['PartID'],rows:[['42']]}]});
+    }
+  });
+  const flowChecks=['First','Disabled','Last'].map((name,index)=>({name,server:name,database:'DB',query:'SELECT 1',enabled:index!==1}));
+  const config={connection:{server:'Default',database:'DB',timeout:15},paths:[],flowChecks};
+  await api.save(config);
+  const post=(path,body)=>fetch(`http://127.0.0.1:${api.server.address().port}/api/flow-checking${path}`,{
+    method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)
+  });
+  const body=await (await post('',{serialNumber:'SN'})).json();
+  assert.deepEqual(body.results.map(item=>item.name),['First','Last']);
+  assert.deepEqual(calls.map(call=>call.server),['First','Last']);
+  const last=body.results[1];
+  assert.equal(last.checkIndex,2);
+  const detail=await post('/drilldown',{index:last.checkIndex,column:'PartID',value:'42',token:last.resultSets[0].drilldowns[0][0]});
+  assert.equal(detail.status,200);
+  assert.equal(calls.at(-1).server,'Last');
+  await api.save({...config,flowChecks:flowChecks.map(check=>({...check,enabled:false}))});
+  assert.deepEqual((await (await post('',{serialNumber:'SN'})).json()).results,[]);
+  assert.equal((await post('/drilldown',{index:2,column:'PartID',value:'42',token:last.resultSets[0].drilldowns[0][0]})).status,400);
+});
+
+test('Flow checks run concurrently with a limit and return results in configured order', async t => {
+  const directory=await mkdtemp(join(tmpdir(),'signal-flow-concurrency-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const started=[];
+  const pending=new Map();
+  let cleaningUp=false;
+  const api=await serveConfiguration(t,join(directory,'configuration.json'),{
+    platform:'win32',
+    sqlOperation:settings=>new Promise((resolve,reject)=>{
+      if(cleaningUp){reject(new Error('Test cleanup'));return}
+      started.push(settings.server);
+      pending.set(settings.server,{resolve,reject});
+    })
+  });
+  const checks=Array.from({length:7},(_,i)=>({name:`Check${i}`,server:`Check${i}`,database:'DB',query:'SELECT 1'}));
+  assert.equal((await api.save({connection:{server:'Default',database:'DB',timeout:15},paths:[],flowChecks:checks})).status,200);
+  const responsePromise=fetch(`http://127.0.0.1:${api.server.address().port}/api/flow-checking`,{
+    method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({serialNumber:'SN'})
+  });
+  const waitFor=async condition=>{
+    const deadline=Date.now()+1500;
+    while(!condition()&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,10));
+    assert.ok(condition(),'Expected concurrent checks to start');
+  };
+  const complete=name=>pending.get(name).resolve(JSON.stringify({hasRecords:true,resultSets:[{columns:['PartID'],rows:[[name]]}]}));
+  try {
+    await waitFor(()=>started.length>=5);
+    assert.deepEqual(started,checks.slice(0,5).map(check=>check.name));
+    complete('Check4');
+    await waitFor(()=>started.length===6);
+    pending.get('Check3').reject(new Error('Query failed.'));
+    await waitFor(()=>started.length===7);
+    for(const name of ['Check6','Check5','Check2','Check1','Check0'])complete(name);
+    const results=(await (await responsePromise).json()).results;
+    assert.deepEqual(results.map(result=>result.name),checks.map(check=>check.name));
+    assert.equal(results[3].error,'Query failed.');
+    assert.ok(results.filter(result=>!result.error).every(result=>result.hasRecords));
+    assert.ok(results[6].resultSets[0].drilldowns[0][0]);
+  } finally {
+    cleaningUp=true;
+    for(const entry of pending.values())entry.reject(new Error('Test cleanup'));
+    await responsePromise.catch(()=>{});
+  }
+});
+
+test('Flow file checks search the configured path for the first returned column value',async t=>{
+  const directory=await mkdtemp(join(tmpdir(),'signal-flow-files-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const folder=join(directory,'drop');
+  await mkdir(folder);
+  await mkdir(join(folder,'a-directory'));
+  await writeFile(join(folder,'SN-1.xml'),'x');
+  await writeFile(join(directory,'outside.xml'),'x');
+  const values={Found:'  SN-1.xml  ',Missing:'  SN-2.xml  ',Directory:'a-directory',Blank:null,Escape:'..\\outside.xml',NoRows:undefined,BadPath:'SN-1.xml'};
+  const api=await serveConfiguration(t,join(directory,'configuration.json'),{
+    platform:'win32',
+    sqlOperation:async (settings,operation,parameters)=>JSON.stringify(settings.server==='NoRows'?{hasRecords:false,firstValue:null}:
+      {hasRecords:true,firstValue:values[settings.server],...(parameters.includeRows?{resultSets:[{columns:['FileName'],rows:[[values[settings.server]]]}]}:{})})
+  });
+  const checks=Object.keys(values).map(server=>({name:server,server,database:'FlowDB',query:'SELECT FileName FROM Units WHERE SN = @sn',checkFileExists:true,filePath:server==='BadPath'?join(directory,'missing'):folder}));
+  checks.push({name:'Unchecked',server:'Missing',database:'FlowDB',query:'SELECT 1',checkFileExists:false,filePath:''});
+  assert.equal((await api.save({connection:{server:'Default',database:'DefaultDB',timeout:15},paths:[],flowChecks:checks})).status,200);
+  const response=await fetch(`http://127.0.0.1:${api.server.address().port}/api/flow-checking`,{
+    method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({serialNumber:'SN-1'})
+  });
+  const results=Object.fromEntries((await response.json()).results.map(result=>[result.name,result]));
+  assert.deepEqual(results.Found,{name:'Found',hasRecords:true,error:null,filePath:join(folder,'SN-1.xml')});
+  assert.deepEqual(results.Missing,{name:'Missing',hasRecords:false,error:null,source:join(folder,'SN-2.xml')});
+  assert.deepEqual(results.Directory,{name:'Directory',hasRecords:false,error:null,source:join(folder,'a-directory')});
+  assert.deepEqual(results.NoRows,{name:'NoRows',hasRecords:false,error:null,source:folder});
+  assert.deepEqual(results.Unchecked,{name:'Unchecked',hasRecords:true,error:null,resultSets:[{columns:['FileName'],rows:[['  SN-2.xml  ']]}],source:'the SQL query',checkIndex:checks.length-1});
+  assert.match(results.Blank.error,/did not return a file name/);
+  assert.match(results.Escape.error,/not a plain file name/);
+  assert.match(results.BadPath.error,/Unable to access network path/);
+  for(const name of ['Blank','Escape','BadPath'])assert.equal(results[name].hasRecords,null);
+});
+
+test('Empty flow results report the query table or configured file path', async t => {
+  const directory=await mkdtemp(join(tmpdir(),'signal-flow-source-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const api=await serveConfiguration(t,join(directory,'configuration.json'),{
+    platform:'win32',
+    sqlOperation:async (settings,operation,parameters)=>JSON.stringify(parameters.includeRows
+      ? {hasRecords:false,resultSets:[{columns:['ID'],rows:[]}]}
+      : {hasRecords:settings.server==='MissingFile',firstValue:'absent.xml'})
+  });
+  const check=(name,query,extra={})=>({name,server:name,database:'DB',query,...extra});
+  const flowChecks=[
+    check('Table','SELECT * FROM [dbo].[Some Table] WHERE SN=@sn'),
+    check('Fallback','SELECT 1 WHERE 1=0'),
+    check('EmptyFileQuery','SELECT 1 WHERE 1=0',{checkFileExists:true,filePath:directory}),
+    check('MissingFile','SELECT 1',{checkFileExists:true,filePath:directory})
+  ];
+  assert.equal((await api.save({connection:{server:'Default',database:'DB',timeout:15},paths:[],flowChecks})).status,200);
+  const response=await fetch(`http://127.0.0.1:${api.server.address().port}/api/flow-checking`,{
+    method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({serialNumber:'SN'})
+  });
+  assert.equal(response.status,200);
+  const {results}=await response.json();
+  assert.deepEqual(results.map(result=>result.source),['[dbo].[Some Table]','the SQL query',directory,join(directory,'absent.xml')]);
+  assert.ok(results.every(result=>result.hasRecords===false&&result.error===null));
+});
+
+test('Flow execution rejects malformed result grids without affecting other checks', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'signal-flow-grid-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const api = await serveConfiguration(t, join(directory, 'configuration.json'), {
+    platform: 'win32',
+    sqlOperation: async settings => JSON.stringify(settings.server === 'Invalid'
+      ? {hasRecords:true,resultSets:[{columns:['a','b'],rows:[['one']]}]}
+      : {hasRecords:true,resultSets:[{columns:['x'],rows:[]},{columns:['x'],rows:[['ok']]}]})
+  });
+  const flowChecks=['Invalid','Valid'].map(name=>({name,server:name,database:'DB',query:'SELECT 1'}));
+  assert.equal((await api.save({connection:{server:'Default',database:'DB',timeout:15},paths:[],flowChecks})).status,200);
+  const response=await fetch(`http://127.0.0.1:${api.server.address().port}/api/flow-checking`,{
+    method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({serialNumber:'SN'})
+  });
+  const {results}=await response.json();
+  assert.deepEqual(results[0],{name:'Invalid',hasRecords:null,error:'SQL Server returned invalid flow result rows.'});
+  assert.deepEqual(results[1],{name:'Valid',hasRecords:true,error:null,resultSets:[{columns:['x'],rows:[]},{columns:['x'],rows:[['ok']]}],source:'the SQL query',checkIndex:1});
+});
+
+test('Flow drill-down uses signed result cells, mapped tables and the saved connection', async t => {
+  const directory=await mkdtemp(join(tmpdir(),'signal-drilldown-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const calls=[];
+  const api=await serveConfiguration(t,join(directory,'configuration.json'),{
+    platform:'win32',
+    sqlOperation:async (...args)=>{
+      calls.push(args);
+      if(args[1]==='drilldown'){
+        if(args[2].value==='error')throw new Error('Table unavailable.');
+        const prefixes=['ffPart','luPart','fbitPart','fsPart'];
+        const successAt={second:1,third:2,fourth:3}[args[2].value];
+        if(successAt!==undefined && prefixes.indexOf(args[2].table)<successAt)throw new Error('Table not found.');
+        if(args[2].value==='empty')return JSON.stringify({hasRecords:false,resultSets:[{columns:['ID'],rows:[]}]});
+        return JSON.stringify({hasRecords:true,resultSets:[{columns:['ID','Name'],rows:[[args[2].value,'related']]}]});
+      }
+      return JSON.stringify({hasRecords:true,resultSets:[{
+        columns:['ID','PartID','SignalXMLID','NullID','PartID] injected--','Other'],
+        rows:[['1',"9' OR 1=1--",'27',null,'not eligible','text'],['2','error','error',null,'x','y'],
+          ...['second','third','fourth','empty'].map(value=>['3',value,'29',null,'x','y'])]
+      }]});
+    }
+  });
+  const configuration={connection:{server:'Default',database:'DB',timeout:15},paths:[],flowChecks:[
+    {name:'Flow',server:'FlowServer',database:'FlowDB',query:'SELECT @sn'}
+  ]};
+  await api.save(configuration);
+  const post=(path,body)=>fetch(`http://127.0.0.1:${api.server.address().port}/api/flow-checking${path}`,{
+    method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)
+  });
+  const result=await (await post('',{serialNumber:'SN'})).json();
+  const set=result.results[0].resultSets[0];
+  assert.equal(set.drilldowns[0][0],null);
+  assert.equal(set.drilldowns[0][3],null);
+  assert.equal(set.drilldowns[0][4],null);
+  assert.equal(set.drilldowns[0][5],null);
+  const part={index:0,column:'PartID',value:set.rows[0][1],token:set.drilldowns[0][1]};
+  const response=await post('/drilldown',part);
+  assert.equal(response.status,200);
+  assert.deepEqual(await response.json(),{table:'ffPart',resultSets:[{columns:['ID','Name'],rows:[[part.value,'related']]}]});
+  assert.deepEqual(calls[1],[{server:'FlowServer',database:'FlowDB',timeout:15},'drilldown',{table:'ffPart',value:part.value}]);
+  const xml={index:0,column:'SignalXMLID',value:'27',token:set.drilldowns[0][2]};
+  assert.equal((await (await post('/drilldown',xml)).json()).table,'fbitSignalXML');
+  for(const [rowIndex, expectedTables] of [
+    [2,['ffPart','luPart']], [3,['ffPart','luPart','fbitPart']],
+    [4,['ffPart','luPart','fbitPart','fsPart']], [5,['ffPart']]
+  ]) {
+    const before=calls.length;
+    const value=set.rows[rowIndex][1];
+    const res=await post('/drilldown',{index:0,column:'PartID',value,token:set.drilldowns[rowIndex][1]});
+    assert.equal(res.status,200);
+    const data=await res.json();
+    assert.equal(data.table,expectedTables[expectedTables.length-1]);
+    assert.deepEqual(calls.slice(before).map(call=>call[2].table),expectedTables);
+    if(value==='empty')assert.deepEqual(data.resultSets[0].rows,[]);
+  }
+  for(const body of [{...part,column:'ID'},{...part,column:'SecretID'},{...part,value:'different'},{...part,token:'invalid'},{...part,index:1}]){
+    assert.equal((await post('/drilldown',body)).status,400);
+  }
+  const beforeError=calls.length;
+  const error=await post('/drilldown',{index:0,column:'PartID',value:'error',token:set.drilldowns[1][1]});
+  assert.equal(error.status,500);
+  assert.deepEqual(calls.slice(beforeError).map(call=>call[2].table),['ffPart','luPart','fbitPart','fsPart']);
+  const message=(await error.json()).message;
+  for(const table of ['ffPart','luPart','fbitPart','fsPart'])assert.match(message,new RegExp(`${table}: Table unavailable`));
+  const beforeXmlError=calls.length;
+  assert.equal((await post('/drilldown',{index:0,column:'SignalXMLID',value:'error',token:set.drilldowns[1][2]})).status,500);
+  assert.deepEqual(calls.slice(beforeXmlError).map(call=>call[2].table),['fbitSignalXML']);
+  await api.save({...configuration,flowChecks:[{...configuration.flowChecks[0],database:'Different'}]});
+  assert.equal((await post('/drilldown',part)).status,400);
+});
+
+test('Nested flow drill-downs sign returned cells with the original expiry and configuration', async t => {
+  const directory=await mkdtemp(join(tmpdir(),'signal-nested-drilldown-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const calls=[];
+  const api=await serveConfiguration(t,join(directory,'configuration.json'),{
+    platform:'win32',
+    sqlOperation:async (...args)=>{
+      calls.push(args);
+      if(args[1]==='flow')return JSON.stringify({hasRecords:true,resultSets:[{columns:['PartID'],rows:[['42']]}]});
+      if(args[2].table==='ffPart')return JSON.stringify({hasRecords:true,resultSets:[{columns:['ID','SupplierID','SignalXMLID','NullID'],rows:[['42','77','88',null]]}]});
+      return JSON.stringify({hasRecords:true,resultSets:[{columns:['ID','Name'],rows:[[args[2].value,'nested']]}]});
+    }
+  });
+  const config={connection:{server:'Default',database:'DB',timeout:15},paths:[],flowChecks:[{name:'Flow',server:'FlowServer',database:'FlowDB',query:'SELECT @sn'}]};
+  await api.save(config);
+  const post=(path,body)=>fetch(`http://127.0.0.1:${api.server.address().port}/api/flow-checking${path}`,{
+    method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)
+  });
+  const initial=await (await post('',{serialNumber:'SN'})).json();
+  const initialToken=initial.results[0].resultSets[0].drilldowns[0][0];
+  const first=await (await post('/drilldown',{index:0,column:'PartID',value:'42',token:initialToken})).json();
+  const tokens=first.resultSets[0].drilldowns[0];
+  assert.equal(tokens[0],null);
+  assert.equal(tokens[3],null);
+  assert.equal(tokens[1].split('.')[0],initialToken.split('.')[0]);
+  const nestedRequest={index:0,column:'SupplierID',value:'77',token:tokens[1]};
+  const nested=await post('/drilldown',nestedRequest);
+  assert.equal(nested.status,200);
+  assert.deepEqual(await nested.json(),{table:'ffSupplier',resultSets:[{columns:['ID','Name'],rows:[['77','nested']]}]});
+  assert.deepEqual(calls.at(-1),[{server:'FlowServer',database:'FlowDB',timeout:15},'drilldown',{table:'ffSupplier',value:'77'}]);
+  assert.equal((await post('/drilldown',{...nestedRequest,value:'78'})).status,400);
+  await api.save({...config,flowChecks:[{...config.flowChecks[0],database:'Different'}]});
+  assert.equal((await post('/drilldown',nestedRequest)).status,400);
+});
+
+test('Flow SQL binds @sn and reads result sets for SQL checks',async()=>{
+  const script=await readFile(new URL('./sql-server.ps1',import.meta.url),'utf8');
+  assert.match(script, /Parameters\.Add\('@sn', \[System\.Data\.SqlDbType\]::NVarChar, -1\)/);
+  assert.match(script, /Parameters\['@sn'\]\.Value = \$configuration\.serialNumber/);
+  assert.match(script, /while \(\$reader\.Read\(\)\)/);
+  assert.match(script, /while \(\$reader\.NextResult\(\)\)/);
+  assert.match(script, /\$firstValue = \[string\]\$reader\.GetValue\(0\)/);
+  assert.match(script, /SELECT \* FROM \$quotedTable WHERE id = @id/);
+  assert.match(script, /Parameters\.Add\('@id', \[System\.Data\.SqlDbType\]::NVarChar, -1\)/);
+});
+
+test('Flow checks preserve Unicode SQL, validate fields and persist across API instances', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'signal-flow-checks-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = join(directory, 'configuration.json');
+  const api = await serveConfiguration(t, file);
+  assert.deepEqual((await (await api.get()).json()).flowChecks, []);
+  const check = { name: 'x'.repeat(200), server: 's'.repeat(200), database: 'd'.repeat(200),   query: `SELECT N'世界';\n${' '.repeat(120000)}SELECT 1;`, enabled: true, checkFileExists: false, filePath: '' };
+    const configuration = { flowTypes:defaultFlowTypes(), connection: { timeout: 30 }, paths: [], fileSignals: [], flowChecks: [check, { ...check, name: 'Second', enabled: false, checkFileExists: true, filePath: 'p'.repeat(200) }] };
+  assert.equal((await api.save(configuration)).status, 200);
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), configuration);
+  const restarted = await serveConfiguration(t, file);
+  assert.deepEqual(await (await restarted.get()).json(), configuration);
+  for(const invalid of [
+    null, {}, { ...check, query: '' }, { ...check, query: 123 },
+    ...['name','server','database'].flatMap(field=>[{ ...check, [field]: ' ' },{ ...check, [field]: 'x'.repeat(201) }]),
+    { ...check, enabled: 'yes' }, { ...check, enabled: null }, { ...check, checkFileExists: 'yes' }, { ...check, checkFileExists: true, filePath: ' ' },
+    { ...check, checkFileExists: true, filePath: 'p'.repeat(201) }, { ...check, checkFileExists: true, filePath: 1 }
+  ]){
+    assert.equal((await api.save({ ...configuration, flowChecks: [invalid] })).status, 400);
+    assert.deepEqual(await (await api.get()).json(), configuration);
+  }
+  assert.equal((await api.save({ ...configuration, flowChecks: [{ ...check, checkFileExists: false, filePath: ' hidden ' }, { ...check, checkFileExists: true, filePath: ' \\\\fs\\drop ' }] })).status, 200);
+  assert.deepEqual((await (await api.get()).json()).flowChecks.map(({ checkFileExists, filePath }) => ({ checkFileExists, filePath })),
+    [{ checkFileExists: false, filePath: '' }, { checkFileExists: true, filePath: '\\\\fs\\drop' }]);
+  const { enabled, checkFileExists, filePath, ...legacy } = check;
+  await writeFile(file, JSON.stringify({ ...configuration, flowChecks: [legacy] }));
+  assert.deepEqual((await (await api.get()).json()).flowChecks, [{ ...legacy, enabled: true, checkFileExists: false, filePath: '' }]);
+  assert.equal((await api.save({ ...configuration, flowChecks: [] })).status, 200);
+  assert.deepEqual((await (await api.get()).json()).flowChecks, []);
+});
+
+test('Temporary Admin access allows remote clients to configure and test connections', () => {
+  assert.equal(isHostAddress('127.0.0.1'), true);
+  assert.equal(isHostAddress('::1'), true);
+  assert.equal(isHostAddress('::ffff:127.0.0.1'), true);
+  assert.equal(isHostAddress('203.0.113.45'), false);
+  for (const address of ['203.0.113.45', '127.0.0.1']) {
+    let status, body;
+    localAdminBoundary({ url: '/api/access', method: 'GET', socket: { remoteAddress: address } }, {
+      writeHead(code) { status = code; },
+      end(value) { body = JSON.parse(value); }
+    }, () => assert.fail('Access endpoint must return a response'));
+    assert.equal(status, 200);
+    assert.equal(body.canAdmin, true);
+    for (const [url, method] of [['/api/admin/configuration', 'GET'], ['/api/admin/configuration', 'POST'], ['/api/admin/test-connection', 'POST']]) {
+      let allowed = false;
+      localAdminBoundary({ url, method, socket: { remoteAddress: address } }, {}, () => { allowed = true; });
+      assert.equal(allowed, true, `${method} ${url} from ${address} should pass the boundary`);
+    }
+  }
+});
+
+test('Admin runtime user identifies the API process account', async t => {
+  const server = createApp().listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, 'listening');
+  const response = await fetch(`http://127.0.0.1:${server.address().port}/api/admin/runtime-user`);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await response.json(), { username: userInfo().username });
+});
+
+  async function serveConfiguration(t, configurationFile, options = {}) {
+    const server = createApp({
+      configurationFile,
+      sqlOperation: async () => JSON.stringify({ creationStale: false, xmlTimeGap: false }),
+      ...options
+    }).listen(0, '127.0.0.1');
+    t.after(() => new Promise(resolve => server.close(resolve)));
+    await once(server, 'listening');
+    const url = `http://127.0.0.1:${server.address().port}/api/admin/configuration`;
+    return {
+      server,
+      get: () => fetch(url),
+      folders: () => fetch(url.replace('/api/admin/configuration', '/api/folder-monitoring')),
+      testSqlConnection: body => fetch(url.replace('/api/admin/configuration', '/api/admin/test-sql-connection'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      }),
+      save: configuration => fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(configuration)
+      })
+    };
+  }
+
+test('Folder monitoring uses saved paths, counts direct files and reports errors independently', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'signal-central-folders-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const folder = join(directory, 'files');
+  const empty = join(directory, 'empty');
+  const nested = join(folder, 'nested');
+  await mkdir(nested, { recursive: true });
+  await mkdir(empty);
+  const first = join(folder, 'first.txt');
+  const second = join(folder, 'second.txt');
+  await writeFile(first, 'first');
+  await writeFile(second, 'second');
+  await writeFile(join(nested, 'excluded.txt'), 'nested');
+  const expectedTime = new Date(Math.min((await stat(first)).birthtimeMs, (await stat(second)).birthtimeMs)).toISOString();
+  let sqlCalls = 0;
+  const api = await serveConfiguration(t, join(directory, 'configuration.json'), {
+    sqlOperation: async () => { sqlCalls++; throw new Error('Folder monitoring must not query SQL'); }
+  });
+  assert.deepEqual((await (await api.folders()).json()).folders, []);
+  const paths = [
+    { name: 'Files', value: folder },
+    { name: 'Empty', value: empty },
+    { name: 'Missing', value: join(directory, 'missing') }
+  ];
+  assert.equal((await api.save({ connection: { server: 'SQL-TEST', database: 'TestDB', timeout: 30 }, paths })).status, 200);
+  const response = await api.folders();
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  const result = await response.json();
+  assert.equal(result.health, undefined);
+  assert.equal(sqlCalls, 0);
+  assert.deepEqual(result.folders[0], { name: 'Files', path: folder, signalType: 'SFCCOM', threshold: 100, fileCount: 2, earliestCreated: expectedTime, error: null });
+  assert.deepEqual(result.folders[1], { name: 'Empty', path: empty, signalType: 'SFCCOM', threshold: 100, fileCount: 0, earliestCreated: null, error: null });
+  assert.equal(result.folders[2].name, 'Missing');
+  assert.equal(result.folders[2].fileCount, null);
+  assert.equal(result.folders[2].earliestCreated, null);
+  assert.match(result.folders[2].error, /Unable to read folder/);
+  await writeFile(join(folder, 'third.txt'), 'third');
+  assert.equal((await (await api.folders()).json()).folders[0].fileCount, 3);
+  assert.equal((await api.save({ connection: { server: 'SQL-TEST', database: 'TestDB', timeout: 30 }, paths: [] })).status, 200);
+  assert.deepEqual((await (await api.folders()).json()).folders, []);
+});
+
+test('Retired SFCCOM APIs are unavailable', async t => {
+  const server = createApp().listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, 'listening');
+  for (const endpoint of ['overview', 'statuses']) {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/api/signals/sfccom/${endpoint}`);
+    assert.equal(response.status, 404);
+  }
+});
+
+test('Folder monitoring reports invalid saved configuration', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'signal-central-folders-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = join(directory, 'configuration.json');
+  await writeFile(file, JSON.stringify({ paths: [{ name: 'Invalid' }] }));
+  const api = await serveConfiguration(t, file);
+  const response = await api.folders();
+  assert.equal(response.status, 500);
+  assert.match((await response.json()).message, /Unable to load folder monitoring/);
+});
+
+test('Legacy paths migrate and Monitoring excludes disabled paths independently of SignalType', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'signal-central-path-settings-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = join(directory, 'configuration.json');
+  const connection = { server: 'SQL-TEST', database: 'TestDB', timeout: 30 };
+  await writeFile(file, JSON.stringify({ connection, paths: [{ name: 'Legacy', value: directory }] }));
+  const api = await serveConfiguration(t, file);
+  const migrated = await (await api.get()).json();
+  assert.deepEqual(migrated.paths, [{ name: 'Legacy', value: directory, monitoring: true, signalType: 'SFCCOM', threshold: 100 }]);
+  const paths = [
+    { name: 'Disabled', value: join(directory, 'missing'), monitoring: false, signalType: 'SFCCOM' },
+    { name: 'Other signal', value: directory, monitoring: true, signalType: 'PackMan', threshold: 0 }
+  ];
+  assert.equal((await api.save({ connection, paths })).status, 200);
+  const folders = (await (await api.folders()).json()).folders;
+  assert.equal(folders.length, 1);
+  assert.equal(folders[0].name, 'Other signal');
+  assert.equal(folders[0].error, null);
+  assert.equal(folders[0].threshold, 0);
+  const boundary = { name: 'n'.repeat(200), value: 'v'.repeat(200), monitoring: false, signalType: 's'.repeat(200), threshold: Number.MAX_SAFE_INTEGER };
+  assert.equal((await api.save({ connection, paths: [boundary] })).status, 200);
+  assert.deepEqual((await (await api.get()).json()).paths, [boundary]);
+});
+
+  test('Saved configuration survives a fresh API instance and can be updated', async t => {
+    const directory = await mkdtemp(join(tmpdir(), 'signal-central-config-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const file = join(directory, 'configuration.json');
+    const first = await serveConfiguration(t, file);
+    const configuration = {
+      flowTypes:defaultFlowTypes(),
+      flowChecks: [],
+      fileSignals: [],
+      connection: { timeout: 15 },
+      paths: [{ name: 'Production', value: '\\\\server\\signals', monitoring: false, signalType: 'PackMan', threshold: 20 }]
+    };
+    const response = await first.save(configuration);
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).success, true);
+    assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), configuration);
+    await new Promise(resolve => first.server.close(resolve));
+
+    const restarted = await serveConfiguration(t, file);
+    assert.deepEqual(await (await restarted.get()).json(), configuration);
+    const updated = { flowTypes:defaultFlowTypes(), connection: { timeout: 45 }, paths: [], flowChecks: [], fileSignals: [] };
+    assert.equal((await restarted.save(updated)).status, 200);
+    assert.deepEqual(await (await restarted.get()).json(), updated);
+  });
+
+  test('Invalid configuration does not overwrite previously saved settings', async t => {
+    const directory = await mkdtemp(join(tmpdir(), 'signal-central-config-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const api = await serveConfiguration(t, join(directory, 'configuration.json'));
+    const configuration = {
+      flowTypes:defaultFlowTypes(),
+      flowChecks: [],
+      fileSignals: [],
+      connection: { timeout: 30 },
+      paths: [{ name: 'Archive', value: '\\\\server\\archive', monitoring: true, signalType: 'SFCCOM', threshold: 100 }]
+    };
+    assert.equal((await api.save(configuration)).status, 200);
+    for (const invalid of [
+      { ...configuration, connection: { timeout: 0 } },
+      { ...configuration, paths: [{ name: 'Empty', value: '' }] },
+      { ...configuration, paths: [{ ...configuration.paths[0], monitoring: 'true' }] },
+      { ...configuration, paths: [{ ...configuration.paths[0], signalType: 123 }] },
+      ...[-1,1.5,'100',null,Number.MAX_SAFE_INTEGER+1].map(threshold=>({ ...configuration, paths: [{ ...configuration.paths[0], threshold }] })),
+      ...['name','value','signalType'].map(field=>({ ...configuration, paths: [{ ...configuration.paths[0], [field]: 'x'.repeat(201) }] })),
+      { ...configuration, paths: [...configuration.paths, { name: ' archive ', value: '\\\\other\\share' }] }
+    ]) {
+      const response = await api.save(invalid);
+      assert.equal(response.status, 400);
+      assert.equal((await response.json()).success, false);
+      assert.deepEqual(await (await api.get()).json(), configuration);
+    }
+  });
+
+  test('Disk write errors and corrupt saved files are reported explicitly', async t => {
+    const directory = await mkdtemp(join(tmpdir(), 'signal-central-config-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const parentFile = join(directory, 'not-a-directory');
+    await writeFile(parentFile, 'fixture');
+    const unwritable = await serveConfiguration(t, join(parentFile, 'configuration.json'));
+    const response = await unwritable.save({
+      connection: { server: 'SQL-TEST', database: 'TestDB', timeout: 30 }, paths: []
+    });
+    assert.equal(response.status, 500);
+    assert.equal((await response.json()).success, false);
+
+    const corruptFile = join(directory, 'corrupt.json');
+    await writeFile(corruptFile, 'invalid json');
+    const corrupt = await serveConfiguration(t, corruptFile);
+    const loaded = await corrupt.get();
+    assert.equal(loaded.status, 500);
+    assert.equal((await loaded.json()).success, false);
+  });
+
+test('SQL connection API rejects invalid settings and unreachable servers', async t => {
+  const server = app.listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, 'listening');
+  const url = `http://127.0.0.1:${server.address().port}/api/admin/test-connection`;
+  const post = body => fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+
+  await t.test('Missing server or database is not a successful connection', async () => {
+    const response = await post({ server: ' ', database: 'TestDB' });
+    assert.equal(response.status, 400);
+    const result = await response.json();
+    assert.equal(result.success, false);
+    assert.match(result.message, /required/);
+  });
+
+  await t.test('Invalid timeout is rejected before connecting', async () => {
+    const response = await post({ server: 'localhost', database: 'TestDB', timeout: 0 });
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).success, false);
+  });
+
+  await t.test('Real SQL connection failure is reported, never simulated success', async () => {
+    const response = await post({ server: '127.0.0.1,1', database: 'DefinitelyMissingDatabase', timeout: 1 });
+    assert.equal(response.status, process.platform === 'win32' ? 502 : 501);
+    const result = await response.json();
+    assert.equal(result.success, false);
+    assert.ok(result.message.length > 0);
+    assert.doesNotMatch(result.message, /Connection successful/);
+    if (process.platform === 'win32') {
+      assert.match(result.message, /network-related|server was not found|timed out|timeout|TCP Provider|actively refused/i);
+    }
+  });
+});

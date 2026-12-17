@@ -1,0 +1,276 @@
+# Signal Central
+
+Run `npm install`, then `npm run dev`. Open http://localhost:5173.
+
+Development mode restarts the API when its JavaScript files change. If an API process was already running before an update, stop it and start `npm run dev` again; a page reload alone does not update the running API. The production `npm start` process must also be restarted after server changes.
+
+- The **Admin** button opens `#/admin` in a separate browser tab with a Flow Checking SQL timeout and editable network path name/value pairs.
+- **Monitoring** is the workspace landing page. **Flow Checking** and **Folder monitoring** remain available in the sidebar.
+**Temporary security change:** Admin is available to all clients that can reach
+the application, with no authentication. They can change configuration, test
+connections, and configure SQL queries executed under the API service account.
+Restrict network access to trusted users while this is enabled. To restore the
+host-only boundary, set `TEMPORARY_ALLOW_REMOTE_ADMIN` to `false` in
+`local-access.mjs` and restart both the API and Vite. Host-only access checks the
+actual socket address, not forwarded headers; a reverse proxy that makes remote
+clients appear local defeats that restriction.
+
+The **SQL Server connection** card configures the timeout for Flow Checking queries and drill-downs. Each flow check supplies its own server and database. SQL Server signals use their own named connections and timeouts in **Monitoring Settings → Connections**. Existing configurations and imports containing the former server and database fields remain compatible; those fields are discarded when saved or exported.
+
+Run the API under a Windows account with access to the SQL Server and database. This is the API process identity, not an impersonated remote browser user. Remote-user Windows authentication requires a separately configured authenticated host and delegation.
+The Admin sidebar displays the operating-system account running the API process. For remote visitors this is the host or service account, not the browser user's identity, and it does not indicate an authenticated Administrator role.
+
+## SQL Server certificate trust
+
+Connections currently use `Encrypt=true` and `TrustServerCertificate=true`. Traffic is encrypted, but the SQL Server certificate's authority, hostname, and validity are not verified. No CA certificate installation is required. This weakens protection against server impersonation; use only on trusted internal/development networks. Administration displays a warning about this behavior.
+
+For production, restore `TrustServerCertificate=false` in `sql-server.ps1` and configure certificate trust:
+
+1. Ask your DBA or IT team for the approved root and any intermediate CA certificates that issued the SQL Server certificate. Verify their fingerprints with that team before importing them.
+2. On the computer running the API, open `certlm.msc` with administrator privileges. Import the root CA into **Trusted Root Certification Authorities > Certificates** and intermediate CAs into **Intermediate Certification Authorities > Certificates**. Do not import an arbitrary SQL Server leaf certificate as a trusted root.
+3. Have the DBA confirm SQL Server presents a valid, unexpired server certificate and the required intermediate chain. If it uses a self-signed certificate, replace it with an organization-approved CA-issued certificate.
+4. Enter the server hostname matching the certificate's DNS names in the relevant flow check or named SQL connection; use its fully qualified domain name if necessary.
+5. Test named SQL connections in **Monitoring Settings → Connections**. If authentication fails, confirm the connection account has access to the selected database.
+
+Certificate installation is an API-host configuration step, not a browser setting. No certificates are imported by the application.
+
+## Saving configuration
+
+**Save configuration** persists the timeout, flow checks, monitoring settings, and network paths to `data\configuration.json` on the API computer. The API writes the file atomically and reports success only after saving completes. Invalid or duplicate path names and write failures are reported without replacing existing settings.
+
+Administration loads saved settings when opened or refreshed. **Cancel** discards edits by reloading the saved configuration.
+
+**Export settings** downloads a versioned JSON backup of all current on-screen
+configuration, including staged edits, SQL/SFTP connections, signals, network
+paths, and flow checks. The configuration must pass the same validation as Save.
+Passwords and SFTP key passphrases are included only as Windows DPAPI ciphertext;
+restore requires the same Windows account and machine. Keep backups private.
+Private key files themselves are not included.
+
+**Import settings** selects an exported JSON file and, after confirmation and
+validation, replaces all on-screen settings. It does not merge or save them.
+Review the imported settings and click **Save configuration** to persist, or
+**Cancel** to restore the saved configuration. Invalid files or credentials that
+cannot be decrypted are rejected without changing settings.
+
+Each network path has **Display Name**, **Network Path**, **Monitoring**, and **SignalType**. The three text fields allow up to 200 characters. Monitoring is a checkbox: only enabled paths appear in Folder monitoring. SignalType is retained as configuration metadata; folder monitoring does not depend on it. Existing paths without these fields default to Monitoring enabled and SignalType `SFCCOM`; saving persists those defaults. New paths use the same defaults.
+
+Settings survive API restarts. The API account must have write access to the configuration folder. Set `SIGNAL_CONFIG_PATH` to an absolute file path to use another location. Runtime configuration is excluded from version control. Save does not implicitly test connections.
+
+## Monitoring Settings
+
+The **Monitoring Settings** card lets administrators add, edit, enable, and delete
+file-based signal definitions. Each definition includes a unique signal code,
+tile settings, file pattern and format, paths and their roles, and monitoring
+rules. The code and file name pattern are required. Tile group options are ERP,
+Customer, and Internal; directions are Inbound and Outbound; formats are XML,
+JSON, CSV, HTML, and TXT.
+
+Record node/path and key field settings are no longer shown in the editor;
+previously saved values are preserved.
+
+Auto-refresh and expected frequency accept whole minutes from 0 to 60; maximum
+WIP time and overdue time accept whole minutes from 0 to 1440. Failure rules
+can specify an Error path, a file staying in WIP too long, a parse error, or
+any of those conditions.
+
+Saving or deleting a signal in its editor stages the change. Use the main
+**Save configuration** button to persist it, or **Cancel** to reload saved
+settings. The **SQL Server signals** tab manages definitions containing a signal
+code, tile settings, a named SQL Server connection, SQL query, and
+monitoring timing rules. Previously saved key columns remain visible in the list
+and are preserved, but are no longer editable. The connection is referenced by its
+stable ID, so renaming it preserves the association. Remove or reassign all
+signals using a connection before deleting it. Existing stored procedure
+settings are converted to `EXEC` queries on read and persisted on the next save.
+There is no query test button in the editor.
+**Generate Sample Script** fills the SQL Query with a self-contained, read-only
+SQL Server example showing the placeholders, required status result, and a
+second result table. It confirms before replacing a non-empty query. The example
+uses synthetic data; adapt its SQL and monitoring rules before using it for a
+real signal. Save in the editor, then **Save configuration**, to persist it.
+
+The **Connections** tab manages named SQL Server connections and SFTP
+servers. Adding connections supports internal HTTP deployments where the browser's
+`crypto.randomUUID()` API is unavailable, using `crypto.getRandomValues()` instead.
+SQL authentication supports the API service account or a SQL account;
+SFTP supports password or private-key-file authentication. Passwords and key
+passphrases are encrypted with Windows DPAPI for the API service account in the
+server-side configuration file and are never returned to the browser. Keep the
+API service identity unchanged so saved credentials remain decryptable. The
+SFTP **Test** action checks host
+reachability only; it does not authenticate or verify the SSH host key.
+
+The SFTP signals and Display tabs remain placeholders.
+
+## Monitoring dashboard
+
+**Monitoring** opens by default and is also available in the workspace sidebar. Enabled
+file-based and SQL Server signals appear grouped and ordered by their saved settings. Tiles
+load when the page opens, refresh individually, or refresh automatically at
+their configured interval; zero disables automatic refresh. Refresh all also
+reloads the saved signal configuration. The time selector filters the WIP file
+count by file creation time and supplies the SQL query's `{LastUTCTimeStamp}`
+placeholder; it does not change file health rules or the file list.
+Failed tiles are red and OK tiles are green. Overdue, Unknown and Not loaded
+tiles retain the configured tile colour. SQL tiles show the server and database
+from their configured connection.
+
+Each enabled SQL Server tile executes its configured SQL query using the saved
+SQL Server connection when it loads or refreshes. Every exact occurrence of
+`{ExpectedFrequencyInMin}` and `{OverdueWhenNothingInMin}` is replaced with the
+corresponding configured whole-minute value (including zero) before execution.
+For example, `SET @ExpectedFrequencyInMin = {ExpectedFrequencyInMin};` uses
+the configured expected frequency. Replacement applies throughout the query,
+including comments and string literals. Queries are SQL Server batches, not
+scripts using `GO`.
+`{LastUTCTimeStamp}` is replaced with an ISO 8601 UTC timestamp at the start of
+the selected monitoring time window, recalculated for each execution. Put it
+inside SQL single quotes, for example `WHERE CreateDT >= '{LastUTCTimeStamp}'`.
+Selecting Last 6 hours uses the current API time minus six hours; Last hour
+uses one hour. Requests without a time window default to Last 24 hours.
+The first row of the first result table must contain `Status` (one of `OK`,
+`Failed`, `Overdue`, or `Unknown`) and `ErrorMessage` (which may be NULL).
+The returned status and message are displayed on the tile. Missing columns,
+an empty table, invalid status values, and execution failures produce an
+Unknown tile with an error. File and SQL signal codes may be the same.
+SQL queries must be safe to run on refresh: they can have side effects and run
+with the connection account's permissions. The query determines how the time
+window and other supplied settings affect its results and status.
+Click a SQL tile to view all result tables from its latest refresh, including
+empty tables and NULL values. Each result set heading includes its total record
+count. Opening the dialog does not rerun the query;
+an automatic refresh updates the displayed results while it is open. Query
+results are sent to the browser on each refresh, so configure queries to return
+only data appropriate for monitoring users.
+
+Matching uses `*` and `?` in the configured filename pattern, case-insensitively.
+Only regular files are included; symbolic links are not traversed. Configured
+subfolders are searched when enabled. The API account needs access to all
+configured paths and files.
+
+The newest matching file creation time across all configured paths is used as
+the last arrival. This is a snapshot, not an arrival history: moved or removed
+files can change the result, and creation times depend on the filesystem. Failed
+status and its failure messages follow the selected **Failed when** rule: a
+matching file in an Error path, a file older than the maximum WIP time, a parse
+error, or any of these. Expected frequency is stored but does not independently
+change the status; the separate overdue interval controls Overdue status.
+JSON, XML, CSV and HTML are checked for syntax; TXT
+has no syntax validation. HTML is checked as a complete HTML document. Zero
+disables each timing rule. If no file arrived within the overdue interval, the
+tile is Overdue unless a failure or an unavailable check takes precedence.
+Inaccessible paths and read errors are reported as Unknown unless a failure
+has already been established. A WIP / Active path is required for a reliable
+count and WIP age check.
+
+Click a tile to see the configured paths and matching files, search filenames
+and contents, and open a separate file preview. Closing the preview returns to
+the file list and preserves the search. Content search and format validation read
+whole files and can be resource-intensive on large files or large folders.
+File contents are interpreted as UTF-8. File listings are not filtered by the
+dashboard's time selector.
+
+## Flow Checking configuration
+
+Each Admin card starts collapsed and has a chevron button to expand or collapse its contents.
+Cards start expanded; collapsing them preserves edits and does not affect Save.
+
+Administration's **Flow Checking** card groups checks into **flow types**, each
+with a name and description. Use **Add flow type**, then **Add flow check** inside
+that type. Each flow type has a chevron to collapse or expand its settings and
+checks independently without discarding edits. Adding a check expands its flow
+type. Existing ungrouped checks belong to **unit flow type** (description:
+**Unit flow checks**). Save configuration applies type and check edits; export
+and import include the grouping. Remove a type's checks before removing the type.
+In the Flow Checking workspace, choose a **Flow type** before searching: only
+enabled checks in that type execute. Changing the type clears previous results.
+
+Each flow type supports multiple entries with Add and
+Remove controls. Each entry stores **Flow Checking Name**, **Server Name**, and
+**DB Name** (required, up to 200 characters each), plus a required multiline
+**SQL Query** with no field-level length limit. Queries are saved as Unicode
+strings and are never executed by this configuration feature. The complete
+configuration request is limited to 10 MiB.
+
+Each flow check has an **Enable** checkbox. New and existing entries are enabled
+by default. Disabled entries remain saved but are omitted from workspace searches
+and their result boxes; enable them again and save to include them. If none are
+enabled, the search reports that there are no enabled flow checks.
+
+Below SQL Query, **check file exists in path** is unchecked by default. Checking
+it shows a required network path textbox (up to 200 characters); unchecking it
+hides the textbox and the path is not saved. When enabled, workspace Flow
+Checking reads the first column of the first returned record as a file name and
+looks for that file directly inside the configured path (no subfolders). Found
+is green, not found (or no records returned) is white, and an empty/invalid file
+name or inaccessible path is red with the error message. File access uses the
+API service account.
+
+**Save configuration** persists flow checks with the other settings; **Cancel**
+restores saved entries. Existing configurations start with no flow checks.
+
+Drag a flow check's `::` handle onto another entry to change its sequence.
+Alternatively, focus the handle and use the Up/Down arrow keys. Save to persist
+the new order; Cancel restores it. Workspace result boxes follow this saved
+sequence.
+
+Select **Flow Checking** in the workspace sidebar and enter a Unit / Package
+**Serial Number**, then click **Search** (or press Enter). Each configured check
+runs on its own server/database using the API Windows account and the saved
+connection timeout (30 seconds if absent). Boxes are green when any result set
+returns a record, white when none do, and red with an error message on failure.
+Up to five checks run concurrently per search; results remain in configured
+order and one failure does not stop the others. Queries must not rely on
+execution order or each other's side effects.
+Boxes show `Records found in` or `No records found in` followed by the first
+identifiable table in a SQL `FROM` clause for SQL-only checks. The displayed name
+may be a CTE or temporary table as written in the query; when a table cannot be
+identified, the message says `the SQL query`. For file checks, boxes show the
+full file path, including the filename returned by SQL. If the SQL query returns
+no records, no filename is available, so the white box shows the configured folder.
+For SQL-only checks, select a green box to view the returned columns and rows
+in a dialog, including multiple result sets. NULL values are shown as `NULL`;
+binary values are base64 encoded. The results are from the original search,
+not a second execution. For file checks, a green box instead shows
+`Records found in` followed by the matched file path and cannot open a SQL grid.
+In the SQL results, double-click a non-NULL value in a column ending in `ID`
+(other than `ID` itself) to open the corresponding record in a second dialog.
+Keyboard users can focus that value and press Enter. `SignalXMLID` maps to
+`fbitSignalXML`. For other columns, the lookup tries `ff`, `lu`, `fbit`, then
+`fs` prefixes whenever the preceding query fails; for `PartID` these are
+`ffPart`, `luPart`, `fbitPart`, and `fsPart`. A successful query with no matching
+rows does not trigger a fallback. If all attempts fail, the errors are displayed.
+The related table is queried on the same server and database as the flow check, using a parameterized
+ID and the API account. Only values from the original result can be queried;
+the link expires after 30 minutes or when the configuration changes. Repeat
+the search if it expires. The same drill-down is available in each related
+record popup, and closing a popup returns to its parent. Missing records and
+database errors are displayed.
+Result cards start in a connected, alternating three-card and two-card flow,
+following the saved sequence from left to right and then back to the left.
+Drag a card's `::`
+handle to move it freely, or focus the handle and use arrow keys. Connectors
+follow the cards; moving cards does not change the Admin sequence. Positions
+reset on a new search or when leaving the view.
+
+Write queries using an **unquoted `@sn` parameter**, for example
+`SELECT * FROM Units WHERE SerialNumber = @sn`. The serial number is bound as a
+Unicode SQL parameter, never substituted into query text. Saving in Admin still
+does not execute queries. Use trusted read-only queries and grant the API account
+only the required SELECT permissions; configured SQL executes with that account's
+permissions. SQL-only query results are sent to the browser running the search;
+avoid returning sensitive columns that users should not see. The SQL operation
+has a 64 MiB output limit; exceeding it reports an error for that check.
+
+## Folder monitoring
+
+Each path also has a non-negative integer **Threshold**, defaulting to **100** for existing and new paths. The Files cell turns red only when its count is strictly greater than that path's threshold. Folder monitoring lists counts in descending order, with inaccessible folders last.
+
+The **Folder monitoring** workspace page lists each saved network path with Monitoring enabled, the number of regular files directly in that folder, and the earliest file creation time. Subfolders and symbolic links are not counted. Times are displayed in the browser's local time zone. Empty folders show **No files**; inaccessible folders or file metadata errors are reported without presenting a partial count.
+
+Monitoring runs when the page opens, when the browser tab regains focus, on **Refresh**, and 60 seconds after each completed check. It uses the API process account's access to the configured paths, not the browser user's credentials. The API computer must be able to reach each share and its account must have permission to list files and read their metadata.
+
+Run `node --test src\navigation.test.mjs server.test.mjs` for navigation and connection regression tests and `npm run build` for the production build.
+
+Run `npm run test:e2e` for a real Chrome test that saves settings through Administration, verifies the configuration file, reloads the page, restarts the API, and reopens Admin in a new tab. This test uses an isolated temporary configuration file and does not change your saved settings. Google Chrome must be installed.
