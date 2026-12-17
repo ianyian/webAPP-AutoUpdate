@@ -3,6 +3,19 @@ import ResultTables from './ResultTables.jsx';
 
 const groups = ['ERP', 'Customer', 'Internal'];
 const filters = ['All signals', 'Failed', 'Overdue', 'OK', 'Unknown', 'Not loaded'];
+const statusClass = status => ({ OK:'tile-ok', Failed:'tile-failed', Overdue:'tile-overdue', Unknown:'tile-unknown' })[status] || 'tile-not-loaded';
+const filterClass = name => name === 'All signals' ? 'all' : statusClass(name).replace('tile-', '');
+const DISPLAY_MODE_KEY = 'signal-central-display-mode';
+
+// "just now", "5 min ago", "3 h ago", "2 d ago": readable from a distance; the exact time is in the tooltip.
+function ago(value, now) {
+  const minutes = Math.max(0, Math.round((now - new Date(value).getTime()) / 60000));
+  if (minutes < 1) return 'just now';
+  if (minutes < 60) return `${minutes} min ago`;
+  if (minutes < 48 * 60) return `${Math.round(minutes / 60)} h ago`;
+  return `${Math.round(minutes / 1440)} d ago`;
+}
+
 const signalKey = signal => `${signal.type === 'sql' ? 'sql' : 'file'}:${signal.code}`;
 
 async function jsonResponse(response) {
@@ -131,6 +144,14 @@ export default function Monitoring() {
   const [selected, setSelected] = useState(null);
   const [generation, setGeneration] = useState(0);
   const refreshers = useRef({});
+  const [now, setNow] = useState(Date.now());
+  const [displayMode, setDisplayMode] = useState(() => localStorage.getItem(DISPLAY_MODE_KEY) === 'on');
+  useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 30000); return () => clearInterval(timer); }, []);
+  useEffect(() => {
+    document.body.classList.toggle('display-mode', displayMode);
+    localStorage.setItem(DISPLAY_MODE_KEY, displayMode ? 'on' : 'off');
+    return () => document.body.classList.remove('display-mode');
+  }, [displayMode]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -181,21 +202,33 @@ export default function Monitoring() {
   const selectedSignal = signals.find(signal => signalKey(signal) === selected);
   return <div className="signals-monitoring">
     <div className="signals-toolbar"><div><p className="eyebrow">WORKSPACE / MONITORING</p><h1>Signals</h1><p>Click a file tile to browse files or a SQL tile to view query results. Tiles marked AUTO refresh themselves.</p></div>
-      <div className="signals-controls"><input aria-label="Find signal" value={query} onChange={event => setQuery(event.target.value)} placeholder="Find signal..."/><select aria-label="Time window" value={hours} onChange={event => setHours(Number(event.target.value))}><option value={1}>Last hour</option><option value={6}>Last 6 hours</option><option value={24}>Last 24 hours</option><option value={168}>Last 7 days</option><option value={720}>Last 30 days</option></select><button className="save-button" onClick={() => setGeneration(value => value + 1)}>Refresh all</button></div>
+      <div className="signals-controls"><input aria-label="Find signal" value={query} onChange={event => setQuery(event.target.value)} placeholder="Find signal..."/><select aria-label="Time window" value={hours} onChange={event => setHours(Number(event.target.value))}><option value={1}>Last hour</option><option value={6}>Last 6 hours</option><option value={24}>Last 24 hours</option><option value={168}>Last 7 days</option><option value={720}>Last 30 days</option></select><button className="cancel-button" onClick={() => setDisplayMode(value => !value)} title="Hide navigation for a wall screen">{displayMode ? 'Exit display mode' : 'Display mode'}</button><button className="save-button" onClick={() => setGeneration(value => value + 1)}>Refresh all</button></div>
     </div>
     {error && <p className="connection-result error" role="alert">{error}</p>}
     {loading && <p role="status">Loading signals...</p>}
-    <div className="signal-filters">{filters.map(name => <button key={name} className={filter === name ? 'selected' : ''} onClick={() => setFilter(name)}>{name} <strong>{name === 'All signals' ? signals.length : signals.filter(signal => statusOf(signal) === name).length}</strong></button>)}</div>
+    <div className="signal-filters">{filters.map(name => <button key={name} className={`filter-${filterClass(name)} ${filter === name ? 'selected' : ''}`} aria-pressed={filter === name} onClick={() => setFilter(name)}><span className="filter-dot" aria-hidden="true"/>{name} <strong>{name === 'All signals' ? signals.length : signals.filter(signal => statusOf(signal) === name).length}</strong></button>)}</div>
     {!loading && !error && !signals.length && <p>No enabled signals configured in Monitoring Settings.</p>}
     {!loading && signals.length > 0 && !visible.length && <p>No signals match the current filters.</p>}
     {groups.map(group => {
       const items = visible.filter(signal => signal.group === group).sort((a, b) => a.tileOrder - b.tileOrder || a.code.localeCompare(b.code));
-      return items.length > 0 && <section className="signal-group" key={group}><h2>{group}</h2><div className="signal-tile-grid">{items.map(signal => {
+      const problems = items.filter(signal => ['Failed', 'Overdue', 'Unknown'].includes(statusOf(signal))).length;
+      return items.length > 0 && <section className="signal-group" key={group}><h2>{group} <span>{items.length} {items.length === 1 ? 'signal' : 'signals'}{problems > 0 && <> · <b>{problems} need attention</b></>}</span></h2><div className="signal-tile-grid">{items.map(signal => {
         const key = signalKey(signal);
         const result = results[key];
         const isSql = signal.type === 'sql';
-        const contents = <>{isSql && <span className="tile-connection"><span>Server: {signal.server}</span><span>Database: {signal.database}</span></span>}<span className="tile-heading"><strong>{signal.code}</strong><span>{isSql ? 'SQL' : 'FILE'} · {signal.direction === 'Inbound' ? 'IN' : 'OUT'}</span></span><span>{signal.description}</span>{signal.autoRefresh > 0 && <span className="tile-auto">AUTO {signal.autoRefresh} min</span>}{refreshing[key] && <span className="tile-refreshing" aria-hidden="true"><span className="tile-refresh-spinner"/>Refreshing...</span>}<span className="tile-count">{!isSql && <>{result?.count ?? '—'} </>}<small>{statusOf(signal)}</small></span>{!isSql && <span>{result?.latest ? `Latest ${new Date(result.latest).toLocaleString()}` : 'No arrival available'}</span>}<span>{result?.checkedAt ? `Checked ${new Date(result.checkedAt).toLocaleTimeString()}` : 'Not checked'}</span>{isSql && result?.errorMessage && <span className="tile-reason">{result.errorMessage}</span>}{result?.reasons?.map((reason, index) => <span className="tile-reason" key={index}>{reason}</span>)}</>;
-        return <article className={`monitoring-tile ${result?.status === 'Failed' ? 'tile-failed' : result?.status === 'OK' ? 'tile-ok' : ''}`} style={{ '--tile-colour': signal.colour }} key={key}>
+        const status = statusOf(signal);
+        const reasons = [...(isSql && result?.errorMessage ? [result.errorMessage] : []), ...(result?.reasons || [])];
+        const contents = <>
+          {isSql && <span className="tile-connection"><span>Server: {signal.server}</span><span>Database: {signal.database}</span></span>}
+          <span className="tile-heading"><strong title={signal.code}>{signal.code}</strong><span>{isSql ? 'SQL' : 'FILE'} · {signal.direction === 'Inbound' ? 'IN' : 'OUT'}</span></span>
+          <span className="tile-description">{signal.description}</span>
+          <span className="tile-count">{!isSql && <><span className="tile-number">{result?.count ?? '—'}</span>{' '}</>}<span className="tile-status">{status}</span></span>
+          {!isSql && <span className="tile-meta" title={result?.latest ? `Latest arrival ${new Date(result.latest).toLocaleString()}` : undefined}>{result?.latest ? `Last file ${ago(result.latest, now)}` : 'No arrival available'}</span>}
+          {reasons.length > 0 && <span className="tile-reason" title={reasons.join(' ')}>{reasons[0]}</span>}
+          <span className="tile-footer"><span title={result?.checkedAt ? new Date(result.checkedAt).toLocaleString() : undefined}>{result?.checkedAt ? `Checked ${new Date(result.checkedAt).toLocaleTimeString([], { hour:'2-digit', minute:'2-digit' })}` : 'Not checked'}</span>{signal.autoRefresh > 0 && <span className="tile-auto">AUTO {signal.autoRefresh} min</span>}</span>
+          {refreshing[key] && <span className="tile-refreshing" aria-hidden="true"><span className="tile-refresh-spinner"/>Refreshing...</span>}
+        </>;
+        return <article className={`monitoring-tile ${statusClass(result?.status)}`} style={{ '--tile-colour': signal.colour }} key={key}>
           <button className="signal-tile-main" onClick={() => setSelected(key)} aria-label={isSql ? `Open ${signal.code} SQL query results` : `Open ${signal.code} files`}>{contents}</button>
           <span className="tile-refresh-announcement" role="status">{refreshing[key] ? `Refreshing ${signal.code} ${isSql ? 'SQL' : 'file'} signal` : ''}</span>
           <button className="tile-refresh" aria-label={`Refresh ${signal.code}${isSql ? ' SQL signal' : ''}`} disabled={!!refreshing[key]} onClick={() => refreshers.current[key]?.()}>↻</button>

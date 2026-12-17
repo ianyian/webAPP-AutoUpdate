@@ -10,6 +10,17 @@ Signal Central 由仓库根目录的 `launcher\launcher.js` 启动和更新，�
 
 ---
 
+## 在 VS Code 里运行
+
+用 VS Code 打开仓库根目录 `webAPP-AutoUpdate`，有两种方式：
+
+| 方式 | 怎么启动 | 用途 |
+|---|---|---|
+| **自动更新模式** | 按 `F5`，选 **Signal Central (launcher, auto-update)**；或在终端执行 `node launcher\launcher.js config.signalcentral.example.json` | 测试升级/回滚，和 IIS 上的运行方式一样。打开 http://localhost:3002 |
+| **开发模式** | 终端执行 `cd SuTing\SignalCentralPortal`、`npm install`、`npm run dev` | 改代码时用，前端热更新。打开 http://localhost:5173 ，版本显示 `dev build`，不能执行更新 |
+
+两种方式都用 3002 端口，不要同时运行。
+
 ## 第一步：本地跑通（一台 Windows 电脑，需要 Node.js 18+）
 
 ```powershell
