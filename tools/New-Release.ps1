@@ -31,9 +31,14 @@ $client = Join-Path $root 'app\client'
 # 1. Build the React client (version is baked in via VITE_APP_VERSION)
 Push-Location $client
 try {
-    if (-not (Test-Path 'node_modules')) {
-        npm install
-        if ($LASTEXITCODE -ne 0) { throw 'npm install failed' }
+    # Check for vite itself, not just the node_modules folder: a failed
+    # npm install can leave a half-filled node_modules behind.
+    if (-not (Test-Path 'node_modules\vite\package.json')) {
+        Write-Host 'Installing client dependencies (npm ci)...'
+        npm ci
+        if ($LASTEXITCODE -ne 0) {
+            throw 'npm ci failed. Behind a company proxy? See README section "npm SSL error".'
+        }
     }
     $env:VITE_APP_VERSION = $Version
     npm run build

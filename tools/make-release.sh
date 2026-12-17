@@ -5,7 +5,7 @@ set -euo pipefail
 VERSION="$1"; NOTES="${2:-}"; ROOT="$(cd "$(dirname "$0")/.." && pwd)"; OUT="${3:-$ROOT/sample-releases}"
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "版本号格式应为 x.y.z"; exit 1; }
 cd "$ROOT/app/client"
-[ -d node_modules ] || npm install
+[ -f node_modules/vite/package.json ] || npm ci
 VITE_APP_VERSION="$VERSION" npm run build
 STAGE="$(mktemp -d)"
 cp -r "$ROOT/app/server" "$STAGE/server"; cp -r "$ROOT/app/client/dist" "$STAGE/client"
