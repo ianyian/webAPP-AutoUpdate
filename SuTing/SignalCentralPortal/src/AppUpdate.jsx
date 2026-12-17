@@ -106,13 +106,13 @@ export default function AppUpdate() {
       <div className="app-update-actions">
         <button type="button" className="cancel-button" disabled={busy} onClick={load}>Refresh list</button>
         <button type="button" className="save-button" disabled={busy || !canUpdate} onClick={() => update(latest)}>
-          {canUpdate ? `Update to v${latest}` : 'Up to date'}
+          {!data.managed ? 'Update needs launcher' : canUpdate ? `Update to v${latest}` : 'Up to date'}
         </button>
       </div>
     </div>
-    {!data.managed && <p className="connection-result certificate-warning">This instance was not started by the launcher (for example <code>npm run dev</code>), so it cannot update itself. Start it with the launcher to enable updates.</p>}
+    {!data.managed && <p className="connection-result certificate-warning">This instance was not started by the launcher (for example <code>npm run dev</code> or <code>npm start</code>), so it can list packages but cannot install them. To install or roll back, stop it and start <code>node launcher\launcher.js config.signalcentral.example.json</code> from the repository folder (or F5 → <strong>Signal Central (launcher, auto-update)</strong> in VS Code).</p>}
     {data.share && <p className="app-update-share">Release share: <code>{data.share}</code></p>}
-    {data.shareError && data.share && <p className="connection-result error">{data.shareError}</p>}
+    {data.shareError && <p className="connection-result error">{data.shareError}</p>}
     {progress && <p className={`connection-result app-update-progress ${progress.kind}`} role="status">{progress.text}</p>}
     {data.releases.length > 0 && <div className="app-update-table"><table>
       <thead><tr><th>Version</th><th>Package</th><th>Size</th><th>Created</th><th>Status</th><th></th></tr></thead>

@@ -13,6 +13,11 @@ const APP_DIR = dirname(fileURLToPath(import.meta.url));
 const VERSION_RE = /^\d+\.\d+\.\d+$/;
 const STARTED_AT = new Date().toISOString();
 
+// Repo folder with the fake test packages; used when not started by the launcher (npm run dev / npm start).
+const SAMPLE_RELEASES = join(APP_DIR, '..', '..', 'sample-releases');
+// Only the launcher sets RUNTIME_DIR. (process.send alone is not enough: 'node --watch' also gives the process an IPC channel.)
+const isManaged = () => Boolean(process.env.RUNTIME_DIR) && typeof process.send === 'function';
+
 const readJson = file => JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
 
 export function versionInfo() {
@@ -30,7 +35,7 @@ export function compareVersions(a, b) {
 }
 
 export function listReleases({
-  share = process.env.RELEASE_SHARE,
+  share = process.env.RELEASE_SHARE || (existsSync(SAMPLE_RELEASES) ? SAMPLE_RELEASES : undefined),
   runtimeDir = process.env.RUNTIME_DIR,
   prefix = process.env.PACKAGE_PREFIX || 'signalcentral',
   current = versionInfo().version
@@ -61,7 +66,7 @@ export function listReleases({
   return {
     share: share || null, shareError, current,
     latest: releases.find(release => release.onShare)?.version ?? null,
-    managed: typeof process.send === 'function',
+    managed: isManaged(),
     releases
   };
 }
@@ -93,7 +98,7 @@ export function registerAppUpdate(app, { send = process.send?.bind(process) } = 
     if (typeof version !== 'string' || !VERSION_RE.test(version) || !info.releases.some(r => r.version === version)) {
       return res.status(400).json({ message: `Version ${version} is not available.` });
     }
-    if (typeof send !== 'function') {
+    if (typeof send !== 'function' || !isManaged()) {
       return res.status(409).json({ message: 'The application was not started by the launcher, so it cannot update itself.' });
     }
     send({ type: 'update', version });
