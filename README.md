@@ -111,7 +111,7 @@ launcher 可以带一个配置文件参数，每个应用一个 launcher 进程�
 node launcher\launcher.js config.signalcentral.example.json
 ```
 
-Signal Central 的接入方式、本地测试和 IIS 部署步骤见 [SuTing/SignalCentralPortal/AUTO-UPDATE.md](SuTing/SignalCentralPortal/AUTO-UPDATE.md)。
+Signal Central 的接入方式、本地测试和 IIS 部署步骤（一键安装脚本 `tools\Install-SignalCentral.ps1`）见 [SuTing/SignalCentralPortal/AUTO-UPDATE.md](SuTing/SignalCentralPortal/AUTO-UPDATE.md)。
 
 ## 注意（POC 未做的部分）
 
