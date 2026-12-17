@@ -19,7 +19,7 @@ function renderPage(hash) {
   const openedTabs = [];
   let root;
   const context = vm.createContext({
-    validateFileSignals, validateSqlSignals, defaultFlowTypeId, defaultFlowTypes, MonitoringSettings: () => null, AppUpdate: () => null, VersionBadge: () => null, Monitoring: () => React.createElement('h1', null, 'Signals'),
+    validateFileSignals, validateSqlSignals, defaultFlowTypeId, defaultFlowTypes, MonitoringSettings: () => null, AppUpdate: () => null, Settings: () => null, watchTheme: () => () => {}, VersionBadge: () => null, Monitoring: () => React.createElement('h1', null, 'Signals'),
     React: {
       ...React,
       createElement(type, props, ...children) {

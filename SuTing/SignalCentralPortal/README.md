@@ -123,6 +123,28 @@ Failed tiles are red and OK tiles are green. Overdue, Unknown and Not loaded
 tiles retain the configured tile colour. SQL tiles show the server and database
 from their configured connection.
 
+### Dashboard layouts
+
+The **Layout** selector on the Signals page switches between three views. The
+choice is remembered in this browser, so each wall screen keeps its own.
+
+- **By category** (default): tiles grouped under ERP, Customer and Internal.
+- **Ticker + alerts**: healthy signals scroll slowly to the right in a strip, like
+  a stock ticker (it pauses while the mouse is over it). Failed, Overdue and Unknown
+  signals are pulled out into large cards below, worst first: Failed, then Overdue,
+  then Unknown, and within each the one with the oldest last file first. When nothing
+  needs attention the area shows "All signals OK".
+- **Compact tiles**: the grouped tiles, smaller and denser, for many signals on one screen.
+
+Display mode still hides the navigation in any layout.
+
+### Theme
+
+Light, dark or "Follow Windows" is chosen under **Settings** in the sidebar and applies to
+every page, Admin included. It is stored per browser. The dark colours are generated from
+`src/styles.css` into `src/theme-dark.css`; after changing colours in `styles.css`, run
+`npm run theme:dark` and commit both files.
+
 Each enabled SQL Server tile executes its configured SQL query using the saved
 SQL Server connection when it loads or refreshes. Every exact occurrence of
 `{ExpectedFrequencyInMin}` and `{OverdueWhenNothingInMin}` is replaced with the
