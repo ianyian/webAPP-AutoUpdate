@@ -1,0 +1,6 @@
+{
+  "releaseShare": "./sample-releases",
+  "port": 3001,
+  "keepVersions": 5,
+  "healthTimeoutSeconds": 30
+}
