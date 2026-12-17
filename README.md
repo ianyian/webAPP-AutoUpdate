@@ -65,6 +65,19 @@ node launcher\launcher.js
 脚本会：构建 React → 组装 server + client + version.json → 压缩成 `webapp-1.0.4.zip` 放到共享目录。
 （Linux/macOS 用 `tools/make-release.sh 1.0.4 "说明"`，逻辑相同。）
 
+### npm SSL error（公司网络）
+
+如果 `npm ci` 报 `UNABLE_TO_GET_ISSUER_CERT_LOCALLY`，说明公司代理替换了 HTTPS 证书。推荐让 npm 信任公司根证书（向 IT 要 `.pem` / `.cer` 文件）：
+
+```powershell
+npm config set cafile C:\certs\company-root-ca.pem
+npm config delete strict-ssl   # 如果之前设置过 strict-ssl false，改回默认
+```
+
+临时办法是 `npm config set strict-ssl false`，但这会关闭证书校验，用完建议改回。
+
+如果安装中途失败过，脚本下次会自动重新安装依赖，不需要手动删除 `app\client\node_modules`。
+
 ## 部署到 IIS 服务器
 
 1. 复制 `config.example.json` 为 `config.json`，把 `releaseShare` 改成共享目录，例如 `"\\\\BUILD-PC\\releases"`。
