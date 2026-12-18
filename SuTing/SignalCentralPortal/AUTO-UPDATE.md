@@ -75,7 +75,7 @@ Set-ExecutionPolicy -Scope Process Bypass -Force
 | `-ServiceName` | Windows 服务名 | `SignalCentral` |
 | `-Port` | Node 内部端口 | `3002` |
 | `-SiteName` | IIS 站点名（也是应用程序池名） | `SignalCentral` |
-| `-SitePort` | IIS 站点端口 | `80` |
+| `-SitePort` | IIS 站点端口（80 一般被 Default Web Site 占用） | `8099`，被占用时自动往后找空闲端口 |
 | `-HostName` | IIS 主机名绑定 | 空（任何主机名） |
 
 也可以直接在命令行给出，给出的就不再询问，例如：

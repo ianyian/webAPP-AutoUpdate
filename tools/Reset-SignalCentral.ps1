@@ -25,7 +25,7 @@
 
   Then install again:  .\tools\Install-SignalCentral.ps1
   (press Enter for site name SignalCentral and folder C:\SignalCentral;
-  use another site port, e.g. 8080, because Default Web Site has 80).
+  the site port defaults to 8099, because Default Web Site has 80).
 
   To undo the IIS part: Restore-WebConfiguration -Name <backup name printed below>
 
@@ -49,6 +49,25 @@ function Write-Step([string]$Text) { Write-Host ''; Write-Host "==> $Text" -Fore
 function Write-Ok([string]$Text)   { Write-Host "    OK    $Text" -ForegroundColor Green }
 function Write-Info([string]$Text) { Write-Host "          $Text" }
 function Write-Warn2([string]$Text) { Write-Host "    WARN  $Text" -ForegroundColor Yellow }
+
+# Stop-Service can wait forever when the service does not answer. Ask it to stop, wait up to
+# $Seconds, then kill its process tree (NSSM + node launcher + app).
+function Stop-ServiceHard([string]$Name, [int]$Seconds = 30) {
+  $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
+  if (-not $svc -or $svc.Status -eq 'Stopped') { return }
+  try { $svc.Stop() } catch { }
+  try { $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds($Seconds)) } catch { }
+  $svc.Refresh()
+  if ($svc.Status -eq 'Stopped') { return }
+  $procId = (Get-CimInstance Win32_Service -Filter ("Name='{0}'" -f $Name.Replace("'", "''"))).ProcessId
+  if ($procId) {
+    Write-Host "    WARN  Service $Name did not stop in $Seconds s, killing process $procId and its children." -ForegroundColor Yellow
+    $ErrorActionPreference = 'Continue'
+    & taskkill.exe /F /T /PID $procId 2>&1 | Out-Null
+    $ErrorActionPreference = 'Stop'
+  }
+  try { $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15)) } catch { }
+}
 
 Write-Host 'Signal Central - ONE-TIME CLEANUP' -ForegroundColor Cyan
 
@@ -129,7 +148,7 @@ Write-Step 'Windows services'
 foreach ($s in $services) {
   $svc = Get-Service -Name $s.Name -ErrorAction SilentlyContinue
   if (-not $svc) { continue }
-  if ($svc.Status -ne 'Stopped') { Stop-Service -Name $s.Name -Force -ErrorAction SilentlyContinue }
+  Stop-ServiceHard $s.Name
   $ErrorActionPreference = 'Continue'
   $out = & sc.exe delete $s.Name 2>&1
   $code = $LASTEXITCODE
@@ -182,7 +201,7 @@ Write-Host ''
 Write-Host 'Cleanup finished.' -ForegroundColor Green
 Write-Host "Backup  $BackupRoot"
 Write-Host 'Next:   check that BaaNMock, FAReports etc. open, then run  .\tools\Install-SignalCentral.ps1'
-Write-Host '        (Enter for site name SignalCentral and folder C:\SignalCentral; site port e.g. 8080).'
+Write-Host '        (Enter for site name SignalCentral and folder C:\SignalCentral; site port 8099).'
 if ($dataDirs) {
   Write-Host "After install: copy $BackupRoot\data1\configuration.json to C:\SignalCentral\runtime\data\ and Restart-Service SignalCentral."
 }

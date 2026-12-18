@@ -40,7 +40,7 @@
   .\tools\Install-SignalCentral.ps1 -ReleaseShare \\BUILD-PC\releases -ServiceAccount CORP\svc-signalcentral
 
 .EXAMPLE
-  .\tools\Install-SignalCentral.ps1 -ReleaseShare \\BUILD-PC\releases -ServiceAccount CORP\svc-signalcentral -InstallDir D:\SignalCentral -SitePort 8080
+  .\tools\Install-SignalCentral.ps1 -ReleaseShare \\BUILD-PC\releases -ServiceAccount CORP\svc-signalcentral -InstallDir D:\SignalCentral -SitePort 8088
 
 .EXAMPLE
   .\tools\Install-SignalCentral.ps1 -Uninstall
@@ -67,7 +67,8 @@ param(
   [int]$Port = 3002,
 
   [string]$SiteName = 'SignalCentral',
-  [int]$SitePort = 80,
+  # IIS site port. 8099 by default because 80 usually belongs to Default Web Site.
+  [int]$SitePort = 8099,
   # Optional host name binding, e.g. signalcentral.corp.local. Empty = all host names.
   [string]$HostName = '',
   # Stop "Default Web Site" if it already uses the same port with no host name.
@@ -121,6 +122,25 @@ function Write-Step([string]$Text) {
 function Write-Ok([string]$Text)   { Write-Host "    OK    $Text" -ForegroundColor Green }
 function Write-Info([string]$Text) { Write-Host "          $Text" }
 function Write-Warn2([string]$Text) { Write-Host "    WARN  $Text" -ForegroundColor Yellow }
+
+# Stop-Service can wait forever when the service does not answer. Ask it to stop, wait up to
+# $Seconds, then kill its process tree (NSSM + node launcher + app).
+function Stop-ServiceHard([string]$Name, [int]$Seconds = 30) {
+  $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
+  if (-not $svc -or $svc.Status -eq 'Stopped') { return }
+  try { $svc.Stop() } catch { }
+  try { $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds($Seconds)) } catch { }
+  $svc.Refresh()
+  if ($svc.Status -eq 'Stopped') { return }
+  $procId = (Get-CimInstance Win32_Service -Filter ("Name='{0}'" -f $Name.Replace("'", "''"))).ProcessId
+  if ($procId) {
+    Write-Host "    WARN  Service $Name did not stop in $Seconds s, killing process $procId and its children." -ForegroundColor Yellow
+    $ErrorActionPreference = 'Continue'
+    & taskkill.exe /F /T /PID $procId 2>&1 | Out-Null
+    $ErrorActionPreference = 'Stop'
+  }
+  try { $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15)) } catch { }
+}
 function Stop-WithError([string]$Text) {
   Write-Host ''
   Write-Host "    ERROR $Text" -ForegroundColor Red
@@ -193,7 +213,7 @@ if ($Uninstall) {
   Write-Step "Windows service '$ServiceName'"
   if (Test-ServiceExists $ServiceName) {
     $svc = Get-Service -Name $ServiceName
-    if ($svc.Status -ne 'Stopped') { Stop-Service -Name $ServiceName -Force; Write-Ok 'Stopped.' }
+    if ($svc.Status -ne 'Stopped') { Stop-ServiceHard $ServiceName; Write-Ok 'Stopped.' }
     $script:Nssm = Get-Nssm
     if ($script:Nssm) { Invoke-Nssm remove $ServiceName confirm }
     else { & sc.exe delete $ServiceName | Out-Null }
@@ -224,6 +244,25 @@ if ($Uninstall) {
 
 # ---------------------------------------------------------------- install
 Write-Host "Signal Central - INSTALL" -ForegroundColor Cyan
+
+# True when another IIS site has an http binding on this port (same host name or none), or something else listens on it.
+function Test-PortTaken([int]$P, [string]$OwnSite, [string]$OwnHost) {
+  if (Get-Module -ListAvailable -Name WebAdministration) {
+    Import-Module WebAdministration -ErrorAction SilentlyContinue
+    foreach ($site in @(Get-Website -ErrorAction SilentlyContinue)) {
+      if ($site.Name -eq $OwnSite) { continue }
+      foreach ($b in $site.Bindings.Collection) {
+        if ($b.protocol -ne 'http') { continue }
+        $parts = $b.bindingInformation.Split(':')
+        if ($parts.Count -ge 3 -and [int]$parts[1] -eq $P -and ($parts[2] -eq '' -or $OwnHost -eq '' -or $parts[2] -ieq $OwnHost)) { return $true }
+      }
+    }
+    # Our own site already on this port: it is ours, keep it.
+    $own = Get-Website -Name $OwnSite -ErrorAction SilentlyContinue
+    if ($own -and @($own.Bindings.Collection | Where-Object { $_.bindingInformation -match ":${P}:" }).Count -gt 0) { return $false }
+  }
+  return [bool](Get-NetTCPConnection -State Listen -LocalPort $P -ErrorAction SilentlyContinue)
+}
 
 # Interactive: ask for every setting not given on the command line; Enter keeps the default.
 $script:BoundNames = @($PSBoundParameters.Keys)
@@ -262,6 +301,13 @@ $ServiceName    = Read-Setting 'ServiceName' 'Windows service name' $ServiceName
 $Port           = [int](Read-Setting 'Port' 'Node port (internal)' ([string]$Port) '')
 if (-not $SkipIis) {
   $SiteName     = Read-Setting 'SiteName' 'IIS site name' $SiteName ''
+  # If the default port is taken by another site, offer the next free one.
+  if (($script:BoundNames -notcontains 'SitePort') -and (Test-PortTaken $SitePort $SiteName $HostName)) {
+    $taken = $SitePort
+    $limit = $SitePort + 50
+    while ((Test-PortTaken $SitePort $SiteName $HostName) -and $SitePort -lt $limit) { $SitePort++ }
+    Write-Info "Port $taken is already used by another site; default site port is now $SitePort."
+  }
   $SitePort     = [int](Read-Setting 'SitePort' 'IIS site port' ([string]$SitePort) '')
   $HostName     = Read-Setting 'HostName' 'IIS host name' $HostName 'none = any host name'
 }
@@ -556,7 +602,7 @@ $startErr = $null
 try { Start-Service -Name $checkName -ErrorAction Stop } catch { $startErr = $_.Exception.Message }
 $until = (Get-Date).AddSeconds(30)
 while (-not (Test-Path $checkOut) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 500 }
-Stop-Service -Name $checkName -Force -ErrorAction SilentlyContinue
+Stop-ServiceHard $checkName 10
 Invoke-Nssm remove $checkName confirm
 Remove-Item -Force -ErrorAction SilentlyContinue $checkScript
 
@@ -582,7 +628,7 @@ Write-Step "Windows service '$ServiceName'"
 if (Test-ServiceExists $ServiceName) {
   if ((Get-Service -Name $ServiceName).Status -ne 'Stopped') {
     Write-Info 'Stopping existing service...'
-    Stop-Service -Name $ServiceName -Force
+    Stop-ServiceHard $ServiceName
   }
   Invoke-Nssm set $ServiceName Application $nodeExe
   Write-Info 'Service exists, updating its settings.'
