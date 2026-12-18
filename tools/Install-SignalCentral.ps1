@@ -186,6 +186,9 @@ function Test-ServiceExists([string]$Name) {
 # ---------------------------------------------------------------- uninstall
 if ($Uninstall) {
   Write-Host "Signal Central - UNINSTALL" -ForegroundColor Cyan
+  if (-not $SkipIis -and $SiteName -ieq 'Default Web Site') {
+    Stop-WithError "Refusing to remove 'Default Web Site'. Run -Uninstall with -SkipIis, or with the Signal Central site's own -SiteName."
+  }
 
   Write-Step "Windows service '$ServiceName'"
   if (Test-ServiceExists $ServiceName) {
