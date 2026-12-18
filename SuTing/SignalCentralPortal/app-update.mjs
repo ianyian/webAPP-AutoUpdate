@@ -4,6 +4,7 @@
 // - GET  /api/admin/app-update/status     progress of the last update (written by the launcher)
 // - POST /api/admin/app-update            { version } -> asks the launcher to switch versions
 // - POST /api/admin/app-update/restart    restarts the running version (after editing configuration.json, folders...)
+// - POST /api/admin/app-update/restart-service  restarts the launcher too, so it re-reads its own config file
 // - serves the built client (dist/) when it exists, so production needs no Vite server.
 import express from 'express';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
@@ -126,6 +127,19 @@ export function registerAppUpdate(app, { send = process.send?.bind(process), exi
     // Older launcher.js without the restart request: exiting makes it start the same version again after ~2 s.
     res.status(202).json({ accepted: true, id, startedAt: STARTED_AT });
     res.on('finish', () => setTimeout(() => exit(0), 200));
+  });
+
+  // The launcher exits and the Windows service (NSSM) starts it again a few seconds later with the new settings.
+  app.post('/api/admin/app-update/restart-service', (_req, res) => {
+    if (typeof send !== 'function' || !isManaged()) {
+      return res.status(409).json({ message: 'The application was not started by the launcher.' });
+    }
+    if (!(process.env.LAUNCHER_CAPABILITIES || '').split(',').includes('restart-launcher')) {
+      return res.status(409).json({ message: 'The launcher on this server is too old to restart itself. Copy the new launcher\\launcher.js to the server and restart the SignalCentral service once by hand.' });
+    }
+    const id = randomUUID();
+    send({ type: 'restart-launcher', id });
+    res.status(202).json({ accepted: true, id, startedAt: STARTED_AT });
   });
 }
 

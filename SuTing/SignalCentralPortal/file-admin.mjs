@@ -2,6 +2,8 @@
 // Two roots only, nothing outside them can be reached:
 //   data - APP_DATA_DIR (configuration.json ...), shared by all versions, never touched by an update
 //   app  - the running version's folder (<runtimeDir>/releases/<version>/ under the launcher)
+//   launcher - only the launcher's own config file (e.g. C:\SignalCentral\config.signalcentral.json);
+//              read by the launcher at start-up, so it applies after "Restart service"
 // Files in "app" are replaced by the next release package unless they are marked protected: the list is kept
 // in <data>/protected-files.json and the launcher copies those files from the old version into the new one.
 //
@@ -12,18 +14,31 @@
 // - PUT /api/admin/files/protected   { path, protected }              (app root only)
 import { existsSync } from 'node:fs';
 import { copyFile, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 export const PROTECTED_LIST = 'protected-files.json';
 const MAX_EDIT_BYTES = 2 * 1024 * 1024;
 const KEEP_BACKUPS = 10;
 
-export function fileRoots({ dataDir, appDir }) {
-  return {
+export function fileRoots({ dataDir, appDir, launcherConfig }) {
+  const roots = {
     data: { id: 'data', label: 'Data (kept across updates)', path: dataDir, alwaysKept: true },
     app: { id: 'app', label: 'Application (running version)', path: appDir, alwaysKept: false }
   };
+  if (launcherConfig) {
+    roots.launcher = { id: 'launcher', label: 'Launcher settings', path: dirname(launcherConfig),
+      onlyFile: basename(launcherConfig), alwaysKept: true, needsServiceRestart: true };
+  }
+  return roots;
+}
+
+// Launcher config: explicit from the launcher, else <runtimeDir>/../config.signalcentral.json (older launcher.js).
+export function findLauncherConfig(env = process.env) {
+  if (env.LAUNCHER_CONFIG) return env.LAUNCHER_CONFIG;
+  if (!env.RUNTIME_DIR) return null;
+  const guess = join(dirname(resolve(env.RUNTIME_DIR)), 'config.signalcentral.json');
+  return existsSync(guess) ? guess : null;
 }
 
 const httpError = (status, message) => Object.assign(new Error(message), { status });
@@ -42,6 +57,8 @@ export function cleanRelative(path) {
 // Resolves root + relative path and makes sure the real location (after links) is still inside the root.
 async function locate(root, relPath, { mustExist = true } = {}) {
   const rel = cleanRelative(relPath);
+  // A single-file root exposes that file only (not the rest of its folder).
+  if (root.onlyFile && rel !== '' && rel !== root.onlyFile) throw httpError(403, `Only ${root.onlyFile} can be opened here.`);
   const absolute = resolve(root.path, ...(rel ? rel.split('/') : []));
   const inside = (base, target) => { const r = relative(base, target); return r === '' || (!r.startsWith('..') && !isAbsolute(r)); };
   if (!inside(root.path, absolute)) throw httpError(400, 'Invalid path.');
@@ -81,8 +98,8 @@ async function backup(dataDir, rootId, rel, absolute) {
   for (const f of old.slice(0, Math.max(0, old.length - KEEP_BACKUPS))) await rm(join(dir, f), { force: true });
 }
 
-export function registerFileAdmin(app, { dataDir, appDir }) {
-  const roots = fileRoots({ dataDir, appDir });
+export function registerFileAdmin(app, { dataDir, appDir, launcherConfig = findLauncherConfig() }) {
+  const roots = fileRoots({ dataDir, appDir, launcherConfig });
   const rootOf = id => {
     const root = roots[id];
     if (!root) throw httpError(400, 'Unknown root.');
@@ -95,7 +112,8 @@ export function registerFileAdmin(app, { dataDir, appDir }) {
   };
 
   app.get('/api/admin/files/roots', handle(async () => ({
-    roots: Object.values(roots).map(({ id, label, path, alwaysKept }) => ({ id, label, path, alwaysKept })),
+    roots: Object.values(roots).map(({ id, label, path, alwaysKept, onlyFile, needsServiceRestart }) =>
+      ({ id, label, path: onlyFile ? join(path, onlyFile) : path, alwaysKept, needsServiceRestart: Boolean(needsServiceRestart) })),
     managed: Boolean(process.env.RUNTIME_DIR)
   })));
 
@@ -107,6 +125,7 @@ export function registerFileAdmin(app, { dataDir, appDir }) {
     const protectedList = root.alwaysKept ? [] : await readProtected(dataDir);
     const entries = [];
     for (const dirent of await readdir(absolute, { withFileTypes: true })) {
+      if (root.onlyFile && dirent.name !== root.onlyFile) continue;
       const path = rel ? `${rel}/${dirent.name}` : dirent.name;
       let info = null;
       try { info = await stat(join(absolute, dirent.name)); } catch { /* broken link */ }
@@ -120,7 +139,7 @@ export function registerFileAdmin(app, { dataDir, appDir }) {
       });
     }
     entries.sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === 'folder' ? -1 : 1));
-    return { root: root.id, path: rel, absolute, alwaysKept: root.alwaysKept, entries };
+    return { root: root.id, path: rel, absolute, alwaysKept: root.alwaysKept, needsServiceRestart: Boolean(root.needsServiceRestart), entries };
   }));
 
   app.get('/api/admin/files/content', handle(async req => {

@@ -481,7 +481,7 @@ function Admin() {
           <div id="admin-update" hidden={collapsed.update}><AppUpdate/></div>
         </article>
         <article className="panel admin-panel">
-          <div className="panel-heading"><div className="panel-title-icon purple"><Icon name="folder"/></div><div><h2>Files</h2><p>View and edit configuration.json and the application's files; tick Keep on update so a new release package does not replace a file</p></div>{toggleCard('files','Files')}</div>
+          <div className="panel-heading"><div className="panel-title-icon purple"><Icon name="folder"/></div><div><h2>Files</h2><p>Open and edit any file in the data folder, the running version or the launcher settings; tick Keep on update so a new release package does not replace a file</p></div>{toggleCard('files','Files')}</div>
           <div id="admin-files" hidden={collapsed.files}>{!collapsed.files&&<FileBrowser/>}</div>
         </article>
         <article className="panel admin-panel">

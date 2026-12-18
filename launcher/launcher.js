@@ -19,6 +19,7 @@ const { fork, execFile } = require('child_process');
 const ROOT = path.resolve(__dirname, '..');
 const VERSION_RE = /^\d+\.\d+\.\d+$/;
 
+var CONFIG_FILE = null; // 实际读取的配置文件（绝对路径），传给应用，Admin 页面可以编辑它（var：loadConfig 在下面定义前就会调用）
 const config = loadConfig(process.argv[2]);
 const PREFIX = config.packagePrefix;
 // releaseShare 为空表示还没有配置发布包目录：launcher 照常启动已安装的版本，只是没有新包可装。
@@ -47,7 +48,7 @@ function loadConfig(file) {
   };
   const candidates = file ? [path.resolve(file)] : ['config.json', 'config.example.json'].map((n) => path.join(ROOT, n));
   for (const f of candidates) {
-    if (fs.existsSync(f)) return { ...defaults, ...readJson(f) };
+    if (fs.existsSync(f)) { CONFIG_FILE = f; return { ...defaults, ...readJson(f) }; }
   }
   if (file) throw new Error(`找不到配置文件 ${file}`);
   return defaults;
@@ -156,13 +157,15 @@ function startApp(version) {
       ...process.env, PORT: String(PORT), RUNTIME_DIR: RUNTIME, RELEASE_SHARE: SHARE || '',
       PACKAGE_PREFIX: PREFIX, APP_DATA_DIR: DATA_DIR,
       // 告诉应用这个 launcher 支持哪些请求（旧 launcher 没有这个变量）
-      LAUNCHER_CAPABILITIES: 'update,restart',
+      LAUNCHER_CAPABILITIES: 'update,restart,restart-launcher',
+      LAUNCHER_CONFIG: CONFIG_FILE || '',
     },
   });
   const me = child;
   child.on('message', (msg) => {
     if (msg && msg.type === 'update') handleUpdate(msg.version);
     if (msg && msg.type === 'restart') handleRestart(msg.id);
+    if (msg && msg.type === 'restart-launcher') restartLauncher(msg.id);
   });
   child.on('exit', (code, signal) => {
     if (child !== me) return;
@@ -311,6 +314,20 @@ function carryProtectedFiles(fromVersion, toVersion) {
     fs.cpSync(src, path.join(toDir, rel), { recursive: true, force: true });
     log(`保留受保护的 ${rel}（${fromVersion} -> ${toVersion}）`);
   }
+}
+
+// launcher 自己的配置文件（端口、发布包目录等）只在启动时读取，改了以后要重启 launcher。
+// 做法：停掉应用后退出，由 Windows 服务 (NSSM, AppExit Default Restart) 在几秒后重新启动 launcher。
+// 手动在命令行运行 launcher 时，退出后不会自动启动，需要再运行一次。
+async function restartLauncher(id) {
+  if (updating) return log('正在更新或重启，忽略本次重启请求');
+  updating = true;
+  const requestId = typeof id === 'string' ? id.slice(0, 64) : null;
+  setStatus({ state: 'restarting', action: 'restart-launcher', id: requestId, from: childVersion, target: childVersion,
+    message: '重启 launcher（重新读取配置文件），由 Windows 服务重新启动' });
+  await stopApp();
+  log('launcher 退出，等待服务重新启动');
+  process.exit(3);
 }
 
 function sleep(ms) {
