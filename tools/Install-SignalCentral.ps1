@@ -262,6 +262,11 @@ if (-not $SkipIis) {
   $SitePort     = [int](Read-Setting 'SitePort' 'IIS site port' ([string]$SitePort) '')
   $HostName     = Read-Setting 'HostName' 'IIS host name' $HostName 'none = any host name'
 }
+# Never take over a shared site: the script sets the site's folder, app pool and bindings,
+# which would break every other application under it (e.g. Default Web Site).
+if (-not $SkipIis -and ($SiteName -ieq 'Default Web Site' -or $SiteName -ieq 'DefaultAppPool')) {
+  Stop-WithError "IIS site name '$SiteName' is reserved: the script would overwrite its folder, app pool and bindings. Use its own name, e.g. -SiteName SignalCentral."
+}
 
 $SourceRoot = Split-Path -Parent $PSScriptRoot
 
@@ -618,6 +623,13 @@ Write-Ok 'Service started.'
 # ---- 7. IIS site
 if (-not $SkipIis) {
   Write-Step "IIS site '$SiteName'"
+  $physical = "$InstallDir\iis-signalcentral"
+  if (Test-Path "IIS:\Sites\$SiteName") {
+    $existingPath = [Environment]::ExpandEnvironmentVariables((Get-Item "IIS:\Sites\$SiteName").physicalPath).TrimEnd('\')
+    if ($existingPath -and ($existingPath -ine $physical)) {
+      Stop-WithError "IIS site '$SiteName' already exists and points to $existingPath, not $physical. It belongs to something else; run again with another -SiteName."
+    }
+  }
   if (-not (Test-Path "IIS:\AppPools\$SiteName")) {
     New-WebAppPool -Name $SiteName | Out-Null
     Write-Ok "App pool '$SiteName' created."
@@ -639,7 +651,6 @@ if (-not $SkipIis) {
     }
   }
 
-  $physical = "$InstallDir\iis-signalcentral"
   if (Test-Path "IIS:\Sites\$SiteName") {
     Set-ItemProperty "IIS:\Sites\$SiteName" -Name physicalPath -Value $physical
     Set-ItemProperty "IIS:\Sites\$SiteName" -Name applicationPool -Value $SiteName
