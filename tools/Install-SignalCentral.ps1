@@ -244,6 +244,25 @@ if ($Uninstall) {
 # ---------------------------------------------------------------- install
 Write-Host "Signal Central - INSTALL" -ForegroundColor Cyan
 
+# True when another IIS site has an http binding on this port (same host name or none), or something else listens on it.
+function Test-PortTaken([int]$P, [string]$OwnSite, [string]$OwnHost) {
+  if (Get-Module -ListAvailable -Name WebAdministration) {
+    Import-Module WebAdministration -ErrorAction SilentlyContinue
+    foreach ($site in @(Get-Website -ErrorAction SilentlyContinue)) {
+      if ($site.Name -eq $OwnSite) { continue }
+      foreach ($b in $site.Bindings.Collection) {
+        if ($b.protocol -ne 'http') { continue }
+        $parts = $b.bindingInformation.Split(':')
+        if ($parts.Count -ge 3 -and [int]$parts[1] -eq $P -and ($parts[2] -eq '' -or $OwnHost -eq '' -or $parts[2] -ieq $OwnHost)) { return $true }
+      }
+    }
+    # Our own site already on this port: it is ours, keep it.
+    $own = Get-Website -Name $OwnSite -ErrorAction SilentlyContinue
+    if ($own -and @($own.Bindings.Collection | Where-Object { $_.bindingInformation -match ":${P}:" }).Count -gt 0) { return $false }
+  }
+  return [bool](Get-NetTCPConnection -State Listen -LocalPort $P -ErrorAction SilentlyContinue)
+}
+
 # Interactive: ask for every setting not given on the command line; Enter keeps the default.
 $script:BoundNames = @($PSBoundParameters.Keys)
 function Read-Setting([string]$Name, [string]$Label, [string]$Current, [string]$Hint) {
@@ -281,6 +300,13 @@ $ServiceName    = Read-Setting 'ServiceName' 'Windows service name' $ServiceName
 $Port           = [int](Read-Setting 'Port' 'Node port (internal)' ([string]$Port) '')
 if (-not $SkipIis) {
   $SiteName     = Read-Setting 'SiteName' 'IIS site name' $SiteName ''
+  # Default site port: 80 is usually taken by Default Web Site, so offer the first free port from 8080.
+  if (($script:BoundNames -notcontains 'SitePort') -and (Test-PortTaken $SitePort $SiteName $HostName)) {
+    $taken = $SitePort
+    $SitePort = 8080
+    while ((Test-PortTaken $SitePort $SiteName $HostName) -and $SitePort -lt 8100) { $SitePort++ }
+    Write-Info "Port $taken is already used by another site; default site port is now $SitePort."
+  }
   $SitePort     = [int](Read-Setting 'SitePort' 'IIS site port' ([string]$SitePort) '')
   $HostName     = Read-Setting 'HostName' 'IIS host name' $HostName 'none = any host name'
 }
