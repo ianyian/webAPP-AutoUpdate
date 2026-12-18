@@ -12,7 +12,8 @@
     2. Checks IIS, URL Rewrite and ARR (installs the IIS role if missing, and
        installs URL Rewrite / ARR from Microsoft if missing), enables the ARR proxy.
     3. Copies launcher\launcher.js and iis-signalcentral\ to -InstallDir and
-       writes config.signalcentral.json (releaseShare = -ReleaseShare).
+       writes config.signalcentral.json (releaseShare = -ReleaseShare, or the
+       local folder <InstallDir>\releases when no share is given).
     4. Gets NSSM (uses -NssmPath, nssm.exe on PATH, or downloads it).
     5. Tests, AS THE SERVICE ACCOUNT, that the release share can be read, and
        says exactly which account to grant if it cannot.
@@ -49,8 +50,9 @@
 
 [CmdletBinding()]
 param(
-  # UNC path of the build machine's release share, e.g. \\BUILD-PC\releases. Required for install.
-  [string]$ReleaseShare,
+  # Folder with the signalcentral-x.y.z.zip packages: normally the build machine's share, e.g. \\BUILD-PC\releases.
+  # Optional: when empty, a local folder <InstallDir>\releases is created; copy packages into it by hand.
+  [string]$ReleaseShare = '',
 
   # Windows account the service runs as, e.g. CORP\svc-signalcentral or .\localuser.
   # Leave empty to run as LocalSystem (then network shares are accessed as the computer account DOMAIN\SERVER$).
@@ -233,16 +235,26 @@ if (-not $AcceptDefaults) {
   Write-Host ''
   Write-Host 'Answer each question, or press Enter to keep the default shown in [ ].' -ForegroundColor Cyan
 }
-while (-not $ReleaseShare) {
-  $ReleaseShare = Read-Setting 'ReleaseShare' 'Release share on the build machine (UNC path)' '' 'required, e.g. \\BUILD-PC\releases'
-  if (-not $ReleaseShare) {
-    if ($AcceptDefaults) { Stop-WithError '-ReleaseShare is required, e.g. -ReleaseShare \\BUILD-PC\releases' }
-    Write-Warn2 'The release share is required.'
-  }
+$InstallDir     = Read-Setting 'InstallDir'  'Install folder' $InstallDir ''
+$InstallDir     = [System.IO.Path]::GetFullPath($InstallDir)
+# Re-running the script: keep the release folder from the existing config unless a new one is given.
+$existingCfg = "$InstallDir\config.signalcentral.json"
+if (-not $ReleaseShare -and (Test-Path -LiteralPath $existingCfg)) {
+  try {
+    $old = Get-Content -Raw -LiteralPath $existingCfg | ConvertFrom-Json
+    if ($old.PSObject.Properties['releaseShare'] -and $old.releaseShare) { $ReleaseShare = [string]$old.releaseShare }
+  } catch { Write-Warn2 "Could not read $existingCfg ($($_.Exception.Message)); asking again." }
+}
+$ReleaseShare   = Read-Setting 'ReleaseShare' 'Release folder (UNC share on the build machine)' $ReleaseShare "Enter = local folder $InstallDir\releases"
+if ([string]::IsNullOrWhiteSpace($ReleaseShare)) {
+  $ReleaseShare = "$InstallDir\releases"
+  $script:LocalReleaseFolder = $true
+} else {
+  $ReleaseShare = $ReleaseShare.Trim()
+  $script:LocalReleaseFolder = -not $ReleaseShare.StartsWith('\\')
 }
 $ServiceAccount = Read-Setting 'ServiceAccount' 'Service account (DOMAIN\user, or Enter for LocalSystem)' $ServiceAccount 'LocalSystem'
 if ($ServiceAccount -ieq 'LocalSystem') { $ServiceAccount = '' }
-$InstallDir     = Read-Setting 'InstallDir'  'Install folder' $InstallDir ''
 $ServiceName    = Read-Setting 'ServiceName' 'Windows service name' $ServiceName ''
 $Port           = [int](Read-Setting 'Port' 'Node port (internal)' ([string]$Port) '')
 if (-not $SkipIis) {
@@ -252,7 +264,6 @@ if (-not $SkipIis) {
 }
 
 $SourceRoot = Split-Path -Parent $PSScriptRoot
-$InstallDir = [System.IO.Path]::GetFullPath($InstallDir)
 
 # Which identity reaches the release share over the network.
 $cs = Get-CimInstance Win32_ComputerSystem
@@ -286,11 +297,17 @@ Write-Info "Release share : $ReleaseShare"
 Write-Info "Service       : $ServiceName, runs as $runAs, Node port $Port"
 if (-not $SkipIis) { Write-Info ("IIS site      : {0} on port {1}{2}" -f $SiteName, $SitePort, $(if ($HostName) { ", host $HostName" } else { '' })) }
 Write-Host ''
-Write-Host '  >> Release share access' -ForegroundColor Yellow
-Write-Host "     $networkNote" -ForegroundColor Yellow
-if ($networkIdentity) {
-  Write-Host "     On the build machine, give  $networkIdentity  READ access to $ReleaseShare" -ForegroundColor Yellow
-  Write-Host '     (both the share permission and the folder Security tab).' -ForegroundColor Yellow
+if ($script:LocalReleaseFolder) {
+  Write-Host '  >> Local release folder' -ForegroundColor Yellow
+  Write-Host "     Copy signalcentral-x.y.z.zip packages into $ReleaseShare." -ForegroundColor Yellow
+  Write-Host '     The service starts the newest one as soon as it appears (checked every 30 seconds).' -ForegroundColor Yellow
+} else {
+  Write-Host '  >> Release share access' -ForegroundColor Yellow
+  Write-Host "     $networkNote" -ForegroundColor Yellow
+  if ($networkIdentity) {
+    Write-Host "     On the build machine, give  $networkIdentity  READ access to $ReleaseShare" -ForegroundColor Yellow
+    Write-Host '     (both the share permission and the folder Security tab).' -ForegroundColor Yellow
+  }
 }
 if (-not $AcceptDefaults) {
   $go = Read-Host 'Continue with these settings? [Y/n]'
@@ -416,6 +433,10 @@ Write-Step "Files and config in $InstallDir"
 foreach ($d in @($InstallDir, "$InstallDir\launcher", "$InstallDir\iis-signalcentral", "$InstallDir\tools", "$InstallDir\logs")) {
   New-Item -ItemType Directory -Force -Path $d | Out-Null
 }
+if ($script:LocalReleaseFolder -and -not (Test-Path -LiteralPath $ReleaseShare)) {
+  New-Item -ItemType Directory -Force -Path $ReleaseShare | Out-Null
+  Write-Ok "Created local release folder $ReleaseShare"
+}
 $sameDir = ([System.IO.Path]::GetFullPath($SourceRoot).TrimEnd('\')) -ieq $InstallDir.TrimEnd('\')
 if (-not $sameDir) {
   Copy-Item -Force -LiteralPath (Join-Path $SourceRoot 'launcher\launcher.js') -Destination "$InstallDir\launcher\launcher.js"
@@ -531,12 +552,12 @@ Stop-Service -Name $checkName -Force -ErrorAction SilentlyContinue
 Invoke-Nssm remove $checkName confirm
 Remove-Item -Force -ErrorAction SilentlyContinue $checkScript
 
-$grantHint = if ($networkIdentity) { "On the build machine, give $networkIdentity READ on the share AND on the folder (Security tab), then run this script again." } else { $networkNote }
+$grantHint = if ($script:LocalReleaseFolder) { "Give $runAs READ on $ReleaseShare (Security tab), then restart the service." } elseif ($networkIdentity) { "On the build machine, give $networkIdentity READ on the share AND on the folder (Security tab), then run this script again." } else { $networkNote }
 if (Test-Path $checkOut) {
   $parts = (Get-Content -Raw $checkOut).Trim().Split('|', 3)
   if ($parts[0] -eq 'OK') {
     Write-Ok ("Service account ({0}) can read {1}: {2} signalcentral package(s)." -f $parts[1], $ReleaseShare, $parts[2])
-    if ($parts[2] -eq '0') { Write-Warn2 'No signalcentral-x.y.z.zip in the share yet; the service waits until one is published.' }
+    if ($parts[2] -eq '0') { Write-Warn2 "No signalcentral-x.y.z.zip in $ReleaseShare yet; the service waits until one is copied there." }
   } else {
     Write-Warn2 ("Service account ({0}) CANNOT read {1}: {2}" -f $parts[1], $ReleaseShare, $parts[2])
     Write-Warn2 $grantHint
@@ -671,5 +692,6 @@ if (-not $SkipIis) {
 }
 Write-Host "Logs  $InstallDir\logs\service.log"
 Write-Host "Service account  $runAs"
-if ($networkIdentity) { Write-Host "Share access     $networkIdentity needs READ on $ReleaseShare" } else { Write-Host "Share access     $networkNote" }
+if ($script:LocalReleaseFolder) { Write-Host "Release folder   $ReleaseShare (local; copy signalcentral-x.y.z.zip here)" }
+elseif ($networkIdentity) { Write-Host "Share access     $networkIdentity needs READ on $ReleaseShare" } else { Write-Host "Share access     $networkNote" }
 Write-Host "Data  $(if ($DataDir) { $DataDir } else { "$InstallDir\runtime\data" })  (copy an existing configuration.json here, then Restart-Service $ServiceName)"

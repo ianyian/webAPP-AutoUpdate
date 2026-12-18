@@ -62,7 +62,7 @@ Set-ExecutionPolicy -Scope Process Bypass -Force
 
 | 参数 | 问题 | 默认值 |
 |---|---|---|
-| `-ReleaseShare` | 打包机的发布包共享目录（UNC） | 无，必须填，例如 `\\BUILD-PC\releases` |
+| `-ReleaseShare` | 打包机的发布包共享目录（UNC） | 可不填：再次运行时沿用已有配置；第一次安装不填就建本地文件夹 `<InstallDir>\releases`，把 `signalcentral-x.y.z.zip` 手动复制进去即可（服务每 30 秒检查一次） |
 | `-ServiceAccount` | 服务运行账号 | `LocalSystem`（填 `DOMAIN\用户名` 时会弹出密码框，密码不会出现在命令行里） |
 | `-InstallDir` | 安装目录 | `C:\SignalCentral` |
 | `-ServiceName` | Windows 服务名 | `SignalCentral` |
