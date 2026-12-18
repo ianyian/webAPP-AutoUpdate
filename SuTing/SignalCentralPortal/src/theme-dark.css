@@ -681,6 +681,42 @@ html[data-theme=dark] .release-tag {
     background: #202730;
     color: #98bbdc
 }
+html[data-theme=dark] .file-roots {
+    border-radius: 9px;
+    background: #202730
+}
+html[data-theme=dark] .file-roots button {
+    border: 0;
+    background: transparent;
+    border-radius: 7px;
+    color: #acb6c7
+}
+html[data-theme=dark] .file-roots button.active {
+    background: #161b22;
+    color: #ccd7e7;
+    box-shadow: 0 1px 2px rgba(16,24,40,.12)
+}
+html[data-theme=dark] .file-crumbs {
+    color: #97a0b1
+}
+html[data-theme=dark] .file-crumbs button,html[data-theme=dark] .file-link {
+    border: 0;
+    background: none;
+    color: #98bbdc
+}
+html[data-theme=dark] .file-editor {
+    border: 1px solid #373c43;
+    border-radius: 8px
+}
+html[data-theme=dark] .file-editor-head {
+    background: #1d232c;
+    border-bottom: 1px solid #373c43
+}
+html[data-theme=dark] .file-editor textarea {
+    border: 0;
+    color: #ccd7e7;
+    background: #161b22
+}
 html[data-theme=dark] .app-update-table {
     border: 1px solid #373c43;
     border-radius: 8px
@@ -821,13 +857,70 @@ html[data-theme=dark] .theme-option small {
 html[data-theme=dark] .settings-note {
     color: #97a0b1
 }
-html[data-theme=dark] .flow-settings{background:#161b22;border-color:#3b4047}
-html[data-theme=dark] .flow-settings-text strong,html[data-theme=dark] .flow-type-heading h3{color:#e6edf3}
-html[data-theme=dark] .flow-settings-text span,html[data-theme=dark] .flow-timeout,html[data-theme=dark] .flow-check-name{color:#97a0b1}
-html[data-theme=dark] .flow-note{background:#2b2411;border-color:#5a4a1c}
-html[data-theme=dark] .flow-checking-panel .flow-type,html[data-theme=dark] .flow-checking-panel .flow-check-entry{background:#0d1117;border-color:#3b4047}
-html[data-theme=dark] .flow-checking-panel .flow-type-heading,html[data-theme=dark] .flow-checking-panel .flow-check-entry>.flow-check-heading{background:#161b22;border-color:#3b4047}
-html[data-theme=dark] .flow-count{background:#1c2a44;color:#9db8ee}
-html[data-theme=dark] .flow-checking-panel .flow-query-label textarea{background:#161b22}
-html[data-theme=dark] .flow-checking-panel .flow-enable{background:#14291b;color:#6fcf8a}
-html[data-theme=dark] .flow-checking-panel .text-button{color:#e67272}
+html[data-theme=dark] .flow-settings {
+    border: 1px solid #3b4047;
+    border-radius: 10px;
+    background: #1d242a
+}
+html[data-theme=dark] .flow-settings-text strong {
+    color: #ccd7e7
+}
+html[data-theme=dark] .flow-settings-text span {
+    color: #97a0b1
+}
+html[data-theme=dark] .flow-timeout {
+    color: #97a0b1
+}
+html[data-theme=dark] .flow-note {
+    border-radius: 8px;
+    background: #3a3016;
+    border: 1px solid #635635
+}
+html[data-theme=dark] .flow-checking-panel .flow-type {
+    border: 1px solid #3b4047;
+    border-radius: 12px;
+    background: #161b22
+}
+html[data-theme=dark] .flow-checking-panel .flow-type-heading {
+    background: #0d1117;
+    border-bottom: 1px solid #3b4047
+}
+html[data-theme=dark] .flow-type-heading h3 {
+    color: #ccd7e7
+}
+html[data-theme=dark] .flow-count {
+    border-radius: 999px;
+    background: #1d2636;
+    color: #87a3d6
+}
+html[data-theme=dark] .flow-checking-panel .flow-type-heading .text-button {
+    color: #e67272
+}
+html[data-theme=dark] .flow-checking-panel .flow-check-entry {
+    border: 1px solid #3b4047;
+    border-radius: 10px;
+    background: #161b22;
+    box-shadow: 0 1px 2px rgba(24,34,48,.04)
+}
+html[data-theme=dark] .flow-checking-panel .flow-check-entry>.flow-check-heading {
+    background: #1d242a;
+    border-bottom: 1px solid #353940
+}
+html[data-theme=dark] .flow-check-name {
+    color: #97a0b1
+}
+html[data-theme=dark] .flow-checking-panel .flow-query-label textarea {
+    background: #1d242a
+}
+html[data-theme=dark] .flow-checking-panel .flow-query-label textarea:focus,html[data-theme=dark] .flow-checking-panel .form-grid input:focus,html[data-theme=dark] .flow-timeout input:focus {
+    outline: 2px solid #354158;
+    border-color: #5b86d6
+}
+html[data-theme=dark] .flow-checking-panel .flow-enable {
+    border-radius: 999px;
+    background: #233227;
+    color: #9ee5b2
+}
+html[data-theme=dark] .flow-checking-panel .flow-check-entry>.flow-check-heading .text-button {
+    color: #e67272
+}

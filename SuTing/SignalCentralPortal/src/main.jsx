@@ -4,6 +4,7 @@ import MonitoringSettings from './MonitoringSettings.jsx';
 import Monitoring from './Monitoring.jsx';
 import FlowResultTables from './ResultTables.jsx';
 import AppUpdate, { VersionBadge } from './AppUpdate.jsx';
+import FileBrowser from './FileBrowser.jsx';
 import { defaultFlowTypeId, defaultFlowTypes } from '../flow-types.mjs';
 import { validateFileSignals, validateSqlSignals } from '../monitoring-settings.mjs';
 import Settings from './Settings.jsx';
@@ -299,7 +300,7 @@ function FolderMonitoring() {
 function Admin() {
   const [draggedFlow,setDraggedFlow]=useState(null);
   const [collapsedFlowTypes,setCollapsedFlowTypes]=useState({});
-  const [collapsed,setCollapsed]=useState({update:false,paths:true,flows:true,monitoring:true});
+  const [collapsed,setCollapsed]=useState({update:false,files:true,paths:true,flows:true,monitoring:true});
   const toggleCard=(key,label)=><button type="button" className="card-toggle" aria-label={`${collapsed[key]?'Expand':'Collapse'} ${label}`} aria-expanded={!collapsed[key]} aria-controls={`admin-${key}`} onClick={()=>setCollapsed(current=>({...current,[key]:!current[key]}))}><Icon name="chevron" size={18}/></button>;
   const [saved,setSaved]=useState(false);
   const [connection,setConnection]=useState({timeout:'30'});
@@ -476,8 +477,12 @@ function Admin() {
         {saveMessage&&<p className="connection-result error" role="alert">{saveMessage}</p>}
         {transferMessage&&<p className="connection-result" role="status">{transferMessage}</p>}
         <article className="panel admin-panel">
-          <div className="panel-heading"><div className="panel-title-icon"><Icon name="settings"/></div><div><h2>Application update</h2><p>Install a release package from the release share, or roll back to a previous version</p></div>{toggleCard('update','Application update')}</div>
+          <div className="panel-heading"><div className="panel-title-icon"><Icon name="settings"/></div><div><h2>Application update</h2><p>Install a release package from the release share, roll back to a previous version, or restart to apply configuration changes</p></div>{toggleCard('update','Application update')}</div>
           <div id="admin-update" hidden={collapsed.update}><AppUpdate/></div>
+        </article>
+        <article className="panel admin-panel">
+          <div className="panel-heading"><div className="panel-title-icon purple"><Icon name="folder"/></div><div><h2>Files</h2><p>View and edit configuration.json and the application's files; tick Keep on update so a new release package does not replace a file</p></div>{toggleCard('files','Files')}</div>
+          <div id="admin-files" hidden={collapsed.files}>{!collapsed.files&&<FileBrowser/>}</div>
         </article>
         <article className="panel admin-panel">
           <div className="panel-heading"><div className="panel-title-icon purple"><Icon name="folder"/></div><div><h2>Network file paths</h2><p>Monitoring controls folder monitoring visibility; SignalType selects the signal's file-search locations</p></div><button className="add-button" hidden={collapsed.paths} disabled={busy} onClick={addPath}>+ Add path</button>{toggleCard('paths','Network file paths')}</div>

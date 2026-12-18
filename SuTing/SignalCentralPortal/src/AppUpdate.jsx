@@ -17,6 +17,46 @@ const statusText = status => ({
   failed: `Update to v${status.target} failed: ${status.message}`
 })[status.state] || status.message;
 
+export const RESTART_CONFIRM = 'Restart the application now? It reloads configuration.json and the monitored folders. Users will lose the connection for a few seconds.';
+
+// Asks the launcher to restart the running version and reloads the page once a new process answers.
+// setProgress receives { kind: 'busy' | 'success' | 'error', text }.
+export async function restartApplication(setProgress, isActive = () => true) {
+  setProgress({ kind: 'busy', text: 'Restart requested...' });
+  let request;
+  try {
+    const response = await fetch('/api/admin/app-update/restart', { method: 'POST' });
+    request = await response.json().catch(() => ({}));
+    if (response.status !== 202) throw new Error(request.message || `Restart request failed (${response.status}).`);
+  } catch (requestError) {
+    setProgress({ kind: 'error', text: requestError.message });
+    return;
+  }
+  // Done when /api/version answers from a new process (startedAt changes).
+  const deadline = Date.now() + 2 * 60 * 1000;
+  while (isActive() && Date.now() < deadline) {
+    await sleep(1500);
+    try {
+      const status = await (await fetch('/api/admin/app-update/status', { cache: 'no-store' })).json();
+      if (status.action === 'restart' && status.id === request.id && status.state === 'failed') {
+        setProgress({ kind: 'error', text: 'The application did not come back after the restart. Check the service log on the server.' });
+        return;
+      }
+      const running = await (await fetch('/api/version', { cache: 'no-store' })).json();
+      if (running.startedAt && running.startedAt !== request.startedAt) {
+        setProgress({ kind: 'success', text: 'Application restarted. Reloading...' });
+        await sleep(1500);
+        window.location.reload();
+        return;
+      }
+      setProgress({ kind: 'busy', text: 'Restarting the application...' });
+    } catch {
+      setProgress({ kind: 'busy', text: 'Application is restarting...' });
+    }
+  }
+  if (isActive()) setProgress({ kind: 'error', text: 'Timed out waiting for the restart. Check the service log on the server.' });
+}
+
 // Small badge showing the running version; used in the top bars.
 export function VersionBadge() {
   const [version, setVersion] = useState(null);
@@ -32,7 +72,7 @@ export function VersionBadge() {
   return <span className="version-badge" title="Running application version">{version === 'dev' ? 'dev build' : `v${version}`}</span>;
 }
 
-// Admin card body: lists release packages and switches versions through the launcher.
+// Admin card body: lists release packages, switches versions and restarts the app through the launcher.
 export default function AppUpdate() {
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
@@ -94,6 +134,11 @@ export default function AppUpdate() {
     if (active.current) setProgress({ kind: 'error', text: 'Timed out waiting for the update. Check the launcher log on the server.' });
   }
 
+  async function restart() {
+    if (!window.confirm(RESTART_CONFIRM)) return;
+    await restartApplication(setProgress, () => active.current);
+  }
+
   if (error) return <p className="connection-result error">{error}</p>;
   if (!data) return <p className="connection-result" role="status">Loading release packages...</p>;
 
@@ -105,6 +150,10 @@ export default function AppUpdate() {
       <div><span>Latest on share</span><strong>{latest ? `v${latest}` : '-'}</strong></div>
       <div className="app-update-actions">
         <button type="button" className="cancel-button" disabled={busy} onClick={load}>Refresh list</button>
+        <button type="button" className="cancel-button" disabled={busy || !data.managed} onClick={restart}
+          title={data.managed ? 'Restart the application to apply changes to configuration.json or monitored folders' : 'Restart needs the launcher'}>
+          Restart application
+        </button>
         <button type="button" className="save-button" disabled={busy || !canUpdate} onClick={() => update(latest)}>
           {!data.managed ? 'Update needs launcher' : canUpdate ? `Update to v${latest}` : 'Up to date'}
         </button>

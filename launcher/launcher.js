@@ -3,6 +3,8 @@
 //   1. 从 runtime/releases/<版本>/ 启动当前版本的 Node 应用（子进程）
 //   2. 收到子进程的 "update" 请求后：从共享目录复制 zip -> 解压到新版本目录 -> 停旧进程 -> 启新进程
 //   3. 新版本健康检查失败时自动回滚到上一个版本
+//   4. 切换版本时，把 data/protected-files.json 里列出的文件/文件夹从旧版本复制到新版本（Admin 页面勾选“保护”）
+//   5. 收到 "restart" 请求后：重启当前版本（改了 configuration.json 等数据后用，不需要服务器管理员）
 // 每个版本都在独立目录，正在运行的文件永远不会被覆盖，所以不存在 Windows 文件锁问题。
 
 'use strict';
@@ -153,11 +155,14 @@ function startApp(version) {
     env: {
       ...process.env, PORT: String(PORT), RUNTIME_DIR: RUNTIME, RELEASE_SHARE: SHARE || '',
       PACKAGE_PREFIX: PREFIX, APP_DATA_DIR: DATA_DIR,
+      // 告诉应用这个 launcher 支持哪些请求（旧 launcher 没有这个变量）
+      LAUNCHER_CAPABILITIES: 'update,restart',
     },
   });
   const me = child;
   child.on('message', (msg) => {
     if (msg && msg.type === 'update') handleUpdate(msg.version);
+    if (msg && msg.type === 'restart') handleRestart(msg.id);
   });
   child.on('exit', (code, signal) => {
     if (child !== me) return;
@@ -223,6 +228,7 @@ async function handleUpdate(version) {
   try {
     setStatus({ state: 'installing', from, target: version, message: '正在从共享目录复制并解压' });
     await installRelease(version);
+    carryProtectedFiles(from, version);
 
     setStatus({ state: 'switching', from, target: version, message: '正在重启应用' });
     await stopApp();
@@ -244,6 +250,52 @@ async function handleUpdate(version) {
     if (!child && from) startApp(from);
   } finally {
     updating = false;
+  }
+}
+
+// 只重启应用子进程（同一版本），launcher 和 Windows 服务本身不动。
+// 应用启动时重新读取 data 目录里的 configuration.json，所以改了配置或监控文件夹后点一下就生效。
+async function handleRestart(id) {
+  const requestId = typeof id === 'string' ? id.slice(0, 64) : null;
+  if (updating) return log('正在更新或重启，忽略本次重启请求');
+  if (!childVersion) return;
+  updating = true;
+  const version = childVersion;
+  try {
+    setStatus({ state: 'restarting', action: 'restart', id: requestId, from: version, target: version, message: '正在重启应用' });
+    await stopApp();
+    startApp(version);
+    if (await waitHealthy(version)) {
+      setStatus({ state: 'success', action: 'restart', id: requestId, from: version, target: version, message: `已重启 ${version}` });
+    } else {
+      setStatus({ state: 'failed', action: 'restart', id: requestId, from: version, target: version,
+        message: `重启后 ${config.healthTimeoutSeconds} 秒内没有响应，请查看服务日志` });
+      if (!child) startApp(version); // 进程已退出：继续按“意外退出”的方式尝试启动
+    }
+  } catch (err) {
+    log('重启失败:', err);
+    setStatus({ state: 'failed', action: 'restart', id: requestId, from: version, target: version, message: err.message });
+    if (!child) startApp(version);
+  } finally {
+    updating = false;
+  }
+}
+
+// Admin 页面勾选“保护”的文件（相对于版本目录），切换版本时从旧版本复制过去，覆盖发布包里的同名文件。
+// 列表在 <dataDir>/protected-files.json，例如 { "paths": ["sql-server.ps1", "dist/logo.png"] }
+function carryProtectedFiles(fromVersion, toVersion) {
+  const listFile = path.join(DATA_DIR, 'protected-files.json');
+  if (!fromVersion || fromVersion === toVersion || !fs.existsSync(listFile)) return;
+  let paths = [];
+  try { paths = readJson(listFile).paths || []; } catch (err) { log('protected-files.json 读取失败，跳过:', err.message); return; }
+  const fromDir = path.join(RELEASES, fromVersion);
+  const toDir = path.join(RELEASES, toVersion);
+  for (const rel of paths) {
+    if (typeof rel !== 'string' || !rel || rel.split(/[\\/]/).some((p) => p === '..' || p === '') || path.isAbsolute(rel)) continue;
+    const src = path.join(fromDir, rel);
+    if (!fs.existsSync(src)) { log(`受保护的 ${rel} 在 ${fromVersion} 里不存在，跳过`); continue; }
+    fs.cpSync(src, path.join(toDir, rel), { recursive: true, force: true });
+    log(`保留受保护的 ${rel}（${fromVersion} -> ${toVersion}）`);
   }
 }
 
