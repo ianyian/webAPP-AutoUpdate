@@ -248,6 +248,16 @@ html[data-theme=dark] .monitoring-form input:not([type=radio]),html[data-theme=d
     background: #161b22;
     color: #ccd7e7
 }
+html[data-theme=dark] .file-impersonation-option {
+    border-color: #3c424b;
+    background: #1d232c
+}
+html[data-theme=dark] .file-impersonation-toggle strong {
+    color: #d3deec
+}
+html[data-theme=dark] .file-impersonation-toggle small {
+    color: #a7b1c0
+}
 html[data-theme=dark] .monitoring-colours legend {
     color: #9ea9b8
 }

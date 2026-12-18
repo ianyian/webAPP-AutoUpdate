@@ -28,17 +28,17 @@ function validateContent(content, format) {
   }
 }
 
-async function listPath(config) {
+async function listPath(config, access) {
   const files = [];
   async function visit(directory) {
-    const entries = await opendir(directory);
+    const entries = access ? await access.list(directory) : await opendir(directory);
     for await (const entry of entries) {
       const path = join(directory, entry.name);
-      if (entry.isDirectory() && config.subfolders) await visit(path);
-      else if (entry.isFile() && matchesPattern(entry.name, config.pattern)) {
-        const info = await stat(path);
-        if (!info.isFile() || !Number.isFinite(info.birthtimeMs)) throw new Error('A file changed during monitoring.');
-        files.push({ name: relative(config.path, path), created: info.birthtime.toISOString(), size: info.size, absolutePath: path, modifiedMs: info.mtimeMs });
+      if ((access ? entry.directory : entry.isDirectory()) && config.subfolders) await visit(path);
+      else if ((access ? entry.file : entry.isFile()) && matchesPattern(entry.name, config.pattern)) {
+        const info = access ? entry : await stat(path);
+        if ((!access && !info.isFile()) || !Number.isFinite(info.birthtimeMs)) throw new Error('A file changed during monitoring.');
+        files.push({ name: relative(config.path, path), created: new Date(info.birthtimeMs).toISOString(), size: info.size, absolutePath: path, modifiedMs: access ? info.modifiedMs : info.mtimeMs });
       }
     }
   }
@@ -46,10 +46,10 @@ async function listPath(config) {
   return files;
 }
 
-export async function scanSignalPaths(signal) {
+export async function scanSignalPaths(signal, access = null) {
   return Promise.all(signal.paths.map(async path => {
     try {
-      return { ...path, files: await listPath({ ...path, pattern: signal.pattern }), error: null };
+      return { ...path, files: await listPath({ ...path, pattern: signal.pattern }, access), error: null };
     } catch (error) {
       console.error(`Failed to monitor signal "${signal.code}" path "${path.path}":`, error.message);
       return { ...path, files: [], error: 'Unable to read this path or its file details.' };
@@ -63,11 +63,11 @@ export async function scanSignalPaths(signal) {
 const parseCache = new Map();
 const PARSE_CACHE_LIMIT = 200000;
 
-async function checkParse(file, format) {
-  const key = `${format}|${file.absolutePath}`;
+async function checkParse(file, format, access, cacheNamespace) {
+  const key = `${cacheNamespace}|${format}|${file.absolutePath}`;
   const cached = parseCache.get(key);
   if (cached && cached.size === file.size && cached.modifiedMs === file.modifiedMs) return cached.error;
-  const content = await readFile(file.absolutePath, 'utf8');
+  const content = access ? await access.read(file.absolutePath) : await readFile(file.absolutePath, 'utf8');
   let error = null;
   try { validateContent(content, format); }
   catch (parseError) { error = parseError.message; }
@@ -78,8 +78,8 @@ async function checkParse(file, format) {
   return error;
 }
 
-export async function inspectFileSignal(signal, hours, now = Date.now()) {
-  const paths = await scanSignalPaths(signal);
+export async function inspectFileSignal(signal, hours, now = Date.now(), access = null, cacheNamespace = 'service') {
+  const paths = await scanSignalPaths(signal, access);
   const failures = [];
   const issues = [];
   const wipPaths = paths.filter(path => path.role === 'WIP / Active');
@@ -99,7 +99,7 @@ export async function inspectFileSignal(signal, hours, now = Date.now()) {
     for (const file of files) {
       let error;
       try {
-        error = await checkParse(file, signal.format);
+        error = await checkParse(file, signal.format, access, cacheNamespace);
       } catch (readError) {
         console.error(`Failed to read signal "${signal.code}" file "${file.absolutePath}":`, readError.message);
         issues.push(`Unable to read ${file.name} for format validation.`);

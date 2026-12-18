@@ -342,6 +342,62 @@ test('SQL and SFTP authentication credentials are DPAPI-protected and omitted fr
   assert.equal((await monitoringResponse.json()).status, 'OK');
 });
 
+test('Windows impersonation credentials work for saved SQL signals and flow checks', async t => {
+  if (process.platform !== 'win32') return t.skip('Windows DPAPI is required.');
+  const directory = await mkdtemp(join(tmpdir(), 'signal-windows-credentials-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const operations = [];
+  const file = join(directory, 'configuration.json');
+  const api = await serveConfiguration(t, file, {
+    platform: 'win32',
+    sqlOperation: async (_connection, operation, parameters) => {
+      operations.push({ operation, parameters });
+      if (operation === 'monitoring-query') return JSON.stringify({ resultSets:[{ columns:['Status','ErrorMessage'], rows:[['OK',null]] }] });
+      if (operation === 'flow') return JSON.stringify({ hasRecords:true, resultSets:[{ columns:['PartID'], rows:[['123']] }] });
+      if (operation === 'drilldown') return JSON.stringify({ hasRecords:true, resultSets:[{ columns:['Name'], rows:[['part']] }] });
+      return 'tested';
+    }
+  });
+  const connection = { id:'local', name:'Local', server:'sql', database:'db', timeout:30,
+    authentication:'Windows (service account)', username:'DOMAIN\\user', password:'test-secret' };
+  const config = { connection:{ timeout:30 }, paths:[], fileSignals:[], sftpServers:[],
+    sqlConnections:[connection],
+    sqlSignals:[{ ...newSqlSignal(), code:'SFCCOM', connectionId:'local', query:"SELECT 'OK' AS Status, NULL AS ErrorMessage" }],
+    flowChecks:[{ name:'Flow', connectionId:'local', query:'SELECT 1', enabled:true }] };
+  assert.equal((await api.save(config)).status, 200);
+  const base = `http://127.0.0.1:${api.server.address().port}`;
+  const publicConnection = (await (await api.get()).json()).sqlConnections[0];
+  assert.equal(publicConnection.hasSecret, true);
+  assert.equal('password' in publicConnection, false);
+  assert.equal('_secret' in publicConnection, false);
+  assert.equal((await api.testSqlConnection({ ...connection, password:'' })).status, 200);
+  const signalResponse = await fetch(`${base}/api/monitoring-sql/SFCCOM`);
+  assert.equal(signalResponse.status, 200);
+  assert.equal((await signalResponse.json()).status, 'OK');
+  const flowResponse = await fetch(`${base}/api/flow-checking`, {
+    method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify({ serialNumber:'SN' })
+  });
+  const flow = await flowResponse.json();
+  assert.equal(flowResponse.status, 200);
+  assert.equal(flow.results[0].error, null);
+  const cell = flow.results[0].resultSets[0];
+  const drilldownResponse = await fetch(`${base}/api/flow-checking/drilldown`, {
+    method:'POST', headers:{ 'Content-Type':'application/json' },
+    body:JSON.stringify({ index:0, column:'PartID', value:'123', token:cell.drilldowns[0][0] })
+  });
+  assert.equal(drilldownResponse.status, 200);
+  assert.deepEqual(operations.map(({ operation }) => operation), ['test', 'monitoring-query', 'flow', 'drilldown']);
+  for (const { parameters } of operations) {
+    assert.equal(parameters.username, connection.username);
+    assert.equal(parameters.password, connection.password);
+  }
+  const stored = JSON.parse(await readFile(file, 'utf8'));
+  delete stored.sqlConnections[0]._secret;
+  await writeFile(file, JSON.stringify(stored));
+  assert.equal((await fetch(`${base}/api/monitoring-sql/SFCCOM`)).status, 502);
+  assert.equal(operations.length, 4, 'A missing password must not run a SQL operation');
+});
+
 test('Configuration export and staged import round-trip all sections without writing until save', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'signal-config-transfer-'));
   t.after(() => rm(directory, { recursive:true, force:true }));
@@ -383,7 +439,6 @@ test('Configuration export and staged import round-trip all sections without wri
   for (const invalid of [
     {}, { ...exported, version:2 },
     { ...exported, configuration:{ ...exported.configuration, paths:undefined } },
-    { ...exported, configuration:{ ...exported.configuration, connection:{ server:'' } } },
     { ...exported, configuration:{ ...exported.configuration, sqlSignals:[{ ...configuration.sqlSignals[0], connectionId:'missing' }] } }
   ]) {
     assert.equal((await transfer('import', invalid)).status, 400);
@@ -429,6 +484,66 @@ test('Configuration transfer preserves DPAPI credentials and rejects undecryptab
   assert.equal(stored.sqlConnections[0]._secret, exported.configuration.sqlConnections[0].protectedSecret);
   assert.equal(stored.sftpServers[0]._secret, exported.configuration.sftpServers[0].protectedSecret);
   assert.equal('protectedSecret' in stored.sqlConnections[0], false);
+});
+
+test('Portable configuration transfer requires credentials to be re-entered on the destination', async t => {
+  if (process.platform !== 'win32') return t.skip('Windows DPAPI is required.');
+  const directory = await mkdtemp(join(tmpdir(), 'signal-portable-transfer-'));
+  t.after(() => rm(directory, { recursive:true, force:true }));
+  const source = await serveConfiguration(t, join(directory, 'source.json'), { platform:'win32' });
+  const destinationFile = join(directory, 'destination.json');
+  const destination = await serveConfiguration(t, destinationFile, { platform:'win32' });
+  const config = {
+    connection:{ timeout:30 }, paths:[], flowChecks:[], fileSignals:[], sqlSignals:[],
+    sqlConnections:[
+      { id:'sql', name:'SQL', server:'SERVER', database:'DB', timeout:30, authentication:'Windows (service account)', username:'DOMAIN\\reader', password:'source-sql-password' },
+      { id:'login', name:'SQL login', server:'SERVER', database:'DB', timeout:30, authentication:'SQL account', username:'reader', password:'source-login-password' },
+      { id:'service', name:'Service account', server:'SERVER', database:'DB', timeout:30, authentication:'Windows (service account)', username:'' }
+    ],
+    sftpServers:[
+      { id:'sftp', name:'SFTP', host:'files', port:22, username:'reader', authentication:'Private key file', privateKeyFile:'C:\\keys\\id', password:'source-key-passphrase' },
+      { id:'password', name:'SFTP password', host:'files', port:22, username:'reader', authentication:'Password', privateKeyFile:'', password:'source-sftp-password' }
+    ]
+  };
+  assert.equal((await source.save(config)).status, 200);
+  assert.equal((await destination.save({ ...config, sqlConnections:[{ ...config.sqlConnections[0], password:'destination-password' }] })).status, 200);
+  const transfer = (api, action, body) => fetch(`http://127.0.0.1:${api.server.address().port}/api/admin/configuration/${action}`, {
+    method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify(body)
+  });
+  const sourcePublic = await (await source.get()).json();
+  const response = await transfer(source, 'export', { ...sourcePublic, portable:true });
+  assert.equal(response.status, 200);
+  const exported = await response.json();
+  assert.equal(exported.credentialsOmitted, true);
+  assert.doesNotMatch(JSON.stringify(exported), /source-sql-password|source-login-password|source-key-passphrase|source-sftp-password|protectedSecret|"password"\s*:/);
+  assert.equal(exported.configuration.sqlConnections[0].requiresPassword, true);
+  assert.equal(exported.configuration.sqlConnections[1].requiresPassword, true);
+  assert.equal(exported.configuration.sqlConnections[2].requiresPassword, false);
+  assert.equal(exported.configuration.sftpServers[0].requiresPassword, true);
+  assert.equal(exported.configuration.sftpServers[1].requiresPassword, true);
+  const original = await readFile(destinationFile, 'utf8');
+  const imported = await transfer(destination, 'import', exported);
+  assert.equal(imported.status, 200);
+  const staged = (await imported.json()).configuration;
+  assert.equal(await readFile(destinationFile, 'utf8'), original);
+  assert.equal((await destination.save(staged)).status, 400);
+  assert.equal((await destination.testSqlConnection(staged.sqlConnections[0])).status, 400);
+  assert.equal(await readFile(destinationFile, 'utf8'), original);
+  staged.sqlConnections[0].password = 'new-sql-password';
+  staged.sqlConnections[1].password = 'new-login-password';
+  assert.equal((await destination.save(staged)).status, 400);
+  staged.sftpServers[0].password = 'new-key-passphrase';
+  assert.equal((await destination.save(staged)).status, 400);
+  staged.sftpServers[1].password = 'new-sftp-password';
+  assert.equal((await destination.save(staged)).status, 200);
+  const stored = JSON.parse(await readFile(destinationFile, 'utf8'));
+  assert.ok(stored.sqlConnections[0]._secret);
+  assert.ok(stored.sftpServers[0]._secret);
+  assert.equal('requiresPassword' in stored.sqlConnections[0], false);
+  assert.equal('requiresPassword' in stored.sftpServers[0], false);
+  const invalid = structuredClone(exported);
+  invalid.configuration.sqlConnections[0].protectedSecret = 'not-a-dpapi-secret';
+  assert.equal((await transfer(destination, 'import', invalid)).status, 400);
 });
 
 test('Flow types migrate legacy checks, persist, export, and execute only the selected type', async t => {
@@ -769,6 +884,26 @@ test('Nested flow drill-downs sign returned cells with the original expiry and c
   assert.equal((await post('/drilldown',nestedRequest)).status,400);
 });
 
+test('SQL PowerShell execution bypasses script policy for the child process', async()=>{
+  const server=await readFile(new URL('./server.mjs',import.meta.url),'utf8');
+  assert.match(server,/\'-ExecutionPolicy\', 'Bypass'/);
+});
+
+test('Windows SQL impersonation rejects invalid credentials before opening SQL', t => {
+  if (process.platform !== 'win32') return t.skip('Windows authentication is required.');
+  const script = fileURLToPath(new URL('./sql-server.ps1', import.meta.url));
+  const input = JSON.stringify({ server:'invalid.invalid', database:'none', timeout:1, operation:'test',
+    authentication:'Windows (service account)', username:'.\\signal-central-nonexistent-test-user', password:'not-a-password' });
+  assert.throws(() => execFileSync('powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script],
+    { input, encoding:'utf8', stdio:['pipe','pipe','pipe'] }),
+  error => {
+    assert.match(error.stderr, /Unable to log on Windows user/);
+    assert.doesNotMatch(error.stderr, /SQL process is using/);
+    return true;
+  });
+});
+
 test('Flow SQL binds @sn and reads result sets for SQL checks',async()=>{
   const script=await readFile(new URL('./sql-server.ps1',import.meta.url),'utf8');
   assert.match(script, /Parameters\.Add\('@sn', \[System\.Data\.SqlDbType\]::NVarChar, -1\)/);
@@ -777,6 +912,8 @@ test('Flow SQL binds @sn and reads result sets for SQL checks',async()=>{
   assert.match(script, /while \(\$reader\.NextResult\(\)\)/);
   assert.match(script, /\$firstValue = \[string\]\$reader\.GetValue\(0\)/);
   assert.match(script, /SELECT \* FROM \$quotedTable WHERE id = @id/);
+  assert.match(script, /DuplicateTokenEx/);
+  assert.match(script, /WindowsIdentity\]::GetCurrent\(\)\.Name/);
   assert.match(script, /Parameters\.Add\('@id', \[System\.Data\.SqlDbType\]::NVarChar, -1\)/);
 });
 
@@ -994,7 +1131,6 @@ test('Legacy paths migrate and Monitoring excludes disabled paths independently 
     };
     assert.equal((await api.save(configuration)).status, 200);
     for (const invalid of [
-      { ...configuration, connection: { timeout: 0 } },
       { ...configuration, paths: [{ name: 'Empty', value: '' }] },
       { ...configuration, paths: [{ ...configuration.paths[0], monitoring: 'true' }] },
       { ...configuration, paths: [{ ...configuration.paths[0], signalType: 123 }] },

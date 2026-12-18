@@ -24,7 +24,7 @@ clients appear local defeats that restriction.
 
 The **Flow Checking** card configures the timeout (default 30 seconds) for Flow Checking queries and drill-downs. Each flow check supplies its own server and database. SQL Server signals use their own named connections and timeouts in **Monitoring Settings → Connections**. Existing configurations and imports containing the former server and database fields remain compatible; those fields are discarded when saved or exported.
 
-Run the API under a Windows account with access to the SQL Server and database. This is the API process identity, not an impersonated remote browser user. Remote-user Windows authentication requires a separately configured authenticated host and delegation.
+For a named SQL Server connection using Windows authentication, leave the username and password blank to use the API service account, or enter Windows credentials to impersonate that account for SQL operations. Impersonation uses an interactive Windows logon, so the account must be permitted to log on to the API host and must have access to the SQL Server and database. The password is protected with Windows DPAPI under the API service account. Remote browser users are not automatically impersonated.
 The Admin sidebar displays the operating-system account running the API process. For remote visitors this is the host or service account, not the browser user's identity, and it does not indicate an authenticated Administrator role.
 
 ## SQL Server certificate trust
@@ -48,11 +48,26 @@ Certificate installation is an API-host configuration step, not a browser settin
 Administration loads saved settings when opened or refreshed. **Cancel** discards edits by reloading the saved configuration.
 
 **Export settings** downloads a versioned JSON backup of all current on-screen
-configuration, including staged edits, SQL/SFTP connections, signals, network
+configuration, including staged edits, SQL/SFTP connections, file impersonations, signals, network
 paths, and flow checks. The configuration must pass the same validation as Save.
 Passwords and SFTP key passphrases are included only as Windows DPAPI ciphertext;
 restore requires the same Windows account and machine. Keep backups private.
 Private key files themselves are not included.
+
+For a different machine, install a release with portable import support on both
+machines. On the source, click **Export for another machine**, then transfer the
+JSON file to the destination and use **Import settings**. Portable exports omit
+SQL, Windows and file impersonation passwords, SFTP passwords and key passphrases. In **Monitoring
+Settings → Connections**, re-enter each credential identified after import before
+clicking **Save configuration**. Passwords are protected using the destination
+service account when saved. A regular backup containing DPAPI credentials cannot
+be converted on the destination; create a portable export on the source instead.
+
+Review server names, databases, network and local paths, private key files, and
+service-account permissions for the destination machine. Key files are not included
+in either export, and Windows service-account authentication uses the destination
+service identity when no impersonation credentials are configured. Both export
+types can contain sensitive configuration, so transfer and store them securely.
 
 **Import settings** selects an exported JSON file and, after confirmation and
 validation, replaces all on-screen settings. It does not merge or save them.
@@ -65,6 +80,24 @@ Each network path has **Display Name**, **Network Path**, **Monitoring**, and **
 Settings survive API restarts. The API account must have write access to the configuration folder. Set `SIGNAL_CONFIG_PATH` to an absolute file path to use another location. Runtime configuration is excluded from version control. Save does not implicitly test connections.
 
 ## Monitoring Settings
+
+In **Connections**, add a **File-based Impersonation** with a name, Windows user
+(for example `DOMAIN\user` or `user@domain`), password and description. Enter a
+shared folder in the editor and click **Test** to verify Windows logon and folder
+listing; the test path is not saved. Save the editor and then **Save configuration**.
+The password is protected with Windows DPAPI for the API service account.
+
+In a file-based signal, enable **Use file-based impersonation** and select that
+entry to access all its paths as that Windows identity, including scanning,
+format checks, searching and opening files. Leave it unchecked to retain the
+API service account's existing behavior. The account must be allowed interactive
+logon on the API host and have share and filesystem permissions. Test every
+configured path separately when permissions differ. A referenced impersonation
+cannot be deleted until its signals stop using it. File impersonation applies
+only to file-based signals, not folder monitoring or flow checks.
+Impersonated access starts a Windows helper for each directory listing and file
+read; checks that parse or search many files can therefore take significantly
+longer than checks using the service account.
 
 The **Monitoring Settings** card lets administrators add, edit, enable, and delete
 file-based signal definitions. Each definition includes a unique signal code,

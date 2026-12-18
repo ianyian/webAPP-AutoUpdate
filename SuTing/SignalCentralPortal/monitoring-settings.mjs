@@ -48,7 +48,7 @@ export function validateSqlSignals(signals, sqlConnections) {
   return null;
 }
 
-export function validateFileSignals(signals) {
+export function validateFileSignals(signals, fileImpersonations) {
   if (!Array.isArray(signals)) return 'File-based signals must be a list.';
   const codes = new Set();
   for (const signal of signals) {
@@ -71,6 +71,27 @@ export function validateFileSignals(signals) {
     if (!Array.isArray(signal.paths) || signal.paths.some(path => !path ||
       !monitoringRoles.includes(path.role) || typeof path.path !== 'string' || !path.path.trim() ||
       path.path.length > 500 || typeof path.subfolders !== 'boolean')) return 'Each signal path requires a role, path and sub-folder setting.';
+    if (signal.impersonationId !== undefined && (typeof signal.impersonationId !== 'string' ||
+      (signal.impersonationId && fileImpersonations && !fileImpersonations.some(item => item.id === signal.impersonationId)))) {
+      return `Select an existing file impersonation for signal "${signal.code}".`;
+    }
+  }
+  return null;
+}
+
+export function validateFileImpersonations(items) {
+  if (!Array.isArray(items)) return 'File impersonations must be a list.';
+  const ids = new Set(), names = new Set();
+  for (const item of items) {
+    if (!item || typeof item.id !== 'string' || !item.id.trim() || item.id.length > 100 ||
+        typeof item.name !== 'string' || !item.name.trim() || item.name.trim().length > 200 ||
+        typeof item.username !== 'string' || !item.username.trim() || item.username.trim().length > 200 ||
+        typeof item.description !== 'string' || item.description.length > 500 ||
+        (item.password !== undefined && (typeof item.password !== 'string' || item.password.length > 1000))) {
+      return 'Each file impersonation requires a name, Windows user and valid description.';
+    }
+    if (ids.has(item.id) || names.has(item.name.trim().toLowerCase())) return 'File impersonation ids and names must be unique.';
+    ids.add(item.id); names.add(item.name.trim().toLowerCase());
   }
   return null;
 }
@@ -101,6 +122,12 @@ export function validateConnectionSettings(sqlConnections, sftpServers) {
       return 'Each SQL Server connection requires a server, database, authentication method, and timeout between 1 and 120 seconds.';
     }
     if (item.authentication === 'SQL account' && !item.username.trim()) return 'SQL account authentication requires a login user.';
+    if (item.authentication === 'Windows (service account)' && Boolean(item.username.trim()) !== Boolean(item.password || item.hasSecret)) {
+      return 'Windows impersonation requires both a user and password, or leave both blank to use the service account.';
+    }
+    if (item.authentication === 'SQL account' || item.authentication === 'Windows (service account)') {
+      if (typeof item.password !== 'undefined' && typeof item.password !== 'string') return 'SQL authentication password must be text.';
+    }
   }
   for (const item of sftpServers) {
     if (typeof item.host !== 'string' || !item.host.trim() || item.host.trim().length > 253 ||
