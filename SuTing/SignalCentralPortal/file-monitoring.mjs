@@ -1,5 +1,6 @@
 import { opendir, readFile, stat } from 'node:fs/promises';
 import { join, relative } from 'node:path';
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { SaxesParser } from 'saxes';
 import { parse as parseCsv } from 'csv-parse/sync';
 import { parse as parseHtml } from 'parse5';
@@ -37,7 +38,7 @@ async function listPath(config) {
       else if (entry.isFile() && matchesPattern(entry.name, config.pattern)) {
         const info = await stat(path);
         if (!info.isFile() || !Number.isFinite(info.birthtimeMs)) throw new Error('A file changed during monitoring.');
-        files.push({ name: relative(config.path, path), created: info.birthtime.toISOString(), size: info.size, absolutePath: path });
+        files.push({ name: relative(config.path, path), created: info.birthtime.toISOString(), size: info.size, absolutePath: path, modifiedMs: info.mtimeMs });
       }
     }
   }
@@ -54,6 +55,27 @@ export async function scanSignalPaths(signal) {
       return { ...path, files: [], error: 'Unable to read this path or its file details.' };
     }
   }));
+}
+
+// Parse checks are remembered per file (path + size + modified time) so a refresh only reads files that
+// are new or changed. Without this every refresh of every tile re-read and re-parsed every file in every
+// path, Archive and Processed included, which on a production share is thousands of files per minute.
+const parseCache = new Map();
+const PARSE_CACHE_LIMIT = 200000;
+
+async function checkParse(file, format) {
+  const key = `${format}|${file.absolutePath}`;
+  const cached = parseCache.get(key);
+  if (cached && cached.size === file.size && cached.modifiedMs === file.modifiedMs) return cached.error;
+  const content = await readFile(file.absolutePath, 'utf8');
+  let error = null;
+  try { validateContent(content, format); }
+  catch (parseError) { error = parseError.message; }
+  if (parseCache.size >= PARSE_CACHE_LIMIT) parseCache.clear();
+  parseCache.set(key, { size: file.size, modifiedMs: file.modifiedMs, error });
+  // Parsing is synchronous; let other requests (other tiles, other screens, the admin page) run in between.
+  await yieldToEventLoop();
+  return error;
 }
 
 export async function inspectFileSignal(signal, hours, now = Date.now()) {
@@ -75,16 +97,15 @@ export async function inspectFileSignal(signal, hours, now = Date.now()) {
       paths.some(path => path.role === 'Error' && path.files.length)) failures.push('A matching file is in an Error path.');
   if (['Parse error', 'Any of the above'].includes(signal.failedWhen)) {
     for (const file of files) {
-      let content;
+      let error;
       try {
-        content = await readFile(file.absolutePath, 'utf8');
-      } catch (error) {
-        console.error(`Failed to read signal "${signal.code}" file "${file.absolutePath}":`, error.message);
+        error = await checkParse(file, signal.format);
+      } catch (readError) {
+        console.error(`Failed to read signal "${signal.code}" file "${file.absolutePath}":`, readError.message);
         issues.push(`Unable to read ${file.name} for format validation.`);
         continue;
       }
-      try { validateContent(content, signal.format); }
-      catch (error) { failures.push(`Parse error in ${file.name}: ${error.message}`); }
+      if (error !== null) failures.push(`Parse error in ${file.name}: ${error}`);
     }
   }
   const overdue = signal.overdue > 0 && elapsed > signal.overdue * 60000 && !paths.some(path => path.error);
@@ -103,7 +124,7 @@ export async function inspectFileSignal(signal, hours, now = Date.now()) {
 export function publicMonitoringResult(result) {
   return { ...result, paths: result.paths.map((path, pathIndex) => ({
     role: path.role, path: path.path, error: path.error,
-    files: path.files.map(({ absolutePath, ...file }) => ({
+    files: path.files.map(({ absolutePath, modifiedMs, ...file }) => ({
       ...file, id: Buffer.from(JSON.stringify([pathIndex, file.name])).toString('base64url')
     }))
   })) };
