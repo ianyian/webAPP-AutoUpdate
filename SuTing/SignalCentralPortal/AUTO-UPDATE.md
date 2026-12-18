@@ -109,6 +109,10 @@ Set-ExecutionPolicy -Scope Process Bypass -Force
 **其他选项**：`-SkipIis`（只装服务，不动 IIS）、`-StopDefaultSite`（80 端口被 Default Web Site 占用时把它停掉）、
 `-AcceptDefaults`（不询问，全部用命令行参数和默认值，适合自动化）、`-DataDir`（另外指定数据目录）。
 
+**清理旧安装（只需一次）**：如果以前装的时候站点名填了 `Default Web Site`（旧版脚本会把它的目录、应用程序池、绑定改掉），
+先运行 `.\tools\Reset-SignalCentral.ps1`：备份 IIS 配置和设置文件夹，删除旧服务，把 Default Web Site 恢复到
+`%SystemDrive%\inetpub\wwwroot` + `DefaultAppPool`（下面的应用不动），然后再运行安装脚本。新版安装脚本会拒绝使用 `Default Web Site`。
+
 **卸载**：`.\tools\Install-SignalCentral.ps1 -Uninstall` 删除 Windows 服务、IIS 站点和应用程序池；
 安装目录里的文件（包括 `runtime\data` 里的设置）保留，需要时手动删除。
 
