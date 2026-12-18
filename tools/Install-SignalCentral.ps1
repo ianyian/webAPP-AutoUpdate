@@ -40,7 +40,7 @@
   .\tools\Install-SignalCentral.ps1 -ReleaseShare \\BUILD-PC\releases -ServiceAccount CORP\svc-signalcentral
 
 .EXAMPLE
-  .\tools\Install-SignalCentral.ps1 -ReleaseShare \\BUILD-PC\releases -ServiceAccount CORP\svc-signalcentral -InstallDir D:\SignalCentral -SitePort 8080
+  .\tools\Install-SignalCentral.ps1 -ReleaseShare \\BUILD-PC\releases -ServiceAccount CORP\svc-signalcentral -InstallDir D:\SignalCentral -SitePort 8088
 
 .EXAMPLE
   .\tools\Install-SignalCentral.ps1 -Uninstall
@@ -67,7 +67,8 @@ param(
   [int]$Port = 3002,
 
   [string]$SiteName = 'SignalCentral',
-  [int]$SitePort = 80,
+  # IIS site port. 8099 by default because 80 usually belongs to Default Web Site.
+  [int]$SitePort = 8099,
   # Optional host name binding, e.g. signalcentral.corp.local. Empty = all host names.
   [string]$HostName = '',
   # Stop "Default Web Site" if it already uses the same port with no host name.
@@ -300,11 +301,11 @@ $ServiceName    = Read-Setting 'ServiceName' 'Windows service name' $ServiceName
 $Port           = [int](Read-Setting 'Port' 'Node port (internal)' ([string]$Port) '')
 if (-not $SkipIis) {
   $SiteName     = Read-Setting 'SiteName' 'IIS site name' $SiteName ''
-  # Default site port: 80 is usually taken by Default Web Site, so offer the first free port from 8080.
+  # If the default port is taken by another site, offer the next free one.
   if (($script:BoundNames -notcontains 'SitePort') -and (Test-PortTaken $SitePort $SiteName $HostName)) {
     $taken = $SitePort
-    $SitePort = 8080
-    while ((Test-PortTaken $SitePort $SiteName $HostName) -and $SitePort -lt 8100) { $SitePort++ }
+    $limit = $SitePort + 50
+    while ((Test-PortTaken $SitePort $SiteName $HostName) -and $SitePort -lt $limit) { $SitePort++ }
     Write-Info "Port $taken is already used by another site; default site port is now $SitePort."
   }
   $SitePort     = [int](Read-Setting 'SitePort' 'IIS site port' ([string]$SitePort) '')

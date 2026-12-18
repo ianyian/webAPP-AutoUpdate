@@ -25,7 +25,7 @@
 
   Then install again:  .\tools\Install-SignalCentral.ps1
   (press Enter for site name SignalCentral and folder C:\SignalCentral;
-  use another site port, e.g. 8080, because Default Web Site has 80).
+  the site port defaults to 8099, because Default Web Site has 80).
 
   To undo the IIS part: Restore-WebConfiguration -Name <backup name printed below>
 
@@ -201,7 +201,7 @@ Write-Host ''
 Write-Host 'Cleanup finished.' -ForegroundColor Green
 Write-Host "Backup  $BackupRoot"
 Write-Host 'Next:   check that BaaNMock, FAReports etc. open, then run  .\tools\Install-SignalCentral.ps1'
-Write-Host '        (Enter for site name SignalCentral and folder C:\SignalCentral; site port e.g. 8080).'
+Write-Host '        (Enter for site name SignalCentral and folder C:\SignalCentral; site port 8099).'
 if ($dataDirs) {
   Write-Host "After install: copy $BackupRoot\data1\configuration.json to C:\SignalCentral\runtime\data\ and Restart-Service SignalCentral."
 }
