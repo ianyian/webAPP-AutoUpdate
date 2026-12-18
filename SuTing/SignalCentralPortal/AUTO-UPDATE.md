@@ -9,7 +9,7 @@ Signal Central 由仓库根目录的 `launcher\launcher.js` 启动和更新，�
 - 配置文件（SQL 连接、路径、信号等）保存在配置项 `dataDir` 指定的目录（没写时是 `<runtimeDir>\data`），**所有版本共用**，升级不会丢失。发布包里不含配置文件，安装新版本不会覆盖设置。
 - **Admin → Application update → Restart application**：改了 configuration.json 或监控文件夹以后，点这个按钮重启应用（只重启 Node 应用进程，launcher / Windows 服务不动，不需要服务器管理员）。完成后页面自动刷新。
 - **Admin → Files**：网页里查看和修改文件，不用登录服务器。
-  - **Data**：数据目录（`configuration.json`、`protected-files.json`、`backups\`），升级永远不会覆盖。**Edit configuration.json** 直接打开配置文件。
+  - **Data**：数据目录（`configuration.json`、`protected-files.json`、`backups\`），升级永远不会覆盖。点任何文件名或 **Edit** 都能打开修改（configuration.json 也一样）。
   - **Application**：当前运行版本的目录 `<runtimeDir>\releases\<版本>`。这里的文件会被下一个发布包替换，**除非勾选 Keep on update**：勾选的文件/文件夹记在 `data\protected-files.json`，launcher 切换版本时把它们从旧版本复制到新版本。
   - **Launcher settings**：只显示 launcher 自己的配置文件（服务器上是 `C:\SignalCentral\config.signalcentral.json`：端口、发布包目录、数据目录等）。launcher 只在启动时读这个文件，所以保存后要点 **Restart service**：launcher 停掉应用后退出，Windows 服务（NSSM）几秒后自动重新启动它。改端口的话 IIS 站点的反向代理也要一起改。旧的 launcher 不会把文件位置告诉应用，这时按 `<runtimeDir>\..\config.signalcentral.json` 找；Restart service 需要新的 launcher.js。
   - 保存前自动备份旧内容到 `data\backups\`（每个文件保留最近 10 份）；`.json` 文件格式不对时不会保存；别人同时改过文件时会提示重新打开。只能打开 2 MB 以内的文本文件。

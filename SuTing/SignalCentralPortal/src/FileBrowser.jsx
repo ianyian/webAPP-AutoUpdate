@@ -95,8 +95,6 @@ export default function FileBrowser() {
         {roots.map(r => <button key={r.id} type="button" role="tab" aria-selected={root === r.id}
           className={root === r.id ? 'active' : ''} onClick={() => confirmDiscard() && (setFile(null), openFolder(r.id))}>{r.label}</button>)}
       </div>
-      <button type="button" className="save-button" disabled={busy}
-        onClick={() => openFile('configuration.json', 'data').then(() => openFolder('data'))}>Edit configuration.json</button>
     </div>
     {currentRoot && <p className="app-update-share">{currentRoot.needsServiceRestart ? 'File' : 'Folder'}: <code>{currentRoot.path}</code>{currentRoot.needsServiceRestart
       ? ' - launcher settings (port, release folder, data folder). Not changed by updates; applied after Restart service. Changing the port also needs the IIS site updated.'
@@ -125,9 +123,9 @@ export default function FileBrowser() {
         </React.Fragment>)}
       </nav>
       <div className="app-update-table file-table"><table>
-        <thead><tr><th>Name</th><th>Size</th><th>Modified</th><th title="Keep this file or folder when a new release package is installed">Keep on update</th></tr></thead>
+        <thead><tr><th>Name</th><th>Size</th><th>Modified</th><th title="Keep this file or folder when a new release package is installed">Keep on update</th><th></th></tr></thead>
         <tbody>
-          {folder.entries.length === 0 && <tr><td colSpan="4" className="muted">Empty folder</td></tr>}
+          {folder.entries.length === 0 && <tr><td colSpan="5" className="muted">Empty folder</td></tr>}
           {folder.entries.map(entry => <tr key={entry.path}>
             <td><button type="button" className="file-link" onClick={() => entry.type === 'folder' ? openFolder(folder.root, entry.path) : openFile(entry.path)}>
               {entry.type === 'folder' ? <strong>{entry.name}/</strong> : entry.name}</button></td>
@@ -137,6 +135,8 @@ export default function FileBrowser() {
               disabled={folder.alwaysKept || entry.protectedByParent}
               title={folder.alwaysKept ? 'Always kept: updates do not touch this folder' : entry.protectedByParent ? 'Kept because its folder is ticked' : ''}
               onChange={event => toggleProtected(entry, event.target.checked)}/></td>
+            <td><button type="button" className="refresh-button" aria-label={`${entry.type === 'folder' ? 'Open' : 'Edit'} ${entry.path}`}
+              onClick={() => entry.type === 'folder' ? openFolder(folder.root, entry.path) : openFile(entry.path)}>{entry.type === 'folder' ? 'Open' : 'Edit'}</button></td>
           </tr>)}
         </tbody>
       </table></div>
