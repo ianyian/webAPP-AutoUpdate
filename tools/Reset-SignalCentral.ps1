@@ -50,6 +50,25 @@ function Write-Ok([string]$Text)   { Write-Host "    OK    $Text" -ForegroundCol
 function Write-Info([string]$Text) { Write-Host "          $Text" }
 function Write-Warn2([string]$Text) { Write-Host "    WARN  $Text" -ForegroundColor Yellow }
 
+# Stop-Service can wait forever when the service does not answer. Ask it to stop, wait up to
+# $Seconds, then kill its process tree (NSSM + node launcher + app).
+function Stop-ServiceHard([string]$Name, [int]$Seconds = 30) {
+  $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
+  if (-not $svc -or $svc.Status -eq 'Stopped') { return }
+  try { $svc.Stop() } catch { }
+  try { $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds($Seconds)) } catch { }
+  $svc.Refresh()
+  if ($svc.Status -eq 'Stopped') { return }
+  $procId = (Get-CimInstance Win32_Service -Filter ("Name='{0}'" -f $Name.Replace("'", "''"))).ProcessId
+  if ($procId) {
+    Write-Host "    WARN  Service $Name did not stop in $Seconds s, killing process $procId and its children." -ForegroundColor Yellow
+    $ErrorActionPreference = 'Continue'
+    & taskkill.exe /F /T /PID $procId 2>&1 | Out-Null
+    $ErrorActionPreference = 'Stop'
+  }
+  try { $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15)) } catch { }
+}
+
 Write-Host 'Signal Central - ONE-TIME CLEANUP' -ForegroundColor Cyan
 
 # ---------------------------------------------------------------- find what to clean
@@ -129,7 +148,7 @@ Write-Step 'Windows services'
 foreach ($s in $services) {
   $svc = Get-Service -Name $s.Name -ErrorAction SilentlyContinue
   if (-not $svc) { continue }
-  if ($svc.Status -ne 'Stopped') { Stop-Service -Name $s.Name -Force -ErrorAction SilentlyContinue }
+  Stop-ServiceHard $s.Name
   $ErrorActionPreference = 'Continue'
   $out = & sc.exe delete $s.Name 2>&1
   $code = $LASTEXITCODE

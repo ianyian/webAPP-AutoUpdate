@@ -121,6 +121,25 @@ function Write-Step([string]$Text) {
 function Write-Ok([string]$Text)   { Write-Host "    OK    $Text" -ForegroundColor Green }
 function Write-Info([string]$Text) { Write-Host "          $Text" }
 function Write-Warn2([string]$Text) { Write-Host "    WARN  $Text" -ForegroundColor Yellow }
+
+# Stop-Service can wait forever when the service does not answer. Ask it to stop, wait up to
+# $Seconds, then kill its process tree (NSSM + node launcher + app).
+function Stop-ServiceHard([string]$Name, [int]$Seconds = 30) {
+  $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
+  if (-not $svc -or $svc.Status -eq 'Stopped') { return }
+  try { $svc.Stop() } catch { }
+  try { $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds($Seconds)) } catch { }
+  $svc.Refresh()
+  if ($svc.Status -eq 'Stopped') { return }
+  $procId = (Get-CimInstance Win32_Service -Filter ("Name='{0}'" -f $Name.Replace("'", "''"))).ProcessId
+  if ($procId) {
+    Write-Host "    WARN  Service $Name did not stop in $Seconds s, killing process $procId and its children." -ForegroundColor Yellow
+    $ErrorActionPreference = 'Continue'
+    & taskkill.exe /F /T /PID $procId 2>&1 | Out-Null
+    $ErrorActionPreference = 'Stop'
+  }
+  try { $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15)) } catch { }
+}
 function Stop-WithError([string]$Text) {
   Write-Host ''
   Write-Host "    ERROR $Text" -ForegroundColor Red
@@ -193,7 +212,7 @@ if ($Uninstall) {
   Write-Step "Windows service '$ServiceName'"
   if (Test-ServiceExists $ServiceName) {
     $svc = Get-Service -Name $ServiceName
-    if ($svc.Status -ne 'Stopped') { Stop-Service -Name $ServiceName -Force; Write-Ok 'Stopped.' }
+    if ($svc.Status -ne 'Stopped') { Stop-ServiceHard $ServiceName; Write-Ok 'Stopped.' }
     $script:Nssm = Get-Nssm
     if ($script:Nssm) { Invoke-Nssm remove $ServiceName confirm }
     else { & sc.exe delete $ServiceName | Out-Null }
@@ -556,7 +575,7 @@ $startErr = $null
 try { Start-Service -Name $checkName -ErrorAction Stop } catch { $startErr = $_.Exception.Message }
 $until = (Get-Date).AddSeconds(30)
 while (-not (Test-Path $checkOut) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 500 }
-Stop-Service -Name $checkName -Force -ErrorAction SilentlyContinue
+Stop-ServiceHard $checkName 10
 Invoke-Nssm remove $checkName confirm
 Remove-Item -Force -ErrorAction SilentlyContinue $checkScript
 
@@ -582,7 +601,7 @@ Write-Step "Windows service '$ServiceName'"
 if (Test-ServiceExists $ServiceName) {
   if ((Get-Service -Name $ServiceName).Status -ne 'Stopped') {
     Write-Info 'Stopping existing service...'
-    Stop-Service -Name $ServiceName -Force
+    Stop-ServiceHard $ServiceName
   }
   Invoke-Nssm set $ServiceName Application $nodeExe
   Write-Info 'Service exists, updating its settings.'
