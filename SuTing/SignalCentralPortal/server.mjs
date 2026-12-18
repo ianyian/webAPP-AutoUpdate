@@ -13,6 +13,38 @@ import { validateConnectionSettings, validateFileSignals, validateSqlSignals } f
 import { inspectFileSignal, publicMonitoringResult, scanSignalPaths } from './file-monitoring.mjs';
 import { registerAppUpdate, serveClient } from './app-update.mjs';
 
+// Node does all file access (folder scans, reading configuration.json, serving the page) on one small
+// pool of worker threads, 4 by default. A path on a share or server that this machine cannot reach makes
+// each access wait 20-60 s on Windows, so a few tiles pointing at such paths used to take every thread and
+// the whole site stopped answering, admin page included. Give the pool more threads, cap how many of
+// them monitoring may hold, and let screens that ask for the same signal at the same time share one check.
+process.env.UV_THREADPOOL_SIZE ||= '16';
+
+function createLimiter(limit) {
+  let active = 0;
+  const waiting = [];
+  const next = () => {
+    if (active >= limit || !waiting.length) return;
+    active++;
+    const { task, resolveTask, rejectTask } = waiting.shift();
+    Promise.resolve().then(task).then(resolveTask, rejectTask).finally(() => { active--; next(); });
+  };
+  return task => new Promise((resolveTask, rejectTask) => { waiting.push({ task, resolveTask, rejectTask }); next(); });
+}
+
+function createSingleFlight() {
+  const running = new Map();
+  return (key, task) => {
+    if (!running.has(key)) running.set(key, Promise.resolve().then(task).finally(() => running.delete(key)));
+    return running.get(key);
+  };
+}
+
+// Folder and file checks on monitored paths: at most 4 at once, leaving the other threads free.
+const monitoringFileAccess = createLimiter(4);
+// SQL checks each start powershell.exe; many tiles on many screens must not start dozens at once.
+const sqlProcesses = createLimiter(4);
+
 function validateConnection(connection) {
   if (!connection || typeof connection.server !== 'string' || !connection.server.trim() ||
       typeof connection.database !== 'string' || !connection.database.trim()) {
@@ -172,7 +204,7 @@ async function monitorFolder(path) {
 }
 
 function runSqlOperation(connection, operation, parameters = {}) {
-  return new Promise((resolveOperation, rejectOperation) => {
+  return sqlProcesses(() => new Promise((resolveOperation, rejectOperation) => {
     const child = execFile('powershell.exe', [
       '-NoProfile', '-NonInteractive',
       '-File', fileURLToPath(new URL('./sql-server.ps1', import.meta.url))
@@ -191,7 +223,7 @@ function runSqlOperation(connection, operation, parameters = {}) {
       operation,
       ...parameters
     }));
-  });
+  }));
 }
 
 export function createApp({
@@ -206,6 +238,7 @@ export function createApp({
   client = true
 } = {}) {
 const app = express();
+const sharedCheck = createSingleFlight();
 const drilldownKey = randomBytes(32);
 const drilldownSignature = (index, check, column, value, expires) =>
   createHmac('sha256', drilldownKey).update(JSON.stringify([index, check, column, value, expires])).digest('base64url');
@@ -318,7 +351,7 @@ app.post('/api/flow-checking', async (req, res) => {
         if (!result.hasRecords) {
           return { name, hasRecords: false, error: null, source: check.filePath };
         }
-        const file = await flowFileExists(check.filePath, result.firstValue);
+        const file = await monitoringFileAccess(() => flowFileExists(check.filePath, result.firstValue));
         return { name, hasRecords: file.found, error: null, ...(file.found ? { filePath: file.filePath } : { source: file.filePath }) };
       } catch (error) {
         console.error(`Flow check "${name}" failed:`, error.message);
@@ -521,14 +554,17 @@ app.get('/api/monitoring-sql/:code', async (req, res) => {
     const connection = connections.find(item => item.id === signal.connectionId);
     const validation = validateConnectionSettings([connection], []);
     if (validation) throw new Error(validation);
-    let password = '';
-    if (connection.authentication === 'SQL account') {
-      if (!connection._secret) throw new Error('The saved SQL Server connection has no password.');
-      password = await unprotectSecret(connection._secret, platform);
-    }
-    const output = await sqlOperation(connection, 'monitoring-query', {
-      authentication: connection.authentication, username: connection.username, password,
-      query: substituteSqlSignalPlaceholders(signal.query, signal.frequency, signal.overdue, hours)
+    // Screens that refresh the same tile at the same moment share one query (and one powershell.exe).
+    const output = await sharedCheck(JSON.stringify(['sql', hours, signal, connection]), async () => {
+      let password = '';
+      if (connection.authentication === 'SQL account') {
+        if (!connection._secret) throw new Error('The saved SQL Server connection has no password.');
+        password = await sqlProcesses(() => unprotectSecret(connection._secret, platform));
+      }
+      return sqlOperation(connection, 'monitoring-query', {
+        authentication: connection.authentication, username: connection.username, password,
+        query: substituteSqlSignalPlaceholders(signal.query, signal.frequency, signal.overdue, hours)
+      });
     });
     const result = JSON.parse(output);
     if (!validResultTables(result?.resultSets)) throw new Error('The query returned invalid result tables.');
@@ -553,7 +589,7 @@ app.get('/api/monitoring/:code/files/:id', async (req, res) => {
   try {
     const signal = (await monitoringSignals()).find(item => item.code === req.params.code);
     if (!signal) return res.status(404).json({ message: 'Signal not found.' });
-    const paths = await scanSignalPaths(signal);
+    const paths = await monitoringFileAccess(() => scanSignalPaths(signal));
     const publicPaths = publicMonitoringResult({ paths }).paths;
     for (let index = 0; index < paths.length; index++) {
       const fileIndex = publicPaths[index].files.findIndex(file => file.id === req.params.id);
@@ -576,7 +612,7 @@ app.get('/api/monitoring/:code/search', async (req, res) => {
   try {
     const signal = (await monitoringSignals()).find(item => item.code === req.params.code);
     if (!signal) return res.status(404).json({ message: 'Signal not found.' });
-    const paths = await scanSignalPaths(signal);
+    const paths = await monitoringFileAccess(() => scanSignalPaths(signal));
     if (paths.some(path => path.error)) return res.status(503).json({ message: 'A configured path could not be read.' });
     const publicPaths = publicMonitoringResult({ paths }).paths;
     const matches = [];
@@ -602,7 +638,8 @@ app.get('/api/monitoring/:code', async (req, res) => {
   try {
     const signal = (await monitoringSignals()).find(item => item.code === req.params.code);
     if (!signal) return res.status(404).json({ message: 'Signal not found.' });
-    const result = await inspectFileSignal(signal, hours);
+    const result = await sharedCheck(JSON.stringify(['file', hours, signal]),
+      () => monitoringFileAccess(() => inspectFileSignal(signal, hours)));
     res.set('Cache-Control', 'no-store').json(publicMonitoringResult(result));
   } catch (error) {
     console.error('Failed to check monitoring signal:', error.message);
@@ -621,7 +658,7 @@ app.get('/api/folder-monitoring', async (_req, res) => {
     if (paths.some(path => !Number.isSafeInteger(path.threshold) || path.threshold < 0)) throw new Error('Saved thresholds are invalid.');
     if (paths.some(path => typeof path.signalType !== 'string')) throw new Error('Saved signal types are invalid.');
     const folderCheck = Promise.all(paths.filter(path => path.monitoring).map(async path => ({
-      ...await monitorFolder(path), signalType: path.signalType
+      ...await sharedCheck(JSON.stringify(['folder', path]), () => monitoringFileAccess(() => monitorFolder(path))), signalType: path.signalType
     })));
     const folders = await folderCheck;
     res.set('Cache-Control', 'no-store').json({ folders });

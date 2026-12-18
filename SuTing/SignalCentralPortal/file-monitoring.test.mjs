@@ -153,3 +153,19 @@ test('Parse-error rule validates configured formats', async t => {
   await writeFile(path, 'arbitrary text');
   assert.equal((await inspectFileSignal({ ...signal, format: 'TXT' }, 24)).status, 'OK');
 });
+
+test('Parse checks are remembered per file but redone when the file changes', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'file-monitoring-parse-cache-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, 'item.json');
+  await writeFile(file, '{"ok":true}');
+  const signal = { ...newFileSignal(), code: 'CACHE', pattern: '*.json', format: 'JSON',
+    maxWip: 0, overdue: 0, failedWhen: 'Parse error', paths: [{ role: 'WIP / Active', path: root, subfolders: false }] };
+  assert.equal((await inspectFileSignal(signal, 24)).status, 'OK');
+  assert.equal((await inspectFileSignal(signal, 24)).status, 'OK');
+  await writeFile(file, '{"broken":');
+  const result = await inspectFileSignal(signal, 24);
+  assert.equal(result.status, 'Failed');
+  assert.match(result.reasons[0], /^Parse error in item\.json/);
+  assert.equal('modifiedMs' in (await import('./file-monitoring.mjs')).publicMonitoringResult(result).paths[0].files[0], false);
+});
