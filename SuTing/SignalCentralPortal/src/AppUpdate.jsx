@@ -17,15 +17,17 @@ const statusText = status => ({
   failed: `Update to v${status.target} failed: ${status.message}`
 })[status.state] || status.message;
 
+export const RESTART_SERVICE_CONFIRM = 'Restart the Signal Central service now? The launcher re-reads its settings file and starts the application again. The site is unavailable for about 10-20 seconds.';
 export const RESTART_CONFIRM = 'Restart the application now? It reloads configuration.json and the monitored folders. Users will lose the connection for a few seconds.';
 
 // Asks the launcher to restart the running version and reloads the page once a new process answers.
 // setProgress receives { kind: 'busy' | 'success' | 'error', text }.
-export async function restartApplication(setProgress, isActive = () => true) {
+// With { service: true } the launcher restarts as well (re-reads its own config file); the Windows service starts it again.
+export async function restartApplication(setProgress, isActive = () => true, { service = false } = {}) {
   setProgress({ kind: 'busy', text: 'Restart requested...' });
   let request;
   try {
-    const response = await fetch('/api/admin/app-update/restart', { method: 'POST' });
+    const response = await fetch(service ? '/api/admin/app-update/restart-service' : '/api/admin/app-update/restart', { method: 'POST' });
     request = await response.json().catch(() => ({}));
     if (response.status !== 202) throw new Error(request.message || `Restart request failed (${response.status}).`);
   } catch (requestError) {
@@ -38,7 +40,7 @@ export async function restartApplication(setProgress, isActive = () => true) {
     await sleep(1500);
     try {
       const status = await (await fetch('/api/admin/app-update/status', { cache: 'no-store' })).json();
-      if (status.action === 'restart' && status.id === request.id && status.state === 'failed') {
+      if (status.action?.startsWith('restart') && status.id === request.id && status.state === 'failed') {
         setProgress({ kind: 'error', text: 'The application did not come back after the restart. Check the service log on the server.' });
         return;
       }

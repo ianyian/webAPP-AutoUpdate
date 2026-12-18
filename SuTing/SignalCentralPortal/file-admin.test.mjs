@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import express from 'express';
-import { cleanRelative, registerFileAdmin } from './file-admin.mjs';
+import { cleanRelative, findLauncherConfig, registerFileAdmin } from './file-admin.mjs';
 import { registerAppUpdate } from './app-update.mjs';
 
 async function serve(register) {
@@ -85,6 +85,40 @@ test('File browser lists, edits with backup, validates JSON and records protecte
   assert.equal((await call('/api/admin/files/protected', { path: '', protected: true })).status, 400);
 });
 
+test('Launcher settings root exposes only the launcher config file', async t => {
+  const base = await mkdtemp(join(tmpdir(), 'file-admin-launcher-'));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const launcherConfig = join(base, 'config.signalcentral.json');
+  await writeFile(launcherConfig, '{"port":3002}');
+  await writeFile(join(base, 'other.txt'), 'x');
+  await mkdir(join(base, 'data')); await mkdir(join(base, 'app'));
+  const { call, close } = await serve(app => registerFileAdmin(app, { dataDir: join(base, 'data'), appDir: join(base, 'app'), launcherConfig }));
+  t.after(close);
+
+  const roots = (await call('/api/admin/files/roots')).body.roots;
+  assert.deepEqual(roots.find(r => r.id === 'launcher'), { id: 'launcher', label: 'Launcher settings', path: launcherConfig, alwaysKept: true, needsServiceRestart: true });
+  const list = await call('/api/admin/files/list?root=launcher&path=');
+  assert.deepEqual(list.body.entries.map(e => e.name), ['config.signalcentral.json']);
+  assert.equal((await call('/api/admin/files/content?root=launcher&path=other.txt')).status, 403);
+  assert.equal((await call('/api/admin/files/list?root=launcher&path=data')).status, 403);
+  const opened = await call('/api/admin/files/content?root=launcher&path=config.signalcentral.json');
+  assert.equal((await call('/api/admin/files/content', { root: 'launcher', path: 'config.signalcentral.json', text: '{"port":', modified: opened.body.modified })).status, 400);
+  const saved = await call('/api/admin/files/content', { root: 'launcher', path: 'config.signalcentral.json', text: '{"port":3003}', modified: opened.body.modified });
+  assert.equal(saved.status, 200);
+  assert.equal(await readFile(launcherConfig, 'utf8'), '{"port":3003}');
+  assert.equal((await readdir(join(base, 'data', 'backups', 'launcher'))).length, 1);
+});
+
+test('findLauncherConfig uses LAUNCHER_CONFIG, else the file next to the runtime folder', async t => {
+  const base = await mkdtemp(join(tmpdir(), 'file-admin-find-'));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  assert.equal(findLauncherConfig({ LAUNCHER_CONFIG: 'C:/x/config.json', RUNTIME_DIR: base }), 'C:/x/config.json');
+  assert.equal(findLauncherConfig({ RUNTIME_DIR: join(base, 'runtime') }), null);
+  await writeFile(join(base, 'config.signalcentral.json'), '{}');
+  assert.equal(findLauncherConfig({ RUNTIME_DIR: join(base, 'runtime') }), join(base, 'config.signalcentral.json'));
+  assert.equal(findLauncherConfig({}), null);
+});
+
 test('Restart asks a new launcher, falls back to exiting under an old launcher, refuses when not managed', async t => {
   const saved = { RUNTIME_DIR: process.env.RUNTIME_DIR, LAUNCHER_CAPABILITIES: process.env.LAUNCHER_CAPABILITIES };
   const hadSend = 'send' in process;
@@ -111,4 +145,11 @@ test('Restart asks a new launcher, falls back to exiting under an old launcher, 
   await new Promise(resolve => setTimeout(resolve, 400));
   assert.deepEqual(exits, [0]);
   assert.equal(sent.length, 1);
+
+  // Restart service needs a launcher that supports it.
+  assert.equal((await call('/api/admin/app-update/restart-service', null, 'POST')).status, 409);
+  process.env.LAUNCHER_CAPABILITIES = 'update,restart,restart-launcher';
+  const service = await call('/api/admin/app-update/restart-service', null, 'POST');
+  assert.equal(service.status, 202);
+  assert.deepEqual(sent[1], { type: 'restart-launcher', id: service.body.id });
 });

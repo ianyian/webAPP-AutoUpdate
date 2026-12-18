@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { RESTART_CONFIRM, restartApplication } from './AppUpdate.jsx';
+import { RESTART_CONFIRM, RESTART_SERVICE_CONFIRM, restartApplication } from './AppUpdate.jsx';
 
 const formatSize = bytes => bytes == null ? '' : bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : bytes >= 1024 ? `${Math.round(bytes / 1024)} KB` : `${bytes} B`;
 
@@ -57,7 +57,10 @@ export default function FileBrowser() {
     try {
       const result = await put('/api/admin/files/content', { root: file.root, path: file.path, text: file.text, modified: file.modified });
       setFile(current => ({ ...current, original: current.text, modified: result.modified }));
-      setMessage({ kind: 'success', text: `Saved ${file.path}. The previous version was backed up. Restart the application to make sure every change is applied.`, restart: true });
+      const service = Boolean(roots.find(r => r.id === file.root)?.needsServiceRestart);
+      setMessage({ kind: 'success', restart: service ? 'service' : 'app', text: service
+        ? `Saved ${file.path}. The previous version was backed up. The launcher reads this file only when it starts: restart the service to apply it.`
+        : `Saved ${file.path}. The previous version was backed up. Restart the application to make sure every change is applied.` });
       if (folder) openFolder(folder.root, folder.path);
     } catch (error) {
       setMessage({ kind: 'error', text: error.message });
@@ -76,10 +79,10 @@ export default function FileBrowser() {
     }
   }
 
-  async function restart() {
-    if (!window.confirm(RESTART_CONFIRM)) return;
+  async function restart(service) {
+    if (!window.confirm(service ? RESTART_SERVICE_CONFIRM : RESTART_CONFIRM)) return;
     setBusy(true);
-    await restartApplication(progress => active.current && setMessage(progress), () => active.current);
+    await restartApplication(progress => active.current && setMessage(progress), () => active.current, { service });
     if (active.current) setBusy(false);
   }
 
@@ -95,11 +98,14 @@ export default function FileBrowser() {
       <button type="button" className="save-button" disabled={busy}
         onClick={() => openFile('configuration.json', 'data').then(() => openFolder('data'))}>Edit configuration.json</button>
     </div>
-    {currentRoot && <p className="app-update-share">Folder: <code>{currentRoot.path}</code>{currentRoot.alwaysKept
+    {currentRoot && <p className="app-update-share">{currentRoot.needsServiceRestart ? 'File' : 'Folder'}: <code>{currentRoot.path}</code>{currentRoot.needsServiceRestart
+      ? ' - launcher settings (port, release folder, data folder). Not changed by updates; applied after Restart service. Changing the port also needs the IIS site updated.'
+      : currentRoot.alwaysKept
       ? ' - everything here is kept when the application is updated.'
       : ' - replaced by the next release package, except files and folders ticked as Keep on update.'}</p>}
     {message && <p className={`connection-result app-update-progress ${message.kind}`} role="status">{message.text}
-      {message.restart && <> <button type="button" className="refresh-button inline" disabled={busy} onClick={restart}>Restart application</button></>}</p>}
+      {message.restart && <> <button type="button" className="refresh-button inline" disabled={busy} onClick={() => restart(message.restart === 'service')}>
+        {message.restart === 'service' ? 'Restart service' : 'Restart application'}</button></>}</p>}
 
     {file ? <div className="file-editor">
       <div className="file-editor-head">
@@ -129,7 +135,7 @@ export default function FileBrowser() {
             <td>{entry.modified ? new Date(entry.modified).toLocaleString() : ''}</td>
             <td><input type="checkbox" aria-label={`Keep ${entry.path} on update`} checked={entry.protected}
               disabled={folder.alwaysKept || entry.protectedByParent}
-              title={folder.alwaysKept ? 'The data folder is always kept' : entry.protectedByParent ? 'Kept because its folder is ticked' : ''}
+              title={folder.alwaysKept ? 'Always kept: updates do not touch this folder' : entry.protectedByParent ? 'Kept because its folder is ticked' : ''}
               onChange={event => toggleProtected(entry, event.target.checked)}/></td>
           </tr>)}
         </tbody>
