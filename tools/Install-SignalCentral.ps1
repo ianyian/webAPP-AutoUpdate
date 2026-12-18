@@ -170,6 +170,20 @@ function Get-LocalJson([int]$P, [string]$Path, [string]$HostHeader) {
     } finally { $resp.Close() }
     return ($body | ConvertFrom-Json)
   } catch {
+    $script:LastHttpError = $_.Exception.Message
+    $webResp = $null
+    if ($_.Exception.InnerException -and $_.Exception.InnerException.PSObject.Properties['Response']) { $webResp = $_.Exception.InnerException.Response }
+    if ($webResp) {
+      $script:LastHttpError = "HTTP $([int]$webResp.StatusCode) $($webResp.StatusDescription)"
+      try {
+        $r = New-Object System.IO.StreamReader($webResp.GetResponseStream())
+        $text = $r.ReadToEnd()
+        # IIS detailed error pages name the module and sub-status, e.g. "502.3" or "500.19".
+        $m = [regex]::Match($text, 'HTTP Error [0-9.]+ - [^<]+')
+        if ($m.Success) { $script:LastHttpError = $m.Value.Trim() }
+      } catch { }
+      $webResp.Close()
+    }
     return $null
   }
 }
@@ -644,11 +658,16 @@ Invoke-Nssm set $ServiceName Description 'Signal Central dashboard (Node launche
 Invoke-Nssm set $ServiceName Start SERVICE_AUTO_START
 Invoke-Nssm set $ServiceName AppExit Default Restart
 Invoke-Nssm set $ServiceName AppRestartDelay 5000
-Invoke-Nssm set $ServiceName AppStopMethodConsole 15000
+# Stop quickly and kill everything the app started. AppRotateOnline 0: the app writes the log file
+# directly, so NSSM does not wait for a pipe that a leftover child process still holds (stop hang).
+Invoke-Nssm set $ServiceName AppStopMethodConsole 10000
+Invoke-Nssm set $ServiceName AppStopMethodWindow 1500
+Invoke-Nssm set $ServiceName AppStopMethodThreads 1500
+Invoke-Nssm set $ServiceName AppKillProcessTree 1
 Invoke-Nssm set $ServiceName AppStdout "$InstallDir\logs\service.log"
 Invoke-Nssm set $ServiceName AppStderr "$InstallDir\logs\service.log"
 Invoke-Nssm set $ServiceName AppRotateFiles 1
-Invoke-Nssm set $ServiceName AppRotateOnline 1
+Invoke-Nssm set $ServiceName AppRotateOnline 0
 Invoke-Nssm set $ServiceName AppRotateBytes 10485760
 
 if (-not $ServiceAccount -or $ServiceAccount -match '^LocalSystem$') {
@@ -737,11 +756,16 @@ if ($direct -and $direct.PSObject.Properties['version'] -and $direct.version) {
 }
 
 if (-not $SkipIis) {
-  $viaIis = Get-LocalJson $SitePort '/api/version' $HostName
+  # The first request starts the app pool; give IIS a few tries.
+  $viaIis = $null
+  for ($i = 0; $i -lt 6 -and -not ($viaIis -and $viaIis.PSObject.Properties['version']); $i++) {
+    if ($i) { Start-Sleep -Seconds 5 }
+    $viaIis = Get-LocalJson $SitePort '/api/version' $HostName
+  }
   if ($viaIis -and $viaIis.PSObject.Properties['version'] -and $viaIis.version) {
     Write-Ok "IIS proxy works on port ${SitePort}: version $($viaIis.version)"
   } else {
-    Write-Warn2 "IIS on port $SitePort did not return /api/version. Check that the site is started and ARR proxy is enabled."
+    Write-Warn2 "IIS on port $SitePort did not return /api/version ($script:LastHttpError). Check that the site is started and ARR proxy is enabled."
   }
 }
 

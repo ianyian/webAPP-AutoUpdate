@@ -169,9 +169,21 @@ function startApp(version) {
     child = null;
     if (!stopping) {
       log(`应用意外退出 (code=${code}, signal=${signal})，2 秒后重启`);
-      setTimeout(() => { if (!child && !updating) startApp(childVersion); }, 2000);
+      setTimeout(() => { if (!child && !updating && !shuttingDown) startApp(childVersion); }, 2000);
     }
   });
+}
+
+// 结束子进程及它启动的所有进程（例如 SQL 检查用的 powershell.exe）。
+// Windows 上 child.kill() 只结束 node 本身，留下的孙进程还占着服务的输出管道，Windows 服务就一直停不下来。
+function killTree(c) {
+  if (!c || c.exitCode !== null || c.signalCode !== null) return;
+  if (process.platform === 'win32') {
+    const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+    execFile(taskkill, ['/F', '/T', '/PID', String(c.pid)], { windowsHide: true }, () => {});
+  } else {
+    c.kill('SIGKILL');
+  }
 }
 
 function stopApp() {
@@ -179,9 +191,11 @@ function stopApp() {
     if (!child) return resolve();
     stopping = true;
     const c = child;
-    const timer = setTimeout(() => c.kill('SIGKILL'), 5000);
+    if (c.exitCode !== null || c.signalCode !== null) { child = null; return resolve(); }
+    const timer = setTimeout(() => killTree(c), 5000);
     c.once('exit', () => { clearTimeout(timer); child = null; resolve(); });
-    c.kill();
+    if (process.platform === 'win32') killTree(c); // Windows 没有温和的 SIGTERM，直接结束整棵进程树
+    else c.kill();
   });
 }
 
@@ -337,8 +351,18 @@ async function main() {
   startApp(version);
 }
 
-for (const sig of ['SIGINT', 'SIGTERM']) {
-  process.on(sig, async () => { await stopApp(); process.exit(0); });
+// 服务停止 (NSSM 发 Ctrl+C) 或 Ctrl+Break 时：结束应用再退出；无论如何 10 秒内退出，不让服务卡在"正在停止"。
+let shuttingDown = false;
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGBREAK', 'SIGHUP']) {
+  process.on(sig, async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    stopping = true;
+    log(`收到 ${sig}，停止应用`);
+    setTimeout(() => process.exit(0), 10000).unref();
+    await stopApp();
+    process.exit(0);
+  });
 }
 
 main().catch((err) => { log('启动失败:', err); process.exit(1); });
