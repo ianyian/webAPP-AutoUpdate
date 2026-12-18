@@ -53,8 +53,7 @@ for (const hash of ['', '#/flow-checking']) {
 
     const settings = renderPage(page.openedTabs[0].url).html;
     assert.match(settings, /<h1>Administration<\/h1>/);
-    assert.match(settings, /SQL Server connection/);
-    assert.match(settings, /Connection timeout/);
+    assert.match(settings, /Flow check timeout/);
     assert.doesNotMatch(settings, /Server name|Database name|Current session authentication|Test connection/);
     assert.match(settings, /Network file paths/);
     assert.match(settings, /DISPLAY NAME/);

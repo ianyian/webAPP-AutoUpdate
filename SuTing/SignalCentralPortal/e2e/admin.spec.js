@@ -334,7 +334,7 @@ test('Monitoring displays SQL and file signals with the same code independently'
   const file = page.getByRole('button', { name:'Open ITEM files' });
   const sql = page.locator('.monitoring-tile').filter({ hasText:'SQL signal' });
   await expect(file).toContainText('1 OK');
-  await expect(sql).toContainText('SQL · OUT');
+  await expect(sql).toContainText('SQL Â· OUT');
   await expect(sql.locator('.tile-connection')).toContainText(`Server: ${server}`);
   await expect(sql.locator('.tile-connection')).toContainText(`Database: ${database}`);
   await expect(file.locator('.tile-connection')).toHaveCount(0);
@@ -509,7 +509,7 @@ async function expandAdminCards(page, ...labels) {
 
 test('Monitoring settings add, edit, save, cancel and delete file signals', async ({page}) => {
   await page.goto(`${url}/#/admin`);
-  await expandAdminCards(page, 'SQL Server connection', 'Monitoring Settings');
+  await expandAdminCards(page, 'Monitoring Settings');
   const card=page.locator('.admin-panel').filter({has:page.getByRole('heading',{name:'Monitoring Settings'})});
   await expect(card).toBeVisible();
   for (const tab of ['SFTP signals','Display']) {
@@ -737,7 +737,7 @@ test('Connection settings save credentials protected and never return them to th
   try { originalConfiguration = await readFile(configurationFile); }
   catch (error) { if (error.code !== 'ENOENT') throw error; }
   await page.goto(`${url}/#/admin`);
-  await expandAdminCards(page, 'SQL Server connection', 'Monitoring Settings');
+  await expandAdminCards(page, 'Monitoring Settings');
   const card=page.locator('.admin-panel').filter({has:page.getByRole('heading',{name:'Monitoring Settings'})});
   await card.getByRole('tab',{name:'Connections',exact:true}).click();
   await card.getByRole('button',{name:'+ Add connection'}).click();
@@ -788,8 +788,8 @@ test('Admin exports current settings and stages validated imports until Save con
   await writeFile(configurationFile, JSON.stringify(config));
   try {
     await page.goto(`${url}/#/admin`);
-    await expandAdminCards(page, 'SQL Server connection');
-    await page.getByLabel('Connection timeout', { exact:true }).fill('45');
+    await expandAdminCards(page, 'Flow Checking');
+    await page.getByLabel('Flow check timeout', { exact:true }).fill('45');
     const downloading = page.waitForEvent('download');
     await page.getByRole('button', { name:'Export settings', exact:true }).click();
     const download = await downloading;
@@ -798,26 +798,26 @@ test('Admin exports current settings and stages validated imports until Save con
     const backup = JSON.parse(content.toString());
     expect(backup.configuration.connection.timeout).toBe(45);
     expect(JSON.parse(await readFile(configurationFile, 'utf8')).connection.timeout).toBe(30);
-    await page.getByLabel('Connection timeout', { exact:true }).fill('60');
+    await page.getByLabel('Flow check timeout', { exact:true }).fill('60');
     page.once('dialog', dialog => dialog.accept());
     await page.getByLabel('Import settings file').setInputFiles({ name:'backup.json', mimeType:'application/json', buffer:content });
     await expect(page.getByRole('status')).toContainText('Settings imported.');
-    await expect(page.getByLabel('Connection timeout', { exact:true })).toHaveValue('45');
+    await expect(page.getByLabel('Flow check timeout', { exact:true })).toHaveValue('45');
     expect(JSON.parse(await readFile(configurationFile, 'utf8')).connection.timeout).toBe(30);
     await page.getByRole('button', { name:'Cancel', exact:true }).click();
-    await expect(page.getByLabel('Connection timeout', { exact:true })).toHaveValue('30');
+    await expect(page.getByLabel('Flow check timeout', { exact:true })).toHaveValue('30');
     page.once('dialog', dialog => dialog.accept());
     await page.getByLabel('Import settings file').setInputFiles({ name:'broken.json', mimeType:'application/json', buffer:Buffer.from('not json') });
     await expect(page.getByRole('alert')).toContainText('Unable to read configuration JSON');
-    await expect(page.getByLabel('Connection timeout', { exact:true })).toHaveValue('30');
+    await expect(page.getByLabel('Flow check timeout', { exact:true })).toHaveValue('30');
     page.once('dialog', dialog => dialog.accept());
     await page.getByLabel('Import settings file').setInputFiles({ name:'backup.json', mimeType:'application/json', buffer:content });
-    await expect(page.getByLabel('Connection timeout', { exact:true })).toHaveValue('45');
+    await expect(page.getByLabel('Flow check timeout', { exact:true })).toHaveValue('45');
     await page.getByRole('button', { name:'Save configuration', exact:true }).click();
     await expect(page.getByText('Configuration saved', { exact:true })).toBeVisible();
     await page.reload();
-    await expandAdminCards(page, 'SQL Server connection');
-    await expect(page.getByLabel('Connection timeout', { exact:true })).toHaveValue('45');
+    await expandAdminCards(page, 'Flow Checking');
+    await expect(page.getByLabel('Flow check timeout', { exact:true })).toHaveValue('45');
   } finally {
     if (original) await writeFile(configurationFile, original);
     else await rm(configurationFile, { force:true });
@@ -831,13 +831,13 @@ test('Admin save restores all settings on reload, reopen, and API restart', asyn
     sqlConnections: [],
     sftpServers: [],
     flowTypes: defaultFlowTypes(),
-    flowChecks: [{ flowTypeId: defaultFlowTypeId, name: 'SFCCOM flow', server: 'SQL-FLOW', database: 'FlowDB', query: 'SELECT N\'世界\' AS message;\nSELECT 1;', enabled: false, checkFileExists: true, filePath: '\\\\signal-test\\flow' }],
+    flowChecks: [{ flowTypeId: defaultFlowTypeId, name: 'SFCCOM flow', server: 'SQL-FLOW', database: 'FlowDB', query: 'SELECT N\'ä¸–ç•Œ\' AS message;\nSELECT 1;', enabled: false, checkFileExists: true, filePath: '\\\\signal-test\\flow' }],
     connection: { timeout: 15 },
     paths: [{ name: 'Browser archive', value: '\\\\signal-test\\archive', monitoring: false, signalType: 'PackMan', threshold: 25 }]
   };
   await writeFile(configurationFile, JSON.stringify({ ...configuration, flowChecks: [], paths: [] }));
   await page.goto(`${url}/#/admin`);
-  await expandAdminCards(page, 'SQL Server connection', 'Network file paths', 'Flow Checking');
+  await expandAdminCards(page, 'Network file paths', 'Flow Checking');
   const timeoutInput = page.locator('input[name="timeout"]');
   await timeoutInput.fill(String(configuration.connection.timeout));
   await page.getByRole('button', { name: '+ Add path', exact: true }).click();
@@ -874,7 +874,7 @@ test('Admin save restores all settings on reload, reopen, and API restart', asyn
   expect(JSON.parse(await readFile(configurationFile, 'utf8'))).toEqual(configuration);
 
   await page.reload();
-  await expandAdminCards(page, 'SQL Server connection', 'Network file paths', 'Flow Checking');
+  await expandAdminCards(page, 'Network file paths', 'Flow Checking');
   await expect(timeoutInput).toHaveValue(String(configuration.connection.timeout));
   await expect(page.getByPlaceholder('Enter display name')).toHaveValue(configuration.paths[0].name);
   await expect(page.locator('.path-row input').nth(1)).toHaveValue(configuration.paths[0].value);
@@ -892,7 +892,7 @@ test('Admin save restores all settings on reload, reopen, and API restart', asyn
   const popup = page.waitForEvent('popup');
   await page.getByRole('button', { name: 'Admin', exact: true }).click();
   const reopened = await popup;
-  await expandAdminCards(reopened, 'SQL Server connection', 'Network file paths', 'Flow Checking');
+  await expandAdminCards(reopened, 'Network file paths', 'Flow Checking');
   await expect(reopened.locator('input[name="timeout"]')).toHaveValue(String(configuration.connection.timeout));
   await expect(reopened.getByPlaceholder('Enter display name')).toHaveValue(configuration.paths[0].name);
   await expect(reopened.getByRole('checkbox', { name: 'Monitoring 1', exact: true })).not.toBeChecked();
@@ -1033,13 +1033,13 @@ test('Admin configuration fills the available workspace at wide viewports', asyn
 
 test('Admin cards collapse independently and preserve edits',async({page})=>{
   await page.goto(`${url}/#/admin`);
-  const cards=[['SQL Server connection','connection'],['Network file paths','paths'],['Flow Checking','flows'],['Monitoring Settings','monitoring']];
+  const cards=[['Network file paths','paths'],['Flow Checking','flows'],['Monitoring Settings','monitoring']];
   for(const [label,id] of cards){
     await expect(page.locator(`#admin-${id}`)).toBeHidden();
     await expect(page.getByRole('button',{name:`Expand ${label}`,exact:true})).toHaveAttribute('aria-expanded','false');
   }
   await expandAdminCards(page, ...cards.map(([label])=>label));
-  const timeout=page.getByLabel('Connection timeout',{exact:true});
+  const timeout=page.getByLabel('Flow check timeout',{exact:true});
   await expect(timeout).toBeEnabled();
   await timeout.fill('47');
   for(const [label,id] of cards){
@@ -1234,9 +1234,9 @@ test('Workspace Flow Checking searches serial numbers and shows coloured result 
   let requests=0;
   await page.route('**/api/flow-checking',route=>{
     requests++;
-    expect(route.request().postDataJSON()).toEqual({serialNumber:"Unit'世界",flowTypeId:'unit-flow-type'});
-    return route.fulfill({json:{serialNumber:"Unit'世界",results:[
-      {name:'Found signal',hasRecords:true,error:null,source:'dbo.Units',checkIndex:0,resultSets:[{columns:['Serial','Value','Value'],rows:[['Unit1','A',null],['Unit2','世界',''] ]},{columns:['Total'],rows:[['2']]}]},
+    expect(route.request().postDataJSON()).toEqual({serialNumber:"Unit'ä¸–ç•Œ",flowTypeId:'unit-flow-type'});
+    return route.fulfill({json:{serialNumber:"Unit'ä¸–ç•Œ",results:[
+      {name:'Found signal',hasRecords:true,error:null,source:'dbo.Units',checkIndex:0,resultSets:[{columns:['Serial','Value','Value'],rows:[['Unit1','A',null],['Unit2','ä¸–ç•Œ',''] ]},{columns:['Total'],rows:[['2']]}]},
       {name:'Missing signal',hasRecords:false,error:null,source:'dbo.Units'},
       {name:'Broken signal',hasRecords:null,error:'Database unavailable.'},
       {name:'File signal',hasRecords:true,error:null,filePath:'\\\\server\\share\\SN-1.xml'}
@@ -1250,7 +1250,7 @@ test('Workspace Flow Checking searches serial numbers and shows coloured result 
   await page.getByRole('button',{name:'Search',exact:true}).click();
   await expect(page.getByRole('alert')).toHaveText('Enter a Serial Number.');
   expect(requests).toBe(0);
-  await page.getByLabel('Serial Number',{exact:true}).fill("Unit'世界");
+  await page.getByLabel('Serial Number',{exact:true}).fill("Unit'ä¸–ç•Œ");
   await page.getByLabel('Serial Number',{exact:true}).press('Enter');
   await expect(page.locator('.flow-result')).toHaveCount(4);
   await expect(page.locator('.flow-result.matched').first()).toHaveCSS('background-color','rgb(35, 122, 59)');
