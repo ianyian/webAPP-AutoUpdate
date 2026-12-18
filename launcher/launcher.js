@@ -19,7 +19,10 @@ const VERSION_RE = /^\d+\.\d+\.\d+$/;
 
 const config = loadConfig(process.argv[2]);
 const PREFIX = config.packagePrefix;
-const SHARE = path.resolve(ROOT, config.releaseShare);
+// releaseShare 为空表示还没有配置发布包目录：launcher 照常启动已安装的版本，只是没有新包可装。
+const SHARE = typeof config.releaseShare === 'string' && config.releaseShare.trim()
+  ? path.resolve(ROOT, config.releaseShare.trim()) : null;
+const WAIT_FOR_PACKAGE_SECONDS = 30;
 const PORT = Number(process.env.PORT || config.port || 3001);
 const RUNTIME = path.resolve(ROOT, config.runtimeDir);
 const RELEASES = path.join(RUNTIME, 'releases');
@@ -81,7 +84,7 @@ function isInstalled(version) {
 }
 
 function shareVersions() {
-  if (!fs.existsSync(SHARE)) return [];
+  if (!SHARE || !fs.existsSync(SHARE)) return [];
   return fs.readdirSync(SHARE)
     .map((f) => ZIP_RE.exec(f))
     .filter(Boolean)
@@ -115,6 +118,7 @@ function entryOf(dir) {
 // 从共享目录安装一个版本到 runtime/releases/<version>（已安装则跳过）
 async function installRelease(version) {
   if (isInstalled(version)) return;
+  if (!SHARE) throw new Error('没有配置发布包目录 (配置文件里的 releaseShare 为空)');
   const src = path.join(SHARE, `${PREFIX}-${version}.zip`);
   if (!fs.existsSync(src)) throw new Error(`共享目录中找不到 ${src}`);
 
@@ -147,7 +151,7 @@ function startApp(version) {
   child = fork(entryOf(dir), [], {
     cwd: dir,
     env: {
-      ...process.env, PORT: String(PORT), RUNTIME_DIR: RUNTIME, RELEASE_SHARE: SHARE,
+      ...process.env, PORT: String(PORT), RUNTIME_DIR: RUNTIME, RELEASE_SHARE: SHARE || '',
       PACKAGE_PREFIX: PREFIX, APP_DATA_DIR: DATA_DIR,
     },
   });
@@ -243,20 +247,36 @@ async function handleUpdate(version) {
   }
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForFirstPackage() {
+  let warned = false;
+  for (;;) {
+    const latest = shareVersions().pop();
+    if (latest) return latest;
+    if (!warned) {
+      if (!SHARE) log(`还没有配置发布包目录：在配置文件里设置 releaseShare，然后重启服务。`);
+      else if (!fs.existsSync(SHARE)) log(`读不到发布包目录 ${SHARE}（不存在或没有权限），每 ${WAIT_FOR_PACKAGE_SECONDS} 秒重试。`);
+      else log(`发布包目录里还没有 ${PREFIX}-x.y.z.zip，每 ${WAIT_FOR_PACKAGE_SECONDS} 秒重试。`);
+      warned = true;
+    }
+    await sleep(WAIT_FOR_PACKAGE_SECONDS * 1000);
+  }
+}
+
 async function main() {
   fs.mkdirSync(RELEASES, { recursive: true });
   log(`应用: ${PREFIX}  运行目录: ${RUNTIME}`);
-  log(`发布包共享目录: ${SHARE}`);
+  log(`发布包共享目录: ${SHARE || '(未配置，配置文件里的 releaseShare 为空)'}`);
   log(`应用端口: ${PORT}`);
 
   let version = fs.existsSync(CURRENT_FILE) ? readJson(CURRENT_FILE).version : null;
   if (!version || !isInstalled(version)) {
     // 第一次运行：自动安装共享目录里最新的版本
-    const latest = shareVersions().pop();
-    if (!latest) {
-      log(`共享目录里没有 ${PREFIX}-x.y.z.zip，请先生成发布包。`);
-      process.exit(1);
-    }
+    // 没有可用的包时不退出（否则 Windows 服务会不停重启），每 30 秒再看一次共享目录。
+    const latest = await waitForFirstPackage();
     log(`首次运行，安装最新版本 ${latest}`);
     await installRelease(latest);
     version = latest;

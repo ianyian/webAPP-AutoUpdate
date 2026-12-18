@@ -35,7 +35,7 @@ export function compareVersions(a, b) {
 }
 
 export function listReleases({
-  share = process.env.RELEASE_SHARE || (existsSync(SAMPLE_RELEASES) ? SAMPLE_RELEASES : undefined),
+  share = process.env.RELEASE_SHARE || (!process.env.RUNTIME_DIR && existsSync(SAMPLE_RELEASES) ? SAMPLE_RELEASES : undefined),
   runtimeDir = process.env.RUNTIME_DIR,
   prefix = process.env.PACKAGE_PREFIX || 'signalcentral',
   current = versionInfo().version
@@ -45,7 +45,11 @@ export function listReleases({
     ? readdirSync(installedDir).filter(name => VERSION_RE.test(name)) : [];
   const byVersion = new Map();
   let shareError = null;
-  if (!share) shareError = 'Release share is not configured. Start the application with the launcher.';
+  if (!share) {
+    shareError = runtimeDir
+      ? 'Release folder is not configured. Set "releaseShare" in config.signalcentral.json (or run Install-SignalCentral.ps1 again), then restart the service.'
+      : 'Release share is not configured. Start the application with the launcher.';
+  }
   else {
     try {
       for (const file of readdirSync(share)) {
