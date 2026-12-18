@@ -3,9 +3,11 @@
 // - GET  /api/admin/app-update/releases   packages on the release share + installed versions
 // - GET  /api/admin/app-update/status     progress of the last update (written by the launcher)
 // - POST /api/admin/app-update            { version } -> asks the launcher to switch versions
+// - POST /api/admin/app-update/restart    restarts the running version (after editing configuration.json, folders...)
 // - serves the built client (dist/) when it exists, so production needs no Vite server.
 import express from 'express';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -75,7 +77,7 @@ export function listReleases({
   };
 }
 
-export function registerAppUpdate(app, { send = process.send?.bind(process) } = {}) {
+export function registerAppUpdate(app, { send = process.send?.bind(process), exit = code => process.exit(code) } = {}) {
   app.get('/api/version', (_req, res) => {
     res.set('Cache-Control', 'no-store');
     res.json({ ...versionInfo(), pid: process.pid, startedAt: STARTED_AT });
@@ -107,6 +109,23 @@ export function registerAppUpdate(app, { send = process.send?.bind(process) } = 
     }
     send({ type: 'update', version });
     res.status(202).json({ accepted: true, version });
+  });
+
+  // Restart only the application process; the launcher (Windows service) keeps running and starts it again,
+  // and the app re-reads <APP_DATA_DIR>/configuration.json on start-up.
+  app.post('/api/admin/app-update/restart', (_req, res) => {
+    if (typeof send !== 'function' || !isManaged()) {
+      return res.status(409).json({ message: 'The application was not started by the launcher, so it cannot restart itself. Stop it and start it again by hand.' });
+    }
+    const id = randomUUID();
+    const capabilities = (process.env.LAUNCHER_CAPABILITIES || '').split(',');
+    if (capabilities.includes('restart')) {
+      send({ type: 'restart', id });
+      return res.status(202).json({ accepted: true, id, startedAt: STARTED_AT });
+    }
+    // Older launcher.js without the restart request: exiting makes it start the same version again after ~2 s.
+    res.status(202).json({ accepted: true, id, startedAt: STARTED_AT });
+    res.on('finish', () => setTimeout(() => exit(0), 200));
   });
 }
 

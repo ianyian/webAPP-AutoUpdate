@@ -12,6 +12,7 @@ import { defaultFlowTypeId, defaultFlowTypes, validateFlowTypes } from './flow-t
 import { validateConnectionSettings, validateFileSignals, validateSqlSignals } from './monitoring-settings.mjs';
 import { inspectFileSignal, publicMonitoringResult, scanSignalPaths } from './file-monitoring.mjs';
 import { registerAppUpdate, serveClient } from './app-update.mjs';
+import { registerFileAdmin } from './file-admin.mjs';
 
 // Node does all file access (folder scans, reading configuration.json, serving the page) on one small
 // pool of worker threads, 4 by default. A path on a share or server that this machine cannot reach makes
@@ -294,6 +295,7 @@ app.get('/api/health', (_req, res) => {
 });
 
 registerAppUpdate(app);
+registerFileAdmin(app, { dataDir: dirname(configurationFile), appDir: fileURLToPath(new URL('.', import.meta.url)) });
 
 app.get('/api/admin/runtime-user', (_req, res) => {
   res.set('Cache-Control', 'no-store');

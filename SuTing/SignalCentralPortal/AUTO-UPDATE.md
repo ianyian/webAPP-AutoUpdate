@@ -7,6 +7,13 @@ Signal Central 由仓库根目录的 `launcher\launcher.js` 启动和更新，�
 - **Admin → Application update**：点 **Refresh list** 读取发布包目录，列出所有 `signalcentral-x.y.z.zip`；
   点 **Update to vX** 或某一行的 **Install / Roll back**，自动复制、解压、重启，完成后页面自动刷新。
 - 配置文件（SQL 连接、路径、信号等）保存在配置项 `dataDir` 指定的目录（没写时是 `<runtimeDir>\data`），**所有版本共用**，升级不会丢失。发布包里不含配置文件，安装新版本不会覆盖设置。
+- **Admin → Application update → Restart application**：改了 configuration.json 或监控文件夹以后，点这个按钮重启应用（只重启 Node 应用进程，launcher / Windows 服务不动，不需要服务器管理员）。完成后页面自动刷新。
+- **Admin → Files**：网页里查看和修改文件，不用登录服务器。
+  - **Data**：数据目录（`configuration.json`、`protected-files.json`、`backups\`），升级永远不会覆盖。**Edit configuration.json** 直接打开配置文件。
+  - **Application**：当前运行版本的目录 `<runtimeDir>\releases\<版本>`。这里的文件会被下一个发布包替换，**除非勾选 Keep on update**：勾选的文件/文件夹记在 `data\protected-files.json`，launcher 切换版本时把它们从旧版本复制到新版本。
+  - 保存前自动备份旧内容到 `data\backups\`（每个文件保留最近 10 份）；`.json` 文件格式不对时不会保存；别人同时改过文件时会提示重新打开。只能打开 2 MB 以内的文本文件。
+  - 保存后点提示里的 **Restart application** 让改动生效。
+  - 注意：Restart 和 Keep on update 需要新的 `launcher\launcher.js`。服务器上旧的 launcher 也能用 Restart（应用自己退出，launcher 2 秒后重新启动），但 Keep on update 只有换了新 launcher 才生效：把仓库里的 `launcher\launcher.js` 复制到 `C:\SignalCentral\launcher\`，重启一次 SignalCentral 服务（或重新运行 Install-SignalCentral.ps1）。
 - 本地测试用的 `config.signalcentral.example.json` 把 `dataDir` 设成 `SuTing\SignalCentralPortal\data`，所以 `npm run dev` 和 launcher 用的是**同一份设置**。
 
 ---
