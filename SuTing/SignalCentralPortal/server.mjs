@@ -7,7 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { userInfo } from 'node:os';
 import { mkdir, opendir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { localAdminBoundary } from './local-access.mjs';
+import { createLocalAdminBoundary } from './local-access.mjs';
 import { defaultFlowTypeId, defaultFlowTypes, validateFlowTypes } from './flow-types.mjs';
 import { validateConnectionSettings, validateFileImpersonations, validateFileSignals, validateSqlSignals } from './monitoring-settings.mjs';
 import { inspectFileSignal, publicMonitoringResult, scanSignalPaths } from './file-monitoring.mjs';
@@ -273,7 +273,7 @@ const signDrilldownCells = (resultSets, index, check, expires) => resultSets.map
     value !== null && drilldownTable(set.columns[i])
       ? `${expires}.${drilldownSignature(index, check, set.columns[i], value, expires)}` : null)) };
 });
-app.use(localAdminBoundary);
+app.use(createLocalAdminBoundary(configurationFile));
 app.use(express.json({ limit: '10mb' }));
 app.use((error, _req, res, next) => {
   if (error.type === 'entity.too.large') {
@@ -326,6 +326,52 @@ async function readConfiguration() {
 
 app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok' });
+});
+
+app.post('/api/admin/portal-admins', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const users = req.body?.portalAdmins;
+  if (!Array.isArray(users) || users.some(user =>
+    typeof user !== 'string' || !user.trim() || user.trim().length > 200)) {
+    return res.status(400).json({ success:false, message:'Portal Admin entries must be AD usernames or DOMAIN\\User values of up to 200 characters.' });
+  }
+  const portalAdmins = [...new Map(users.map(user => [user.trim().toLowerCase(), user.trim()])).values()];
+  let configuration;
+  try {
+    const contents = await readFile(configurationFile, 'utf8');
+    configuration = JSON.parse(contents);
+    if (!configuration || typeof configuration !== 'object' || Array.isArray(configuration)) {
+      return res.status(500).json({ success:false, message:'Saved configuration must be a JSON object.' });
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') {
+      console.error('Failed to read configuration for Portal Admin update:', error.message);
+      return res.status(500).json({ success:false, message:`Unable to read saved configuration: ${error.message}` });
+    }
+    configuration = {};
+  }
+  configuration.portalAdmins = portalAdmins;
+  const temporaryFile = `${configurationFile}.${randomUUID()}.tmp`;
+  try {
+    await mkdir(dirname(configurationFile), { recursive: true });
+    await writeFile(temporaryFile, `${JSON.stringify(configuration, null, 2)}\n`, { flag: 'wx' });
+    await rename(temporaryFile, configurationFile);
+    const persistedConfiguration = JSON.parse(await readFile(configurationFile, 'utf8'));
+    if (!Array.isArray(persistedConfiguration.portalAdmins) ||
+        JSON.stringify(persistedConfiguration.portalAdmins) !== JSON.stringify(portalAdmins)) {
+      throw new Error('Portal Admin users could not be verified after saving.');
+    }
+    res.json({ success:true, portalAdmins:persistedConfiguration.portalAdmins });
+  } catch (error) {
+    console.error('Failed to save Portal Admin users:', error.message);
+    res.status(500).json({ success:false, message:`Unable to save Portal Admin users: ${error.message}` });
+  } finally {
+    try {
+      await rm(temporaryFile, { force:true });
+    } catch (error) {
+      console.error('Failed to clean up temporary Portal Admin configuration:', error.message);
+    }
+  }
 });
 
 registerAppUpdate(app);
@@ -805,6 +851,9 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
     }
   }
   const { connection, paths, flowChecks = [] } = req.body || {};
+  if (req.body?.portalAdmins !== undefined && (!Array.isArray(req.body.portalAdmins) || req.body.portalAdmins.some(user => typeof user !== 'string' || !user.trim() || user.trim().length > 200))) {
+    return res.status(400).json({ success:false, message:'Portal Admin entries must be AD usernames or DOMAIN\\User values of up to 200 characters.' });
+  }
   if (!Array.isArray(paths) || paths.some(path =>
     !path || typeof path.name !== 'string' || !path.name.trim() ||
     path.name.trim().length > 200 || typeof path.value !== 'string' || !path.value.trim() ||
@@ -837,6 +886,9 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
     console.error('Failed to load configuration before saving:', error.message);
     return res.status(500).json({ success: false, message: 'Unable to load saved configuration before saving.' });
   }
+  const portalAdmins = Array.isArray(req.body?.portalAdmins)
+    ? [...new Set(req.body.portalAdmins.map(user => user.trim()).filter(Boolean))]
+    : (savedConfiguration.portalAdmins || []);
   const fileSignals = req.body?.fileSignals === undefined ? savedConfiguration.fileSignals : req.body.fileSignals;
   const fileImpersonations = req.body?.fileImpersonations === undefined ? (savedConfiguration.fileImpersonations || []) : req.body.fileImpersonations;
   const impersonationError = validateFileImpersonations(fileImpersonations);
@@ -915,6 +967,7 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
     return res.status(500).json({ success: false, message: error.message });
   }
   const configuration = {
+    ...(req.body?.portalAdmins !== undefined || savedConfiguration.portalAdmins !== undefined ? { portalAdmins } : {}),
     connection: { timeout: connection?.timeout ?? 30 },
     flowTypes:flowTypes.map(type => ({ id:type.id, name:type.name.trim(), description:type.description.trim() })),
     flowChecks: flowChecks.map(check => ({
@@ -972,10 +1025,15 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
     await mkdir(dirname(configurationFile), { recursive: true });
     await writeFile(temporaryFile, `${JSON.stringify(configuration, null, 2)}\n`, { flag: 'wx' });
     await rename(temporaryFile, configurationFile);
-    res.json({ success: true });
+    const persistedConfiguration = JSON.parse(await readFile(configurationFile, 'utf8'));
+    const persistedPortalAdmins = Array.isArray(persistedConfiguration.portalAdmins) ? persistedConfiguration.portalAdmins : [];
+    if (JSON.stringify(persistedPortalAdmins) !== JSON.stringify(portalAdmins)) {
+      throw new Error('Portal Admin users could not be verified after saving.');
+    }
+    res.json({ success: true, portalAdmins: persistedPortalAdmins });
   } catch (error) {
     console.error('Failed to save configuration:', error.message);
-    res.status(500).json({ success: false, message: 'Unable to save configuration. Check the API account has write access to the configuration folder.' });
+    res.status(500).json({ success: false, message: `Unable to save configuration: ${error.message}` });
   } finally {
     try {
       await rm(temporaryFile, { force: true });
@@ -995,6 +1053,7 @@ return app;
 const devMode = process.argv.includes('--dev');
 const app = createApp({ client: !devMode });
 const port = process.env.PORT || 3002;
+const host = process.env.HOST || '127.0.0.1';
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const server = createHttpServer(app);
   if (devMode) {
@@ -1013,7 +1072,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     app.use('/api', (_req, res) => res.status(404).json({ message: 'Not found' }));
     app.use(vite.middlewares);
   }
-  server.listen(port, () => console.log(`Signal Central listening on http://localhost:${port}` + (devMode ? ' (dev mode, hot reload)' : '')));
+  server.listen(port, host, () => console.log(`Signal Central listening on http://${host}:${port}` + (devMode ? ' (dev mode, hot reload)' : '')));
 }
 
 export default app;

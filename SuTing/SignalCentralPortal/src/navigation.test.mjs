@@ -14,7 +14,7 @@ const { code } = await transformWithOxc(source, 'main.jsx', {
   jsx: { runtime: 'classic' }
 });
 
-function renderPage(hash) {
+function renderPage(hash, adUser='') {
   const buttons = [];
   const openedTabs = [];
   let root;
@@ -29,6 +29,7 @@ function renderPage(hash) {
     },
     useState: React.useState,
     useEffect: React.useEffect,
+    adUser,
     window: {
       location: { hash },
       open(url, target) { openedTabs.push({ url, target }); }
@@ -37,7 +38,7 @@ function renderPage(hash) {
     createRoot() { return { render(element) { root = element; } }; }
   });
   vm.runInContext(code, context);
-  root = vm.runInContext(`getRoute()==='admin'?React.createElement(Admin,{canAdmin:true}):React.createElement(Landing,{canAdmin:true})`, context);
+  root = vm.runInContext(`getRoute()==='admin'?React.createElement(Admin,{canAdmin:true}):React.createElement(Landing,{canAdmin:true,adUser})`, context);
   const html = renderToStaticMarkup(root);
   return { html, buttons, openedTabs };
 }
@@ -66,6 +67,14 @@ for (const hash of ['', '#/flow-checking']) {
 
 test('Existing slashless Admin links still display settings', () => {
   assert.match(renderPage('#admin').html, /<h1>Administration<\/h1>/);
+});
+
+test('Landing page identifies the authenticated user and reports when identity is unavailable', () => {
+  const identified=renderPage('', 'DOMAIN\\Alice').html;
+  assert.match(identified,/Connected as/);
+  assert.match(identified,/DOMAIN\\Alice/);
+  const unavailable=renderPage('').html;
+  assert.match(unavailable,/Identity unavailable/);
 });
 
 test('Connection editors render portable credential prompts without affecting the connections list', async () => {
@@ -210,7 +219,7 @@ test('Save sends network paths to the API before reporting success', async () =>
   const requests = [];
   const render = componentControls(async (url, options) => {
     requests.push({ url, options });
-    return { ok: true, json: async () => ({ success: true }) };
+    return { ok: true, json: async () => ({ success: true, portalAdmins: [] }) };
   });
   await render.ready();
   const save = render().nodes.find(node => node.props?.className === 'save-button');
@@ -223,7 +232,29 @@ test('Save sends network paths to the API before reporting success', async () =>
   const body = JSON.parse(requests[0].options.body);
   assert.equal(body.paths.length, 2);
   assert.equal(body.paths[0].name, 'Archive Share');
+  assert.deepEqual(body.portalAdmins, []);
   assert.ok(render().html.includes('Configuration saved'));
+});
+
+test('Portal Admin users are saved independently when other settings fail validation', async () => {
+  const requests=[];
+  const render=componentControls(async (url,options)=>{
+    requests.push({url,options});
+    if(url==='/api/admin/configuration')return {ok:false,json:async()=>({success:false,message:'Windows impersonation requires both a user and password.'})};
+    if(url==='/api/admin/portal-admins'){
+      const {portalAdmins}=JSON.parse(options.body);
+      return {ok:true,json:async()=>({success:true,portalAdmins})};
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  },{connection:{server:'SQL-TEST',database:'TestDB',timeout:30},paths:[],portalAdmins:[]});
+  await render.ready();
+  render().nodes.find(node=>node.props?.['aria-label']==='Active Directory account').props.onChange({target:{value:'DOMAIN\\Alice'}});
+  render().nodes.find(node=>node.props?.children==='+ Add user').props.onClick();
+  const save=render().nodes.find(node=>node.props?.className==='save-button');
+  await save.props.onClick();
+  assert.deepEqual(requests.map(request=>request.url),['/api/admin/configuration','/api/admin/portal-admins']);
+  assert.match(render().html,/Portal Admin users were saved/);
+  assert.match(render().html,/other configuration was not saved: Windows impersonation requires both a user and password/);
 });
 
 test('Failed save shows the API error and never claims configuration was saved', async () => {

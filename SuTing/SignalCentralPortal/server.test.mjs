@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir, userInfo } from 'node:os';
 import app, { createApp, firstFlowQueryTable, substituteSqlSignalPlaceholders } from './server.mjs';
-import { isHostAddress, localAdminBoundary } from './local-access.mjs';
+import { isAllowedPortalAdmin, isHostAddress, localAdminBoundary } from './local-access.mjs';
 import { newFileSignal, newSqlSignal, validateConnectionSettings } from './monitoring-settings.mjs';
 import { defaultFlowTypes } from './flow-types.mjs';
 import { sqlSignalSample } from './sql-signal-sample.mjs';
@@ -948,6 +948,51 @@ test('Flow checks preserve Unicode SQL, validate fields and persist across API i
   assert.deepEqual((await (await api.get()).json()).flowChecks, []);
 });
 
+test('Portal Admin allowlists default to open and match AD usernames', () => {
+  assert.equal(isAllowedPortalAdmin('', []), true);
+  assert.equal(isAllowedPortalAdmin('DOMAIN\\Alice', ['DOMAIN\\Alice']), true);
+  assert.equal(isAllowedPortalAdmin('DOMAIN\\Alice', ['alice']), true);
+  assert.equal(isAllowedPortalAdmin('DOMAIN\\Bob', ['DOMAIN\\Alice']), false);
+  assert.equal(isAllowedPortalAdmin('', ['DOMAIN\\Alice']), false);
+});
+
+test('Portal Admin allowlist persists in saved configuration', async t => {
+  const directory=await mkdtemp(join(tmpdir(),'signal-portal-admin-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const file=join(directory,'configuration.json');
+  const api=await serveConfiguration(t,file);
+  const configuration={connection:{timeout:30},paths:[],flowChecks:[],flowTypes:defaultFlowTypes(),portalAdmins:['DOMAIN\\Alice','DOMAIN\\Bob']};
+  const saved=await api.save(configuration);
+  assert.equal(saved.status,200);
+  assert.deepEqual((await saved.json()).portalAdmins,configuration.portalAdmins);
+  assert.deepEqual((await (await api.get()).json()).portalAdmins,configuration.portalAdmins);
+  const disk=JSON.parse(await readFile(file,'utf8'));
+  assert.deepEqual(disk.portalAdmins,configuration.portalAdmins);
+});
+
+test('Portal Admin allowlist saves even when unrelated stored SQL credentials block full configuration save', async t => {
+  const directory=await mkdtemp(join(tmpdir(),'signal-portal-admin-independent-save-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const file=join(directory,'configuration.json');
+  const invalidConnection={id:'local',name:'Local',server:'SQL',database:'DB',timeout:30,authentication:'Windows (service account)',username:'DOMAIN\\reader'};
+  await writeFile(file,JSON.stringify({
+    connection:{timeout:30},paths:[],flowTypes:defaultFlowTypes(),flowChecks:[],fileSignals:[],
+    sqlConnections:[invalidConnection],sftpServers:[],fileImpersonations:[]
+  }));
+  const api=await serveConfiguration(t,file);
+  const current=await (await api.get()).json();
+  const fullSave=await api.save({...current,portalAdmins:['DOMAIN\\Alice']});
+  assert.equal(fullSave.status,400);
+  assert.match((await fullSave.json()).message,/Windows impersonation requires both a user and password/);
+
+  const portalSave=await api.savePortalAdmins(['DOMAIN\\Alice']);
+  assert.equal(portalSave.status,200);
+  assert.deepEqual((await portalSave.json()).portalAdmins,['DOMAIN\\Alice']);
+  const persisted=JSON.parse(await readFile(file,'utf8'));
+  assert.deepEqual(persisted.portalAdmins,['DOMAIN\\Alice']);
+  assert.deepEqual(persisted.sqlConnections,[invalidConnection]);
+});
+
 test('Temporary Admin access allows remote clients to configure and test connections', () => {
   assert.equal(isHostAddress('127.0.0.1'), true);
   assert.equal(isHostAddress('::1'), true);
@@ -979,6 +1024,39 @@ test('Admin runtime user identifies the API process account', async t => {
   assert.deepEqual(await response.json(), { username: userInfo().username });
 });
 
+test('Access endpoint reports the identity forwarded by IIS', async t => {
+  const server = createApp().listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, 'listening');
+  const response = await fetch(`http://127.0.0.1:${server.address().port}/api/access`, {
+    headers: { 'X-IIS-User': 'DOMAIN\\Alice' }
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await response.json(), { canAdmin: true, adUser: 'DOMAIN\\Alice' });
+});
+
+test('Portal Admin allowlist blocks other and spoofed identities', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'signal-portal-block-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const configurationFile = join(directory, 'configuration.json');
+  await writeFile(configurationFile, JSON.stringify({ portalAdmins: ['DOMAIN\\Alice'] }));
+  const server = createApp({ configurationFile }).listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const access = async headers => (await fetch(`${base}/api/access`, { headers })).json();
+
+  assert.deepEqual(await access({ 'X-IIS-User': 'DOMAIN\\Alice' }), { canAdmin: true, adUser: 'DOMAIN\\Alice' });
+  assert.deepEqual(await access({ 'X-IIS-User': 'DOMAIN\\Bob' }), { canAdmin: false, adUser: 'DOMAIN\\Bob' });
+  assert.deepEqual(await access({ 'X-Forwarded-User': 'DOMAIN\\Alice', 'Remote-User': 'DOMAIN\\Alice' }), { canAdmin: false, adUser: null });
+
+  const blocked = await fetch(`${base}/api/admin/runtime-user`, { headers: { 'X-IIS-User': 'DOMAIN\\Bob', 'X-Forwarded-User': 'DOMAIN\\Alice' } });
+  assert.equal(blocked.status, 403);
+  const allowed = await fetch(`${base}/api/admin/runtime-user`, { headers: { 'X-IIS-User': 'DOMAIN\\Alice' } });
+  assert.equal(allowed.status, 200);
+});
+
   async function serveConfiguration(t, configurationFile, options = {}) {
     const server = createApp({
       configurationFile,
@@ -1001,6 +1079,11 @@ test('Admin runtime user identifies the API process account', async t => {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(configuration)
+      }),
+      savePortalAdmins: portalAdmins => fetch(url.replace('/api/admin/configuration', '/api/admin/portal-admins'), {
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({portalAdmins})
       })
     };
   }

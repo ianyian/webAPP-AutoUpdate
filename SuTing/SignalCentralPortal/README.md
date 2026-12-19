@@ -13,14 +13,29 @@ launcher starts `server.mjs` itself; see [AUTO-UPDATE.md](AUTO-UPDATE.md).
 
 - The **Admin** button opens `#/admin` in a separate browser tab with a Flow Checking SQL timeout and editable network path name/value pairs.
 - **Monitoring** is the workspace landing page. **Flow Checking** and **Folder monitoring** remain available in the sidebar.
-**Temporary security change:** Admin is available to all clients that can reach
-the application, with no authentication. They can change configuration, test
-connections, and configure SQL queries executed under the API service account.
-Restrict network access to trusted users while this is enabled. To restore the
-host-only boundary, set `TEMPORARY_ALLOW_REMOTE_ADMIN` to `false` in
-`local-access.mjs` and restart the server. Host-only access checks the
-actual socket address, not forwarded headers; a reverse proxy that makes remote
-clients appear local defeats that restriction.
+**Portal Admin access:** The **Portal Admin** card maintains a list of allowed
+Active Directory users. Leave the list empty to allow everyone; when entries are
+present, only matching users can open the Administration page or use protected
+Admin APIs. Prefer `DOMAIN\\Username` entries. `Username` entries also match the
+same username from any domain but are less specific.
+
+The installer configures the IIS site with **Windows Authentication** enabled
+and **Anonymous Authentication** disabled. It installs the Windows Authentication
+and ASP.NET 4.x IIS features when needed and runs the site's application pool on
+.NET CLR v4.0 (Integrated pipeline). URL Rewrite runs before IIS authentication,
+so it cannot forward the user by itself; instead
+`iis-signalcentral/App_Code/ForwardIdentityModule.cs` runs after Windows
+Authentication and sets `X-IIS-User` to the authenticated `DOMAIN\Username`
+(replacing any value sent by the browser) before ARR proxies the request to Node.
+The API trusts only `X-IIS-User`. Re-run `Install-SignalCentral.ps1` after
+updating it; installing an app release alone does not update the IIS site
+configuration.
+
+Admin access depends on IIS authentication and is not a SQL impersonation setting.
+The launcher binds Node to `127.0.0.1` by default so remote clients must pass
+through IIS; set `HOST=0.0.0.0` only when intentionally exposing Node directly.
+The landing page displays the browser identity forwarded by IIS.
+The Administration sidebar separately shows the API process account.
 
 The **Flow Checking** card configures the timeout (default 30 seconds) for Flow Checking queries and drill-downs. Each flow check supplies its own server and database. SQL Server signals use their own named connections and timeouts in **Monitoring Settings → Connections**. Existing configurations and imports containing the former server and database fields remain compatible; those fields are discarded when saved or exported.
 
@@ -43,7 +58,9 @@ Certificate installation is an API-host configuration step, not a browser settin
 
 ## Saving configuration
 
-**Save configuration** persists the timeout, flow checks, monitoring settings, and network paths to `data\configuration.json` on the API computer. The API writes the file atomically and reports success only after saving completes. Invalid or duplicate path names and write failures are reported without replacing existing settings.
+**Save configuration** persists Portal Admin allowlist entries, timeout, flow checks, monitoring settings, and network paths to `data\configuration.json` on the API computer. Portal Admin entries are saved independently if another settings section prevents the full configuration save; the page reports which parts were saved and the reason the remaining settings failed. Other settings are written atomically, and write failures are reported without replacing existing settings.
+
+Existing invalid connection credentials can block a full configuration save. For example, a Windows-authenticated SQL connection with a username but no saved password must either have its password re-entered or have its username cleared to use the API service account. Portal Admin access entries can still be saved independently.
 
 Administration loads saved settings when opened or refreshed. **Cancel** discards edits by reloading the saved configuration.
 

@@ -52,6 +52,7 @@ async function getConfiguration() {
   if(configuration.flowChecks===undefined)configuration.flowChecks=[];
   if(configuration.flowTypes===undefined)configuration.flowTypes=defaultFlowTypes();
   if(configuration.fileSignals===undefined)configuration.fileSignals=[];
+  if(configuration.portalAdmins===undefined)configuration.portalAdmins=[];
   if(configuration.sqlConnections===undefined)configuration.sqlConnections=[];
   if(configuration.sftpServers===undefined)configuration.sftpServers=[];
   if(configuration.fileImpersonations===undefined)configuration.fileImpersonations=[];
@@ -72,23 +73,7 @@ async function getConfiguration() {
   return configuration;
 }
 
-function Landing({canAdmin=false,flowChecking=false,folderMonitoring=false,settings=false} = {}) {
-  const [runtimeUser,setRuntimeUser]=useState('');
-  const [runtimeUserError,setRuntimeUserError]=useState('');
-  useEffect(()=>{
-    const controller=new AbortController();
-    const loadRuntimeUser=async()=>{
-      try{
-        const response=await fetch('/api/admin/runtime-user',{cache:'no-store',signal:controller.signal});
-        const result=await response.json();
-        if(!response.ok)throw new Error(result.message||'Unable to determine the API process user.');
-        if(typeof result.username!=='string'||!result.username.trim())throw new Error('The API returned an invalid process user.');
-        if(!controller.signal.aborted)setRuntimeUser(result.username);
-      }catch(error){if(!controller.signal.aborted)setRuntimeUserError(error.message)}
-    };
-    loadRuntimeUser();
-    return()=>controller.abort();
-  },[]);
+function Landing({canAdmin=false,adUser='',flowChecking=false,folderMonitoring=false,settings=false} = {}) {
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -103,7 +88,7 @@ function Landing({canAdmin=false,flowChecking=false,folderMonitoring=false,setti
       <main className="main">
         <header className="topbar">
           <div className="breadcrumbs">Workspace <Icon name="chevron" size={14}/> <strong>{flowChecking?'Flow Checking':folderMonitoring?'Folder monitoring':settings?'Settings':'Monitoring'}</strong></div>
-          <div className="top-actions"><VersionBadge/><button className="icon-button"><Icon name="search"/></button>{canAdmin&&<button className="admin-button" onClick={() => window.open('#/admin', '_blank')}><Icon name="settings" size={17}/> Admin</button>}<div className="avatar" title={runtimeUser||runtimeUserError||'Loading user...'}>{runtimeUser?Array.from(runtimeUser.trim())[0].toLocaleUpperCase():'?'}</div></div>
+          <div className="top-actions"><VersionBadge/><button className="icon-button"><Icon name="search"/></button>{canAdmin&&<button className="admin-button" onClick={() => window.open('#/admin', '_blank')}><Icon name="settings" size={17}/> Admin</button>}<div className="connected-user" title={adUser||'The authenticated user was not provided by the web server.'}><div className="avatar" aria-hidden="true">{adUser?Array.from(adUser.trim())[0].toLocaleUpperCase():'?'}</div><span><small>Connected as</small><strong>{adUser||'Identity unavailable'}</strong></span></div></div>
         </header>
         <div className="content landing-content">
           {flowChecking?<FlowChecking/>:folderMonitoring?<FolderMonitoring/>:settings?<Settings/>:<Monitoring/>}
@@ -300,12 +285,13 @@ function FolderMonitoring() {
   </section>;
 }
 
-function Admin() {
+function Admin({adUser='' } = {}) {
   const [draggedFlow,setDraggedFlow]=useState(null);
   const [collapsedFlowTypes,setCollapsedFlowTypes]=useState({});
-  const [collapsed,setCollapsed]=useState({update:false,files:true,paths:true,flows:true,monitoring:true});
+  const [collapsed,setCollapsed]=useState({portal:true,update:false,files:true,paths:true,flows:true,monitoring:true});
   const [activeCard,setActiveCard]=useState('update');
   const adminCards=[
+    {key:'portal',label:'Portal Admin',icon:'shield'},
     {key:'update',label:'Application update',icon:'settings'},
     {key:'files',label:'Files',icon:'folder'},
     {key:'monitoring',label:'Monitoring Settings',icon:'signal'},
@@ -340,6 +326,9 @@ function Admin() {
   const [transferMessage,setTransferMessage]=useState('');
   const [runtimeUser,setRuntimeUser]=useState('');
   const [runtimeUserError,setRuntimeUserError]=useState('');
+  const [portalAdmins,setPortalAdmins]=useState([]);
+  const [savedPortalAdmins,setSavedPortalAdmins]=useState([]);
+  const [portalAdminDraft,setPortalAdminDraft]=useState('');
   const busy=loading||saveState==='saving'||transferState!=='';
   const applyConfiguration=configuration=>{
     setConnection({timeout:String(configuration.connection.timeout)});
@@ -351,6 +340,8 @@ function Admin() {
     setSqlConnections(configuration.sqlConnections);
     setSftpServers(configuration.sftpServers);
     setFileImpersonations(configuration.fileImpersonations||[]);
+    const savedAdmins=Array.isArray(configuration.portalAdmins)?configuration.portalAdmins:[];
+    setPortalAdmins(savedAdmins);
     setSaved(false);
   };
   const loadConfiguration=async()=>{
@@ -361,6 +352,7 @@ function Admin() {
     try{
       const configuration=await getConfiguration();
       applyConfiguration(configuration);
+      setSavedPortalAdmins(Array.isArray(configuration.portalAdmins)?configuration.portalAdmins:[]);
     }catch(error){
       setSaveMessage(error.message);
     }finally{
@@ -407,6 +399,15 @@ function Admin() {
     updateFlowChecks(next);
   };
   const updateFlowTypes=next=>{setFlowTypes(next);setSaved(false);setSaveMessage('')};
+  const addPortalAdmin=()=>{
+    const user=portalAdminDraft.trim();
+    if(!user)return;
+    if(portalAdmins.some(item=>item.toLowerCase()===user.toLowerCase())){setSaveMessage('This AD user has already been added.');return}
+    setPortalAdmins([...portalAdmins,user]);
+    setPortalAdminDraft('');
+    setSaved(false);
+    setSaveMessage('');
+  };
   const addFlowType=()=>{
     const bytes=globalThis.crypto.getRandomValues(new Uint8Array(16));
     const id=Array.from(bytes,byte=>byte.toString(16).padStart(2,'0')).join('');
@@ -426,6 +427,7 @@ function Admin() {
         method:'POST',
         headers:{'Content-Type':'application/json'},
         body:JSON.stringify({
+          portalAdmins,
           connection:{...connection,timeout:Number(connection.timeout)},
           flowChecks,
           flowTypes,
@@ -439,12 +441,42 @@ function Admin() {
       });
       const result=await response.json();
       if(!response.ok||result.success!==true)throw new Error(result.message||'Unable to save configuration.');
+      const expectedPortalAdmins=[...new Set(portalAdmins.map(user=>user.trim()).filter(Boolean))];
+      if(!Array.isArray(result.portalAdmins)||JSON.stringify(result.portalAdmins)!==JSON.stringify(expectedPortalAdmins)){
+        throw new Error('The server did not confirm saving the Portal Admin users. Restart or update the Signal Central API, then try again.');
+      }
+      setPortalAdmins(result.portalAdmins);
+      setSavedPortalAdmins(result.portalAdmins);
       setSqlConnections(sqlConnections.map(({password,protectedSecret,requiresPassword,...item})=>({...item,hasSecret:item.authentication==='SQL account'||(item.authentication==='Windows (service account)'&&Boolean(item.username.trim())&&(Boolean(password)||item.hasSecret))})));
       setSftpServers(sftpServers.map(({password,protectedSecret,requiresPassword,...item})=>({...item,hasSecret:item.authentication==='Password'||Boolean(password)||item.hasSecret})));
       setFileImpersonations(fileImpersonations.map(({password,protectedSecret,requiresPassword,...item})=>({...item,hasSecret:true})));
       setSaved(true);
     }catch(error){
-      setSaveMessage(error.message);
+      const saveError=error.message;
+      const requestedAdmins=[...new Map(portalAdmins.map(user=>[user.trim().toLowerCase(),user.trim()])).values()];
+      const savedAdmins=[...new Map(savedPortalAdmins.map(user=>[user.trim().toLowerCase(),user.trim()])).values()];
+      if(JSON.stringify(requestedAdmins)!==JSON.stringify(savedAdmins)){
+        try{
+          const response=await fetch('/api/admin/portal-admins',{
+            method:'POST',
+            headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({portalAdmins:requestedAdmins})
+          });
+          const result=await response.json();
+          if(!response.ok||result.success!==true||!Array.isArray(result.portalAdmins)||
+            JSON.stringify(result.portalAdmins)!==JSON.stringify(requestedAdmins)){
+            throw new Error(result.message||'The API did not confirm the Portal Admin users.');
+          }
+          setPortalAdmins(result.portalAdmins);
+          setSavedPortalAdmins(result.portalAdmins);
+          setSaveMessage(`Portal Admin users were saved. The other configuration was not saved: ${saveError}`);
+          return;
+        }catch(portalAdminError){
+          setSaveMessage(`${saveError} Portal Admin users were also not saved: ${portalAdminError.message}`);
+          return;
+        }
+      }
+      setSaveMessage(saveError);
     }finally{
       setSaveState('');
     }
@@ -508,6 +540,25 @@ function Admin() {
         
         
 
+        <article id="card-portal" tabIndex="-1" className="panel admin-panel">
+          <div className="panel-heading"><div className="panel-title-icon"><Icon name="shield"/></div><div><h2>Portal Admin</h2><p>Allow only selected Active Directory users to open the Administration page</p></div>{toggleCard('portal','Portal Admin')}</div>
+          <div id="admin-portal" hidden={collapsed.portal}>
+            <div className="portal-admin-summary">
+              <span className={`portal-access-badge ${portalAdmins.length?'restricted':'open'}`}>{portalAdmins.length?'Restricted':'Open access'}</span>
+              <p>{portalAdmins.length?`${portalAdmins.length} Active Directory user${portalAdmins.length===1?'':'s'} may open Administration.`:'No allowlist configured. Every authenticated or network-accessible user may open Administration.'}</p>
+            </div>
+            {adUser&&<div className="portal-current-user"><span>Detected account</span><strong>{adUser}</strong></div>}
+            <div className="portal-admin-form">
+              <label>Active Directory account<input aria-label="Active Directory account" value={portalAdminDraft} disabled={busy} maxLength={200} onChange={event=>setPortalAdminDraft(event.target.value)} onKeyDown={event=>{if(event.key==='Enter'){event.preventDefault();addPortalAdmin()}}} placeholder="DOMAIN\\Username"/></label>
+              <button type="button" className="add-button" disabled={busy||!portalAdminDraft.trim()} onClick={addPortalAdmin}>+ Add user</button>
+            </div>
+            {portalAdmins.length>0?<div className="portal-admin-table" role="table" aria-label="Allowed Portal Admin users">
+              <div className="portal-admin-table-head" role="row"><span role="columnheader">AD account</span><span role="columnheader">Action</span></div>
+              {portalAdmins.map((user,index)=><div className="portal-admin-row" role="row" key={user.toLowerCase()}><strong role="cell">{user}</strong><button type="button" className="text-button portal-remove-button" disabled={busy} aria-label={`Remove ${user}`} onClick={()=>{setPortalAdmins(portalAdmins.filter((_,itemIndex)=>itemIndex!==index));setSaved(false);setSaveMessage('')}}>Remove</button></div>)}
+            </div>:<div className="portal-admin-empty">No users are maintained.</div>}
+            <p className="portal-admin-hint">Use <strong>DOMAIN\Username</strong> for a precise domain match. Saving updates the server configuration and access check immediately.</p>
+          </div>
+        </article>
         <article id="card-update" tabIndex="-1" className="panel admin-panel">
           <div className="panel-heading"><div className="panel-title-icon"><Icon name="settings"/></div><div><h2>Application update</h2><p>Install a release package from the release share, roll back to a previous version, or restart to apply configuration changes</p></div>{toggleCard('update','Application update')}</div>
           <div id="admin-update" hidden={collapsed.update}><AppUpdate/></div>
@@ -582,11 +633,11 @@ function App(){
  useEffect(()=>{const h=()=>setRoute(getRoute());window.addEventListener('hashchange',h);return()=>window.removeEventListener('hashchange',h)},[]);
  if(accessError)return <p className="connection-result error" role="alert">{accessError}</p>;
  if(!access)return <p role="status">Checking access...</p>;
- if(route==='admin')return access.canAdmin?<Admin/>:<p className="connection-result error" role="alert">Administration is available only from a browser on the hosting server.</p>;
- if(route==='flow-checking')return <Landing canAdmin={access.canAdmin} flowChecking/>;
- if(route==='folder-monitoring')return <Landing canAdmin={access.canAdmin} folderMonitoring/>;
- if(route==='settings')return <Landing canAdmin={access.canAdmin} settings/>;
- return <Landing canAdmin={access.canAdmin}/>;
+ if(route==='admin')return access.canAdmin?<Admin adUser={access.adUser||''}/>:<p className="connection-result error" role="alert">You are not authorized to access the administration page.</p>;
+ if(route==='flow-checking')return <Landing canAdmin={access.canAdmin} adUser={access.adUser||''} flowChecking/>;
+ if(route==='folder-monitoring')return <Landing canAdmin={access.canAdmin} adUser={access.adUser||''} folderMonitoring/>;
+ if(route==='settings')return <Landing canAdmin={access.canAdmin} adUser={access.adUser||''} settings/>;
+ return <Landing canAdmin={access.canAdmin} adUser={access.adUser||''}/>;
 }
 
 createRoot(document.getElementById('root')).render(<App />);

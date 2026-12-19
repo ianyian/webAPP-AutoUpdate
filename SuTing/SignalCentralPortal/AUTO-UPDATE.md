@@ -96,15 +96,16 @@ Set-ExecutionPolicy -Scope Process Bypass -Force
 脚本自动完成以下步骤（已经做过的会跳过，可以重复运行）：
 
 1. 检查 Node.js 18+（没有就提示去 nodejs.org 下载安装）
-2. 安装 IIS 角色、IIS 管理控制台、IIS 脚本工具；下载并安装 **URL Rewrite** 和 **ARR**；打开 ARR 的 *Enable proxy*
+2. 安装 IIS 角色、IIS 管理控制台、IIS 脚本工具、**Windows Authentication**、**HTTP Tracing** 和 **ASP.NET 4.x**；下载并安装 **URL Rewrite** 和 **ARR**；打开 ARR 的 *Enable proxy*，并允许 URL Rewrite 设置 `HTTP_X_IIS_USER`
 3. 复制 `launcher\`、`iis-signalcentral\` 到安装目录，生成 `config.signalcentral.json`
 4. 下载 NSSM（放在 `<安装目录>\tools\nssm.exe`）
 5. 用服务账号测试能否读取共享目录
 6. 把 launcher 装成**开机自动启动**的 Windows 服务（日志：`<安装目录>\logs\service.log`）
-7. 新建 IIS 应用程序池和站点（反向代理到 `localhost:3002`），开放防火墙端口
+7. 新建或更新 IIS 应用程序池（.NET CLR v4.0，集成管道）和站点（启用 Windows Authentication、关闭 Anonymous Authentication，反向代理到 `localhost:3002`），开放 IIS 站点防火墙端口；`App_Code\ForwardIdentityModule.cs` 在身份验证之后把登录用户（`DOMAIN\用户名`）写入 `X-IIS-User` 转发给 Node（URL Rewrite 在身份验证之前运行，单独无法取得用户）；若身份转发未通过，脚本会自动抓取一次 `/api/access` 的 IIS trace 并输出文件路径
 8. 检查 `http://localhost:3002/api/version` 和经过 IIS 的 `/api/version`，显示当前版本号
 
 完成后打开 `http://<服务器名>/` → Admin → Application update，确认能看到共享目录里的发布包。
+更改 IIS 身份转发规则后，必须重新运行 `Install-SignalCentral.ps1`（以管理员身份）；仅安装应用发布包不会更新 IIS 站点的 `web.config`。
 
 **服务器不能上网 / 公司代理拦截下载时**：在能上网的电脑下载以下文件，放进同一个文件夹（例如 `D:\installers`），
 运行时加 `-OfflineDir D:\installers`：
