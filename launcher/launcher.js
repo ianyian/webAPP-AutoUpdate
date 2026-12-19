@@ -154,7 +154,7 @@ function startApp(version) {
   child = fork(entryOf(dir), [], {
     cwd: dir,
     env: {
-      ...process.env, PORT: String(PORT), RUNTIME_DIR: RUNTIME, RELEASE_SHARE: SHARE || '',
+      ...process.env, HOST: process.env.HOST || '127.0.0.1', PORT: String(PORT), RUNTIME_DIR: RUNTIME, RELEASE_SHARE: SHARE || '',
       PACKAGE_PREFIX: PREFIX, APP_DATA_DIR: DATA_DIR,
       // 告诉应用这个 launcher 支持哪些请求（旧 launcher 没有这个变量）
       LAUNCHER_CAPABILITIES: 'update,restart,restart-launcher',

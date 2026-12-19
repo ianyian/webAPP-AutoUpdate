@@ -11,6 +11,59 @@ try {
     if ($configuration.operation -notin @('test', 'monitoring-query', 'flow', 'drilldown')) {
         throw 'Unsupported SQL Server operation.'
     }
+    $impersonationContext = $null
+    if ($configuration.authentication -eq 'Windows (service account)' -and $configuration.username -and $configuration.password) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+
+public static class SqlImpersonation {
+    [DllImport("advapi32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+    private static extern bool LogonUser(string username, string domain, string password, int logonType, int logonProvider, out IntPtr token);
+    [DllImport("advapi32.dll", SetLastError=true)]
+    private static extern bool DuplicateTokenEx(IntPtr existingToken, uint desiredAccess, IntPtr securityAttributes, int impersonationLevel, int tokenType, out IntPtr duplicateToken);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    public static WindowsImpersonationContext Impersonate(string username, string domain, string password) {
+        IntPtr token = IntPtr.Zero;
+        IntPtr duplicate = IntPtr.Zero;
+        try {
+            if (!LogonUser(username, domain, password, 2, 0, out token)) throw new UnauthorizedAccessException("Unable to log on Windows user. Win32 error=" + Marshal.GetLastWin32Error());
+            // TokenType 2 is an impersonation token. This is required for .NET SqlClient integrated/SSPI authentication.
+            if (!DuplicateTokenEx(token, 0xF01FF, IntPtr.Zero, 2, 2, out duplicate)) throw new UnauthorizedAccessException("Unable to create SQL impersonation token. Win32 error=" + Marshal.GetLastWin32Error());
+            var identity = new WindowsIdentity(duplicate);
+            return identity.Impersonate();
+        } finally {
+            if (token != IntPtr.Zero) CloseHandle(token);
+            if (duplicate != IntPtr.Zero) CloseHandle(duplicate);
+        }
+    }
+}
+'@
+        $domain = ''
+        $impersonationUser = [string]$configuration.username
+        if ($impersonationUser.Contains('\')) {
+            $parts = $impersonationUser.Split('\', 2)
+            $domain = $parts[0]
+            $impersonationUser = $parts[1]
+        } elseif ($impersonationUser.Contains('@')) {
+            $domain = ''
+        }
+        $impersonationContext = [SqlImpersonation]::Impersonate($impersonationUser, $domain, [string]$configuration.password)
+        $currentIdentity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+        $requestedIdentity = [string]$configuration.username
+        $requestedName = $requestedIdentity
+        if ($requestedIdentity.Contains('\')) { $requestedName = $requestedIdentity.Split('\', 2)[1] }
+        if ($requestedIdentity.Contains('@')) { $requestedName = $requestedIdentity.Split('@', 2)[0] }
+        $currentName = $currentIdentity
+        if ($currentIdentity.Contains('\')) { $currentName = $currentIdentity.Split('\', 2)[1] }
+        if ($currentIdentity.Contains('@')) { $currentName = $currentIdentity.Split('@', 2)[0] }
+        if (-not [string]::Equals($requestedName, $currentName, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Windows impersonation failed: requested $requestedIdentity but SQL process is using $currentIdentity."
+        }
+    }
     $builder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
     $builder['Data Source'] = $configuration.server
     $builder['Initial Catalog'] = $configuration.database
@@ -93,6 +146,7 @@ try {
     [Console]::Error.WriteLine($_.Exception.Message)
     exit 1
 } finally {
+    if ($null -ne $impersonationContext) { $impersonationContext.Undo(); $impersonationContext.Dispose() }
     if ($null -ne $reader) { $reader.Dispose() }
     if ($null -ne $command) { $command.Dispose() }
     if ($null -ne $connection) { $connection.Dispose() }

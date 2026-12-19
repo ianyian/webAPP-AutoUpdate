@@ -1,12 +1,43 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { newFileSignal } from './monitoring-settings.mjs';
 import { inspectFileSignal } from './file-monitoring.mjs';
 import { createApp } from './server.mjs';
+import { fileURLToPath } from 'node:url';
+
+test('Windows file impersonation helper rejects invalid credentials', t => {
+  if (process.platform !== 'win32') return t.skip('Windows logon is required.');
+  const helper = fileURLToPath(new URL('./file-impersonation.ps1', import.meta.url));
+  assert.throws(() => execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', helper], {
+    input:JSON.stringify({ username:'signal-invalid-user-for-test', password:'invalid', operation:'list', path:'C:\\' }),
+    encoding:'utf8', stdio:['pipe', 'pipe', 'pipe'], timeout:30000
+  }), error => /Windows logon failed/.test(error.stderr));
+});
+
+test('Windows file helper serializes directory entries and file contents', async t => {
+  if (process.platform !== 'win32') return t.skip('Windows PowerShell is required.');
+  const root = await mkdtemp(join(tmpdir(), 'file-helper-'));
+  t.after(() => rm(root, { recursive:true, force:true }));
+  const name = 'item-\u4e2d.json';
+  await writeFile(join(root, name), '{"text":"\u4e2d"}');
+  await mkdir(join(root, 'nested'));
+  const helper = fileURLToPath(new URL('./file-impersonation.ps1', import.meta.url));
+  const script = "$source=Get-Content -LiteralPath $env:SIGNAL_TEST_HELPER -Raw; $source=$source -replace '(?m)^    \\$context = \\[FileImpersonation\\]::Start\\(.*$', '    $context = $null'; & ([scriptblock]::Create($source))";
+  const run = (operation, path) => JSON.parse(execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+    env:{ ...process.env, SIGNAL_TEST_HELPER:helper }, input:JSON.stringify({ username:'unused', password:'unused', operation, path }), encoding:'utf8', timeout:30000
+  }));
+  const listing = run('list', root).items;
+  assert.equal(listing.find(item => item.name === name).file, true);
+  assert.ok(Number.isFinite(listing.find(item => item.name === name).birthtimeMs));
+  assert.equal(listing.find(item => item.name === 'nested').directory, true);
+  assert.deepEqual(run('list', join(root, 'nested')).items, []);
+  assert.equal(Buffer.from(run('read', join(root, name)).content, 'base64').toString('utf8'), '{"text":"\u4e2d"}');
+});
 
 test('Failure messages follow the selected rule instead of unrelated timing rules', async t => {
   const root = await mkdtemp(join(tmpdir(), 'file-monitoring-selected-rule-'));
@@ -99,6 +130,78 @@ test('Each failure rule reports only selected conditions, including any-of', asy
   assert.equal(exact.status, 'OK');
   const exceeded = await inspectFileSignal({ ...signal, failedWhen: 'Stay in WIP too long' }, 24, created + 60001);
   assert.equal(exceeded.status, 'Failed');
+});
+
+test('File impersonation credentials apply to monitoring, content search and file viewing', async t => {
+  if (process.platform !== 'win32') return t.skip('Windows DPAPI is required.');
+  const root = await mkdtemp(join(tmpdir(), 'file-impersonation-api-'));
+  t.after(() => rm(root, { recursive:true, force:true }));
+  const dir = join(root, 'files');
+  await mkdir(dir);
+  await writeFile(join(dir, 'item.json'), '{"text":"searchable"}');
+  const calls = [];
+  let denyAccess = false;
+  const fileOperation = async (credential, operation, path) => {
+    calls.push({ credential, operation, path });
+    if (denyAccess) throw new Error('Access denied');
+    if (operation === 'read') return { content:(await readFile(path)).toString('base64') };
+    const entries = await readdir(path, { withFileTypes:true });
+    return { items:await Promise.all(entries.map(async entry => {
+      const info = await stat(join(path, entry.name));
+      return { name:entry.name, directory:entry.isDirectory(), file:entry.isFile(), birthtimeMs:info.birthtimeMs, modifiedMs:info.mtimeMs, size:info.size };
+    })) };
+  };
+  const configFile = join(root, 'config.json');
+  const server = createApp({ configurationFile:configFile, fileOperation }).listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = (url, body) => fetch(`${base}${url}`, { method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify(body) });
+  const signal = { ...newFileSignal(), code:'ITEM', pattern:'*.json', format:'JSON', failedWhen:'Parse error',
+    impersonationId:'imp', overdue:0, paths:[{ role:'WIP / Active', path:dir, subfolders:false }] };
+  const config = { connection:{ timeout:30 }, paths:[], flowChecks:[], fileSignals:[signal], sqlSignals:[], sqlConnections:[], sftpServers:[],
+    fileImpersonations:[{ id:'imp', name:'Shared', username:'DOMAIN\\reader', description:'test', password:'private-password' }] };
+  assert.equal((await post('/api/admin/configuration', config)).status, 200);
+  const stored = JSON.parse(await readFile(configFile, 'utf8'));
+  assert.ok(stored.fileImpersonations[0]._secret);
+  assert.doesNotMatch(JSON.stringify(stored), /private-password/);
+  const visible = await (await fetch(`${base}/api/admin/configuration`)).json();
+  assert.equal(visible.fileImpersonations[0].hasSecret, true);
+  assert.doesNotMatch(JSON.stringify(visible), /private-password|_secret/);
+  assert.equal((await post('/api/admin/test-file-impersonation', { ...visible.fileImpersonations[0], path:dir })).status, 200);
+  assert.equal((await post('/api/admin/test-file-impersonation', { ...visible.fileImpersonations[0], username:'other-user', path:dir })).status, 400);
+  const result = await (await fetch(`${base}/api/monitoring/ITEM?hours=24`)).json();
+  assert.equal(result.status, 'OK');
+  assert.equal(result.count, 1);
+  const id = result.paths[0].files[0].id;
+  assert.deepEqual((await (await fetch(`${base}/api/monitoring/ITEM/search?q=searchable`)).json()).matches, [id]);
+  assert.equal(await (await fetch(`${base}/api/monitoring/ITEM/files/${id}`)).text(), '{"text":"searchable"}');
+  assert.ok(calls.some(call => call.operation === 'list'));
+  assert.ok(calls.some(call => call.operation === 'read'));
+  assert.ok(calls.every(call => call.credential.username === 'DOMAIN\\reader' && call.credential.password === 'private-password'));
+  denyAccess = true;
+  assert.equal((await post('/api/admin/test-file-impersonation', { ...visible.fileImpersonations[0], path:dir })).status, 502);
+  assert.equal((await (await fetch(`${base}/api/monitoring/ITEM?hours=24`)).json()).status, 'Unknown');
+  assert.equal((await fetch(`${base}/api/monitoring/ITEM/search?q=searchable`)).status, 503);
+  assert.equal((await fetch(`${base}/api/monitoring/ITEM/files/${id}`)).status, 503);
+  denyAccess = false;
+  assert.equal((await post('/api/admin/configuration', { ...visible, fileImpersonations:[] })).status, 400);
+  const portable = await (await post('/api/admin/configuration/export', { ...visible, portable:true })).json();
+  assert.equal(portable.configuration.fileImpersonations[0].requiresPassword, true);
+  assert.doesNotMatch(JSON.stringify(portable), /private-password|protectedSecret/);
+  const imported = await post('/api/admin/configuration/import', portable);
+  assert.equal(imported.status, 200);
+  const staged = (await imported.json()).configuration;
+  assert.equal((await post('/api/admin/configuration', staged)).status, 400);
+  staged.fileImpersonations[0].password = 'new-password';
+  assert.equal((await post('/api/admin/configuration', staged)).status, 200);
+  const backup = await (await post('/api/admin/configuration/export', staged)).json();
+  assert.ok(backup.configuration.fileImpersonations[0].protectedSecret);
+  assert.equal((await post('/api/admin/configuration/import', backup)).status, 200);
+  const before = calls.length;
+  assert.equal((await post('/api/admin/configuration', { ...staged, fileSignals:[{ ...signal, impersonationId:'' }] })).status, 200);
+  assert.equal((await fetch(`${base}/api/monitoring/ITEM?hours=24`)).status, 200);
+  assert.equal(calls.length, before);
 });
 
 test('Monitoring API exposes enabled signals and only configured matching files', async t => {

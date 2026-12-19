@@ -9,8 +9,9 @@
   that used to be done by hand:
 
     1. Checks Node.js (18+); installs it from -OfflineDir if a node msi is there.
-    2. Checks IIS, URL Rewrite and ARR (installs the IIS role if missing, and
-       installs URL Rewrite / ARR from Microsoft if missing), enables the ARR proxy.
+    2. Checks IIS, Windows Authentication, HTTP Tracing, ASP.NET 4.x, URL Rewrite
+       and ARR (installs missing IIS role services/modules), enables the ARR proxy
+       and allows the identity forwarding server variable.
     3. Copies launcher\launcher.js and iis-signalcentral\ to -InstallDir and
        writes config.signalcentral.json (releaseShare = -ReleaseShare, or the
        local folder <InstallDir>\releases when no share is given).
@@ -20,9 +21,11 @@
     6. Installs the launcher as an auto-start Windows service under the chosen
        account (the password is asked for in a secure prompt, never typed on
        the command line).
-    7. Creates the IIS application pool + site that reverse-proxies to the
-       Node port.
-    8. Starts the service and verifies /api/version directly and through IIS.
+    7. Creates the IIS application pool (.NET CLR v4.0, Integrated) + site that
+       reverse-proxies to the Node port; App_Code\ForwardIdentityModule.cs
+       forwards the Windows-authenticated user as X-IIS-User.
+    8. Starts the service and verifies /api/version directly and through IIS;
+       if identity forwarding fails, captures a one-request IIS rewrite trace.
 
   The script is idempotent: running it again updates the existing service,
   config and site instead of failing. Settings and data under the data
@@ -157,11 +160,12 @@ function Get-Download([string]$Url, [string]$OutFile) {
 }
 
 # GET http://127.0.0.1:<port><path> without any proxy, optional Host header. Returns parsed JSON or $null.
-function Get-LocalJson([int]$P, [string]$Path, [string]$HostHeader) {
+function Get-LocalJson([int]$P, [string]$Path, [string]$HostHeader, [bool]$UseDefaultCredentials = $false) {
   try {
     $req = [System.Net.HttpWebRequest]::Create("http://127.0.0.1:$P$Path")
     $req.Proxy = $null
     $req.Timeout = 5000
+    if ($UseDefaultCredentials) { $req.UseDefaultCredentials = $true }
     if ($HostHeader) { $req.Host = $HostHeader }
     $resp = $req.GetResponse()
     try {
@@ -185,6 +189,104 @@ function Get-LocalJson([int]$P, [string]$Path, [string]$HostHeader) {
       $webResp.Close()
     }
     return $null
+  }
+}
+
+# Verify the IIS-to-Node Windows identity forwarding without displaying the account name.
+function Test-IisIdentityForwarding([int]$P, [string]$HostHeader) {
+  $script:LastHttpError = ''
+  try {
+    $req = [System.Net.HttpWebRequest]::Create("http://127.0.0.1:$P/api/access")
+    $req.Proxy = $null
+    $req.Timeout = 5000
+    $req.UseDefaultCredentials = $true
+    if ($HostHeader) { $req.Host = $HostHeader }
+    $resp = $req.GetResponse()
+    try {
+      $reader = New-Object System.IO.StreamReader($resp.GetResponseStream())
+      try { $access = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+    } finally { $resp.Close() }
+    if (-not $access.adUser) {
+      $script:LastHttpError = 'IIS returned /api/access without an authenticated identity.'
+      return $false
+    }
+    return $true
+  } catch {
+    $script:LastHttpError = $_.Exception.Message
+    return $false
+  }
+}
+
+# Capture one narrowly scoped Failed Request Tracing event and remove the rule afterward.
+function Invoke-IisIdentityTrace([int]$P, [string]$HostHeader) {
+  $rulePath = 'api/access'
+  $traceFilter = 'system.webServer/tracing/traceFailedRequests'
+  $siteTraceFilter = "system.applicationHost/sites/site[@name='$SiteName']/traceFailedRequestsLogging"
+  $traceRuleAdded = $false
+  $originalTraceEnabled = $false
+  $traceEnabledRead = $false
+  $traceFile = ''
+  try {
+    $traceRules = Get-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Location $SiteName -Filter $traceFilter -Name '.' -ErrorAction Stop
+    if (@($traceRules.Collection | Where-Object { $_.GetAttributeValue('path') -eq $rulePath }).Count -gt 0) {
+      return [pscustomobject]@{ Captured = $false; TraceFile = ''; IdentityForwarded = $false; Message = "An IIS trace rule already exists for '$rulePath'; it was left unchanged." }
+    }
+
+    $enabledSetting = Get-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Filter $siteTraceFilter -Name 'enabled' -ErrorAction Stop
+    $originalTraceEnabled = [bool]$enabledSetting.Value
+    $traceEnabledRead = $true
+    $site = Get-Website -Name $SiteName -ErrorAction Stop
+    $traceDirectory = Join-Path "$env:SystemDrive\inetpub\logs\FailedReqLogFiles" "W3SVC$($site.Id)"
+    $existingTraceFiles = @{}
+    if (Test-Path -LiteralPath $traceDirectory) {
+      Get-ChildItem -LiteralPath $traceDirectory -Filter 'fr*.xml' -File -ErrorAction SilentlyContinue | ForEach-Object { $existingTraceFiles[$_.FullName] = $true }
+    }
+
+    Add-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Location $SiteName -Filter $traceFilter -Name '.' -Value @{ path = $rulePath } -ErrorAction Stop
+    $traceRuleAdded = $true
+    $ruleFilter = "$traceFilter/add[@path='$rulePath']"
+    Set-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Location $SiteName -Filter "$ruleFilter/failureDefinitions" -Name 'statusCodes' -Value '200' -ErrorAction Stop
+    Add-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Location $SiteName -Filter "$ruleFilter/traceAreas" -Name '.' -Value @{
+      provider = 'WWW Server'
+      areas = 'Rewrite,RequestRouting'
+      verbosity = 'Verbose'
+    } -ErrorAction Stop
+    Set-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Filter $siteTraceFilter -Name 'enabled' -Value $true -ErrorAction Stop
+
+    $forwarded = Test-IisIdentityForwarding $P $HostHeader
+    for ($attempt = 0; $attempt -lt 20 -and -not $traceFile; $attempt++) {
+      if (Test-Path -LiteralPath $traceDirectory) {
+        $newTrace = Get-ChildItem -LiteralPath $traceDirectory -Filter 'fr*.xml' -File -ErrorAction SilentlyContinue |
+          Where-Object { -not $existingTraceFiles.ContainsKey($_.FullName) } |
+          Sort-Object LastWriteTime -Descending |
+          Select-Object -First 1
+        if ($newTrace) { $traceFile = $newTrace.FullName }
+      }
+      if (-not $traceFile) { Start-Sleep -Milliseconds 250 }
+    }
+    return [pscustomobject]@{
+      Captured = [bool]$traceFile
+      TraceFile = $traceFile
+      IdentityForwarded = $forwarded
+      Message = if ($traceFile) { 'A one-request IIS rewrite trace was captured.' } else { 'The identity probe ran, but IIS did not create a Failed Request Tracing file.' }
+    }
+  } catch {
+    return [pscustomobject]@{ Captured = $false; TraceFile = ''; IdentityForwarded = $false; Message = "Unable to capture an IIS identity trace: $($_.Exception.Message)" }
+  } finally {
+    if ($traceRuleAdded) {
+      try {
+        Remove-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Location $SiteName -Filter $traceFilter -Name '.' -AtElement @{ path = $rulePath } -ErrorAction Stop
+      } catch {
+        Write-Warn2 "Could not remove the temporary IIS identity trace rule: $($_.Exception.Message)"
+      }
+    }
+    if ($traceEnabledRead) {
+      try {
+        Set-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Filter $siteTraceFilter -Name 'enabled' -Value $originalTraceEnabled -ErrorAction Stop
+      } catch {
+        Write-Warn2 "Could not restore the IIS Failed Request Tracing enabled setting: $($_.Exception.Message)"
+      }
+    }
   }
 }
 
@@ -430,14 +532,14 @@ if (-not $SkipIis) {
   # Enable the IIS role services we need; ones already enabled are skipped.
   $isClient = (Get-CimInstance Win32_OperatingSystem).ProductType -eq 1
   if ($isClient) {
-    $wanted = 'IIS-WebServerRole', 'IIS-WebServer', 'IIS-CommonHttpFeatures', 'IIS-StaticContent', 'IIS-DefaultDocument', 'IIS-HttpErrors', 'IIS-WebServerManagementTools', 'IIS-ManagementConsole', 'IIS-ManagementScriptingTools'
+    $wanted = 'IIS-WebServerRole', 'IIS-WebServer', 'IIS-CommonHttpFeatures', 'IIS-StaticContent', 'IIS-DefaultDocument', 'IIS-HttpErrors', 'IIS-WindowsAuthentication', 'IIS-HttpTracing', 'IIS-ASPNET45', 'IIS-WebServerManagementTools', 'IIS-ManagementConsole', 'IIS-ManagementScriptingTools'
     $missing = @($wanted | Where-Object { (Get-WindowsOptionalFeature -Online -FeatureName $_).State -ne 'Enabled' })
     if ($missing.Count -gt 0) {
       Write-Info ("Enabling Windows features (takes a few minutes): {0}" -f ($missing -join ', '))
       Enable-WindowsOptionalFeature -Online -FeatureName $missing -All -NoRestart | Out-Null
     }
   } else {
-    $wanted = 'Web-Server', 'Web-Static-Content', 'Web-Default-Doc', 'Web-Http-Errors', 'Web-Mgmt-Console', 'Web-Scripting-Tools'
+    $wanted = 'Web-Server', 'Web-Static-Content', 'Web-Default-Doc', 'Web-Http-Errors', 'Web-Windows-Auth', 'Web-Http-Tracing', 'Web-Asp-Net45', 'Web-Mgmt-Console', 'Web-Scripting-Tools'
     $missing = @($wanted | Where-Object { -not (Get-WindowsFeature -Name $_).Installed })
     if ($missing.Count -gt 0) {
       Write-Info ("Installing IIS role services (takes a few minutes): {0}" -f ($missing -join ', '))
@@ -494,6 +596,23 @@ if (-not $SkipIis) {
 
   Set-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Filter 'system.webServer/proxy' -Name 'enabled' -Value 'True'
   Write-Ok 'ARR proxy enabled (Server Proxy Settings -> Enable proxy).'
+
+  try {
+    $allowedVariables = Get-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Filter 'system.webServer/rewrite/allowedServerVariables' -Name '.' -ErrorAction Stop
+    $identityVariableAllowed = @($allowedVariables.Collection | Where-Object {
+      $_.GetAttributeValue('name') -eq 'HTTP_X_IIS_USER'
+    }).Count -gt 0
+    if (-not $identityVariableAllowed) {
+      Add-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Filter 'system.webServer/rewrite/allowedServerVariables' -Name '.' -Value @{ name = 'HTTP_X_IIS_USER' } -ErrorAction Stop
+    }
+    $allowedVariables = Get-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Filter 'system.webServer/rewrite/allowedServerVariables' -Name '.' -ErrorAction Stop
+    if (@($allowedVariables.Collection | Where-Object { $_.GetAttributeValue('name') -eq 'HTTP_X_IIS_USER' }).Count -eq 0) {
+      Stop-WithError 'IIS did not retain HTTP_X_IIS_USER in URL Rewrite allowedServerVariables.'
+    }
+    Write-Ok 'HTTP_X_IIS_USER is allowed in IIS URL Rewrite server variables.'
+  } catch {
+    Stop-WithError "Could not allow HTTP_X_IIS_USER in IIS URL Rewrite server variables: $($_.Exception.Message)"
+  }
 }
 
 # ---- 3. Files and config
@@ -508,7 +627,7 @@ if ($script:LocalReleaseFolder -and -not (Test-Path -LiteralPath $ReleaseShare))
 $sameDir = ([System.IO.Path]::GetFullPath($SourceRoot).TrimEnd('\')) -ieq $InstallDir.TrimEnd('\')
 if (-not $sameDir) {
   Copy-Item -Force -LiteralPath (Join-Path $SourceRoot 'launcher\launcher.js') -Destination "$InstallDir\launcher\launcher.js"
-  Copy-Item -Force -Path (Join-Path $SourceRoot 'iis-signalcentral\*') -Destination "$InstallDir\iis-signalcentral\"
+  Copy-Item -Force -Recurse -Path (Join-Path $SourceRoot 'iis-signalcentral\*') -Destination "$InstallDir\iis-signalcentral\"
   Copy-Item -Force -LiteralPath $PSCommandPath -Destination "$InstallDir\tools\Install-SignalCentral.ps1"
   Write-Ok 'Copied launcher, iis-signalcentral and this script.'
 } else {
@@ -519,7 +638,54 @@ if (-not $sameDir) {
 $webConfig = "$InstallDir\iis-signalcentral\web.config"
 $wc = [System.IO.File]::ReadAllText($webConfig)
 $wcNew = $wc -replace 'http://localhost:\d+/', "http://localhost:$Port/"
-if ($wcNew -ne $wc) { [System.IO.File]::WriteAllText($webConfig, $wcNew, (New-Object System.Text.UTF8Encoding($false))) }
+$webConfigXml = New-Object System.Xml.XmlDocument
+$webConfigXml.PreserveWhitespace = $true
+$webConfigXml.LoadXml($wcNew)
+$rewriteRule = $webConfigXml.SelectSingleNode('/configuration/system.webServer/rewrite/rules/rule[@name="ReverseProxyToNode"]')
+if (-not $rewriteRule) {
+  Stop-WithError "The IIS config '$webConfig' does not contain the ReverseProxyToNode URL Rewrite rule."
+}
+$serverVariables = $rewriteRule.SelectSingleNode('serverVariables')
+if (-not $serverVariables) {
+  $serverVariables = $webConfigXml.CreateElement('serverVariables')
+  $action = $rewriteRule.SelectSingleNode('action')
+  if ($action) { $rewriteRule.InsertBefore($serverVariables, $action) | Out-Null }
+  else { $rewriteRule.AppendChild($serverVariables) | Out-Null }
+}
+$identityForwarding = $serverVariables.SelectSingleNode('set[@name="HTTP_X_IIS_USER"]')
+$identityModule = $webConfigXml.SelectSingleNode('/configuration/system.webServer/modules/add[@type="SignalCentral.ForwardIdentityModule"]')
+if (-not $identityModule -or -not (Test-Path -LiteralPath "$InstallDir\iis-signalcentral\App_Code\ForwardIdentityModule.cs")) {
+  Stop-WithError "The IIS site files in '$InstallDir\iis-signalcentral' are missing ForwardIdentityModule (web.config modules entry or App_Code\ForwardIdentityModule.cs). Copy the complete iis-signalcentral folder and run again."
+}
+$webConfigChanged = $wcNew -ne $wc
+if (-not $identityForwarding) {
+  $identityForwarding = $webConfigXml.CreateElement('set')
+  $identityForwarding.SetAttribute('name', 'HTTP_X_IIS_USER')
+  $serverVariables.AppendChild($identityForwarding) | Out-Null
+  $webConfigChanged = $true
+}
+if ($identityForwarding.GetAttribute('value') -ne '{AUTH_USER}' -or $identityForwarding.GetAttribute('replace') -ne 'true') {
+  $identityForwarding.SetAttribute('value', '{AUTH_USER}')
+  $identityForwarding.SetAttribute('replace', 'true')
+  $webConfigChanged = $true
+}
+$lockedAuthentication = $webConfigXml.SelectSingleNode('/configuration/system.webServer/security/authentication')
+if ($lockedAuthentication) {
+  $securityNode = $lockedAuthentication.ParentNode
+  $securityNode.RemoveChild($lockedAuthentication) | Out-Null
+  if ($securityNode.SelectNodes('*').Count -eq 0) {
+    $securityNode.ParentNode.RemoveChild($securityNode) | Out-Null
+  }
+  $webConfigChanged = $true
+  Write-Info 'Removed site-level authentication declarations from web.config; IIS site authentication is managed by the installer.'
+}
+if ($webConfigChanged) {
+  $writerSettings = New-Object System.Xml.XmlWriterSettings
+  $writerSettings.Encoding = New-Object System.Text.UTF8Encoding($false)
+  $writerSettings.Indent = $false
+  $writer = [System.Xml.XmlWriter]::Create($webConfig, $writerSettings)
+  try { $webConfigXml.Save($writer) } finally { $writer.Dispose() }
+}
 
 $configPath = "$InstallDir\config.signalcentral.json"
 if (Test-Path $configPath) {
@@ -702,7 +868,9 @@ if (-not $SkipIis) {
     New-WebAppPool -Name $SiteName | Out-Null
     Write-Ok "App pool '$SiteName' created."
   }
-  Set-ItemProperty "IIS:\AppPools\$SiteName" -Name managedRuntimeVersion -Value ''
+  # .NET CLR v4.0 + Integrated pipeline runs App_Code\ForwardIdentityModule.cs, which forwards the Windows user to Node.
+  Set-ItemProperty "IIS:\AppPools\$SiteName" -Name managedRuntimeVersion -Value 'v4.0'
+  Set-ItemProperty "IIS:\AppPools\$SiteName" -Name managedPipelineMode -Value 'Integrated'
 
   $bindingInfo = "*:${SitePort}:$HostName"
   $clash = Get-Website | Where-Object { $_.Name -ne $SiteName } | Where-Object {
@@ -728,6 +896,15 @@ if (-not $SkipIis) {
     New-Website -Name $SiteName -PhysicalPath $physical -ApplicationPool $SiteName -Port $SitePort -HostHeader $HostName | Out-Null
     Write-Ok 'Site created.'
   }
+  Set-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Location $SiteName -Filter 'system.webServer/security/authentication/anonymousAuthentication' -Name 'enabled' -Value $false -ErrorAction Stop
+  Set-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Location $SiteName -Filter 'system.webServer/security/authentication/windowsAuthentication' -Name 'enabled' -Value $true -ErrorAction Stop
+  $anonymousEnabled = (Get-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Location $SiteName -Filter 'system.webServer/security/authentication/anonymousAuthentication' -Name 'enabled').Value
+  $windowsAuthEnabled = (Get-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Location $SiteName -Filter 'system.webServer/security/authentication/windowsAuthentication' -Name 'enabled').Value
+  if ($anonymousEnabled -or -not $windowsAuthEnabled) {
+    Stop-WithError "IIS authentication verification failed for site '$SiteName'. Windows Authentication must be enabled and Anonymous Authentication disabled."
+  }
+  Write-Ok 'Windows Authentication enabled and Anonymous Authentication disabled for the Signal Central site.'
+  if ((Get-WebAppPoolState -Name $SiteName).Value -eq 'Started') { Restart-WebAppPool -Name $SiteName }
   Start-WebAppPool -Name $SiteName -ErrorAction SilentlyContinue
   Start-Website -Name $SiteName
   Write-Ok "Site started: http://$(if ($HostName) { $HostName } else { 'localhost' }):$SitePort/"
@@ -760,10 +937,25 @@ if (-not $SkipIis) {
   $viaIis = $null
   for ($i = 0; $i -lt 6 -and -not ($viaIis -and $viaIis.PSObject.Properties['version']); $i++) {
     if ($i) { Start-Sleep -Seconds 5 }
-    $viaIis = Get-LocalJson $SitePort '/api/version' $HostName
+    $viaIis = Get-LocalJson $SitePort '/api/version' $HostName $true
   }
   if ($viaIis -and $viaIis.PSObject.Properties['version'] -and $viaIis.version) {
     Write-Ok "IIS proxy works on port ${SitePort}: version $($viaIis.version)"
+    if (Test-IisIdentityForwarding $SitePort $HostName) {
+      Write-Ok 'IIS Windows identity forwarding to Node is verified.'
+    } else {
+      Write-Warn2 "IIS is serving the app, but /api/access did not receive an authenticated identity. ($script:LastHttpError)"
+      $identityTrace = Invoke-IisIdentityTrace $SitePort $HostName
+      if ($identityTrace.IdentityForwarded) {
+        Write-Ok 'The traced IIS identity probe succeeded.'
+      } elseif ($identityTrace.Captured) {
+        Write-Warn2 $identityTrace.Message
+        Write-Info "IIS identity trace: $($identityTrace.TraceFile)"
+        Write-Info 'The trace is limited to this /api/access check. It may contain the authenticated username; review/redact it before sharing.'
+      } else {
+        Write-Warn2 $identityTrace.Message
+      }
+    }
   } else {
     Write-Warn2 "IIS on port $SitePort did not return /api/version ($script:LastHttpError). Check that the site is started and ARR proxy is enabled."
   }
@@ -772,7 +964,9 @@ if (-not $SkipIis) {
 Write-Host ''
 Write-Host 'Install finished.' -ForegroundColor Green
 if (-not $SkipIis) {
-  Write-Host ("Open  http://{0}:{1}/  -> Admin -> Application update" -f $(if ($HostName) { $HostName } else { $env:COMPUTERNAME }), $SitePort)
+  $siteAddress = "http://$(if ($HostName) { $HostName } else { $env:COMPUTERNAME }):$SitePort"
+  Write-Host ("Open  $siteAddress/  -> Admin -> Application update")
+  Write-Host "Identity check: open $siteAddress/api/access in a domain-authenticated browser and confirm adUser is populated."
 }
 Write-Host "Logs  $InstallDir\logs\service.log"
 Write-Host "Service account  $runAs"

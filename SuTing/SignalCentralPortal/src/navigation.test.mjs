@@ -5,7 +5,7 @@ import vm from 'node:vm';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { transformWithOxc } from 'vite';
-import { validateFileSignals, validateSqlSignals } from '../monitoring-settings.mjs';
+import { validateFileSignals, validateSqlSignals, monitoringGroups, monitoringDirections, monitoringFormats, monitoringRoles, monitoringFailures, monitoringColours, sqlAuthentications, sftpAuthentications, newFileSignal } from '../monitoring-settings.mjs';
 import { defaultFlowTypeId, defaultFlowTypes } from '../flow-types.mjs';
 
 const source = (await readFile(new URL('./main.jsx', import.meta.url), 'utf8'))
@@ -14,7 +14,7 @@ const { code } = await transformWithOxc(source, 'main.jsx', {
   jsx: { runtime: 'classic' }
 });
 
-function renderPage(hash) {
+function renderPage(hash, adUser='') {
   const buttons = [];
   const openedTabs = [];
   let root;
@@ -29,6 +29,7 @@ function renderPage(hash) {
     },
     useState: React.useState,
     useEffect: React.useEffect,
+    adUser,
     window: {
       location: { hash },
       open(url, target) { openedTabs.push({ url, target }); }
@@ -37,7 +38,7 @@ function renderPage(hash) {
     createRoot() { return { render(element) { root = element; } }; }
   });
   vm.runInContext(code, context);
-  root = vm.runInContext(`getRoute()==='admin'?React.createElement(Admin,{canAdmin:true}):React.createElement(Landing,{canAdmin:true})`, context);
+  root = vm.runInContext(`getRoute()==='admin'?React.createElement(Admin,{canAdmin:true}):React.createElement(Landing,{canAdmin:true,adUser})`, context);
   const html = renderToStaticMarkup(root);
   return { html, buttons, openedTabs };
 }
@@ -53,9 +54,11 @@ for (const hash of ['', '#/flow-checking']) {
 
     const settings = renderPage(page.openedTabs[0].url).html;
     assert.match(settings, /<h1>Administration<\/h1>/);
-    assert.match(settings, /Flow check timeout/);
-    assert.doesNotMatch(settings, /Server name|Database name|Current session authentication|Test connection/);
+    assert.doesNotMatch(settings, /Flow check timeout/);
+    assert.match(settings, /SQL Server connections/);
+    assert.match(settings, /SQL Server connection/);
     assert.match(settings, /Network file paths/);
+    assert.match(settings, /Export for another machine/);
     assert.match(settings, /DISPLAY NAME/);
     assert.match(settings, /NETWORK PATH/);
     assert.doesNotMatch(settings, /CENTRAL COMMAND/);
@@ -64,6 +67,81 @@ for (const hash of ['', '#/flow-checking']) {
 
 test('Existing slashless Admin links still display settings', () => {
   assert.match(renderPage('#admin').html, /<h1>Administration<\/h1>/);
+});
+
+test('Landing page identifies the authenticated user and reports when identity is unavailable', () => {
+  const identified=renderPage('', 'DOMAIN\\Alice').html;
+  assert.match(identified,/Connected as/);
+  assert.match(identified,/DOMAIN\\Alice/);
+  const unavailable=renderPage('').html;
+  assert.match(unavailable,/Identity unavailable/);
+});
+
+test('Connection editors render portable credential prompts without affecting the connections list', async () => {
+  const componentSource = (await readFile(new URL('./MonitoringSettings.jsx', import.meta.url), 'utf8'))
+    .replace(/^import .*;$/gm, '').replace('export default function MonitoringSettings', 'function MonitoringSettings');
+  const compiled = await transformWithOxc(componentSource, 'MonitoringSettings.jsx', { jsx:{ runtime:'classic' } });
+  const state = [];
+  let index = 0;
+  let buttons = [];
+  let inputs = [];
+  const context = vm.createContext({
+    React: {
+      ...React,
+      createElement(type, props, ...children) {
+        if (type === 'button') buttons.push({ props, children });
+        if (type === 'input') inputs.push({ props });
+        return React.createElement(type, props, ...children);
+      }
+    },
+    useState(initial) {
+      const slot = index++;
+      if (!(slot in state)) state[slot] = initial;
+      return [state[slot], value => { state[slot] = typeof value === 'function' ? value(state[slot]) : value; }];
+    },
+    structuredClone, monitoringGroups, monitoringDirections, monitoringFormats, monitoringRoles, monitoringFailures, monitoringColours,
+    sqlAuthentications, sftpAuthentications, newFileSignal, validateFileSignals,
+    SqlSignalSettings: () => null
+  });
+  vm.runInContext(compiled.code, context);
+  const component = vm.runInContext('MonitoringSettings', context);
+  const props = {
+    signals:[{ ...newFileSignal(), code:'FILE', pattern:'*.json', impersonationId:'imp' }], sqlSignals:[], busy:false, onChange() {}, onSqlSignalsChange() {}, onConnectionsChange() {},
+    sqlConnections:[{ id:'sql', name:'SQL', server:'server', database:'db', authentication:'SQL account', username:'user', timeout:30, hasSecret:false, requiresPassword:true }],
+    sftpServers:[{ id:'sftp', name:'SFTP', host:'files', port:22, username:'user', authentication:'Password', privateKeyFile:'', hasSecret:false, requiresPassword:true }],
+    fileImpersonations:[{ id:'imp', name:'Share user', username:'DOMAIN\\user', description:'Share', hasSecret:true }]
+  };
+  const render = () => {
+    index = 0;
+    buttons = [];
+    inputs = [];
+    return renderToStaticMarkup(React.createElement(component, props));
+  };
+  assert.match(render(), /File-based Impersonation/);
+  buttons.find(button => button.children.includes('Edit / Test')).props.onClick();
+  assert.match(render(), /Shared path to test/);
+  buttons.find(button => button.children.includes('Cancel')).props.onClick();
+  render();
+  buttons.filter(button => button.children.includes('Edit'))[0].props.onClick();
+  assert.match(render(), /Enter the password omitted from the portable export/);
+  buttons.find(button => button.children.includes('Cancel')).props.onClick();
+  render();
+  buttons.filter(button => button.children.includes('Edit'))[1].props.onClick();
+  assert.match(render(), /Enter the password or key passphrase omitted from the portable export/);
+  buttons.find(button => button.children.includes('Cancel')).props.onClick();
+  render();
+  buttons.find(button => button.children.includes('File-based signals')).props.onClick();
+  render();
+  buttons.find(button => button.children.includes('Edit')).props.onClick();
+  assert.match(render(), /Use file-based impersonation for all paths/);
+  assert.match(render(), /Share user/);
+  const toggle = () => inputs.find(input => input.props['aria-label'] === 'Use file-based impersonation for all paths');
+  assert.equal(toggle().props.checked, true);
+  toggle().props.onChange({ target:{ checked:false } });
+  assert.doesNotMatch(render(), /<option value="imp">Share user/);
+  assert.equal(toggle().props.checked, false);
+  toggle().props.onChange({ target:{ checked:true } });
+  assert.match(render(), /<option value="imp"/);
 });
 
 function componentControls(fetch, configuration = {
@@ -137,14 +215,13 @@ function componentControls(fetch, configuration = {
   return render;
 }
 
-test('Save sends timeout and network paths to the API before reporting success', async () => {
+test('Save sends network paths to the API before reporting success', async () => {
   const requests = [];
   const render = componentControls(async (url, options) => {
     requests.push({ url, options });
-    return { ok: true, json: async () => ({ success: true }) };
+    return { ok: true, json: async () => ({ success: true, portalAdmins: [] }) };
   });
   await render.ready();
-  render().nodes.find(node => node.type === 'input' && node.props.name === 'timeout').props.onChange({ target: { value: '15' } });
   const save = render().nodes.find(node => node.props?.className === 'save-button');
   const saving = save.props.onClick();
   assert.ok(!render().html.includes('Configuration saved'), 'Do not report success before the API responds');
@@ -153,10 +230,31 @@ test('Save sends timeout and network paths to the API before reporting success',
   assert.equal(requests[0].url, '/api/admin/configuration');
   assert.equal(requests[0].options.method, 'POST');
   const body = JSON.parse(requests[0].options.body);
-  assert.deepEqual(body.connection, { timeout: 15 });
   assert.equal(body.paths.length, 2);
   assert.equal(body.paths[0].name, 'Archive Share');
+  assert.deepEqual(body.portalAdmins, []);
   assert.ok(render().html.includes('Configuration saved'));
+});
+
+test('Portal Admin users are saved independently when other settings fail validation', async () => {
+  const requests=[];
+  const render=componentControls(async (url,options)=>{
+    requests.push({url,options});
+    if(url==='/api/admin/configuration')return {ok:false,json:async()=>({success:false,message:'Windows impersonation requires both a user and password.'})};
+    if(url==='/api/admin/portal-admins'){
+      const {portalAdmins}=JSON.parse(options.body);
+      return {ok:true,json:async()=>({success:true,portalAdmins})};
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  },{connection:{server:'SQL-TEST',database:'TestDB',timeout:30},paths:[],portalAdmins:[]});
+  await render.ready();
+  render().nodes.find(node=>node.props?.['aria-label']==='Active Directory account').props.onChange({target:{value:'DOMAIN\\Alice'}});
+  render().nodes.find(node=>node.props?.children==='+ Add user').props.onClick();
+  const save=render().nodes.find(node=>node.props?.className==='save-button');
+  await save.props.onClick();
+  assert.deepEqual(requests.map(request=>request.url),['/api/admin/configuration','/api/admin/portal-admins']);
+  assert.match(render().html,/Portal Admin users were saved/);
+  assert.match(render().html,/other configuration was not saved: Windows impersonation requires both a user and password/);
 });
 
 test('Failed save shows the API error and never claims configuration was saved', async () => {
@@ -177,11 +275,10 @@ test('Admin reloads saved configuration and Cancel restores persisted values', a
   };
   const render = componentControls(async () => { throw new Error('Unexpected request'); }, configuration);
   await render.ready();
-  assert.equal(render().nodes.find(node => node.type === 'input' && node.props.name === 'timeout').props.value, '12');
   assert.ok(render().html.includes('Production'));
-  render().nodes.find(node => node.type === 'input' && node.props.name === 'timeout').props.onChange({ target: { value: '50' } });
+  assert.doesNotMatch(render().html, /Flow check timeout/);
   await render().nodes.find(node => node.type === 'button' && node.props.children === 'Cancel').props.onClick();
-  assert.equal(render().nodes.find(node => node.type === 'input' && node.props.name === 'timeout').props.value, '12');
+  assert.ok(render().html.includes('Production'));
 });
 
 test('Configuration load errors are visible instead of silently displaying defaults', async () => {
