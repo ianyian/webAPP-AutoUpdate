@@ -6,6 +6,7 @@ import FlowResultTables from './ResultTables.jsx';
 import AppUpdate, { VersionBadge } from './AppUpdate.jsx';
 import FileBrowser from './FileBrowser.jsx';
 import { defaultFlowTypeId, defaultFlowTypes } from '../flow-types.mjs';
+import { sampleFlowQuery } from '../flow-sample-query.mjs';
 import { validateFileSignals, validateSqlSignals } from '../monitoring-settings.mjs';
 import Settings from './Settings.jsx';
 import { watchTheme } from './theme.js';
@@ -64,10 +65,10 @@ async function getConfiguration() {
   if(Array.isArray(configuration.flowChecks))configuration.flowChecks=configuration.flowChecks.map(check=>{
     if(!check)return check;
     const match=configuration.sqlConnections.find(connection=>connection.server===check.server&&connection.database===check.database);
-    return {...check,connectionId:check.connectionId||match?.id||'',enabled:check.enabled===undefined?true:check.enabled,checkFileExists:check.checkFileExists===undefined?false:check.checkFileExists,filePath:check.filePath===undefined?'':check.filePath};
+    return {...check,connectionId:check.connectionId||match?.id||'',enabled:check.enabled===undefined?true:check.enabled,checkFileExists:check.checkFileExists===undefined?false:check.checkFileExists,filePath:check.filePath===undefined?'':check.filePath,impersonationId:check.impersonationId===undefined?'':check.impersonationId};
   });
   if(!Array.isArray(configuration.flowChecks)||configuration.flowChecks.some(check=>!check||
-    ['name','connectionId','query','filePath'].some(field=>typeof check[field]!=='string')||typeof check.enabled!=='boolean'||typeof check.checkFileExists!=='boolean')){
+    ['name','connectionId','query','filePath','impersonationId'].some(field=>typeof check[field]!=='string')||typeof check.enabled!=='boolean'||typeof check.checkFileExists!=='boolean')){
     throw new Error('The API returned invalid flow checking settings.');
   }
   return configuration;
@@ -398,6 +399,12 @@ function Admin({adUser='' } = {}) {
     next.splice(to,0,check);
     updateFlowChecks(next);
   };
+  const generateSampleQuery=index=>{
+    const check=flowChecks[index];
+    const sample=sampleFlowQuery({checkFileExists:check.checkFileExists});
+    if(check.query.trim()&&check.query!==sample&&!window.confirm('Replace the current SQL Query with the sample query? The current query will be lost unless you cancel and copy it first.'))return;
+    updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,query:sample}:item));
+  };
   const updateFlowTypes=next=>{setFlowTypes(next);setSaved(false);setSaveMessage('')};
   const addPortalAdmin=()=>{
     const user=portalAdminDraft.trim();
@@ -503,7 +510,7 @@ function Admin({adUser='' } = {}) {
     const file=event.target.files?.[0];
     event.target.value='';
     if(!file)return;
-    if(!window.confirm('Replace all on-screen settings with this file? Nothing is saved until Save configuration.'))return;
+    if(!window.confirm('Replace on-screen settings with this file? This machine\'s saved connections (SQL Server, SFTP, file impersonation) and Portal Admin list are kept; flow checks and signals are linked to them by ID or name. Nothing is saved until Save configuration.'))return;
     setTransferState('importing');setSaveMessage('');setTransferMessage('');
     try{
       if(file.size>10*1024*1024)throw new Error('Configuration file exceeds the 10 MiB limit.');
@@ -517,7 +524,8 @@ function Admin({adUser='' } = {}) {
       if(!response.ok||result.success!==true)throw new Error(result.message||'Unable to import settings.');
       applyConfiguration(result.configuration);
       const missing=[...result.configuration.sqlConnections,...result.configuration.sftpServers,...(result.configuration.fileImpersonations||[])].filter(item=>item.requiresPassword).map(item=>item.name);
-      setTransferMessage(`Settings imported. ${missing.length?`Re-enter passwords or key passphrases in Monitoring Settings → Connections for: ${missing.join(', ')}. `:''}Review them, then Save configuration to apply, or Cancel to restore saved settings.`);
+      const added=Array.isArray(result.addedConnections)?result.addedConnections:[];
+      setTransferMessage(`Settings imported. This machine's connections and Portal Admin list were kept. ${added.length?`Added connections not found on this machine: ${added.join(', ')}. `:''}${missing.length?`Re-enter passwords or key passphrases in Monitoring Settings → Connections for: ${missing.join(', ')}. `:''}Review them, then Save configuration to apply, or Cancel to restore saved settings.`);
     }catch(error){setSaveMessage(error.message)}
     finally{setTransferState('')}
   };
@@ -549,7 +557,7 @@ function Admin({adUser='' } = {}) {
             </div>
             {adUser&&<div className="portal-current-user"><span>Detected account</span><strong>{adUser}</strong></div>}
             <div className="portal-admin-form">
-              <label>Active Directory account<input aria-label="Active Directory account" value={portalAdminDraft} disabled={busy} maxLength={200} onChange={event=>setPortalAdminDraft(event.target.value)} onKeyDown={event=>{if(event.key==='Enter'){event.preventDefault();addPortalAdmin()}}} placeholder="DOMAIN\\Username"/></label>
+              <label>Active Directory account<input aria-label="Active Directory account" value={portalAdminDraft} disabled={busy} maxLength={200} onChange={event=>setPortalAdminDraft(event.target.value)} onKeyDown={event=>{if(event.key==='Enter'){event.preventDefault();addPortalAdmin()}}} placeholder="DOMAIN\Username"/></label>
               <button type="button" className="add-button" disabled={busy||!portalAdminDraft.trim()} onClick={addPortalAdmin}>+ Add user</button>
             </div>
             {portalAdmins.length>0?<div className="portal-admin-table" role="table" aria-label="Allowed Portal Admin users">
@@ -569,7 +577,7 @@ function Admin({adUser='' } = {}) {
         </article>
         <article id="card-monitoring" tabIndex="-1" className="panel admin-panel">
           <div className="panel-heading"><div className="panel-title-icon"><Icon name="signal"/></div><div><h2>Monitoring Settings</h2><p>Configure SQL Server connections, file-based signals, SFTP servers and SQL Server signals</p></div>{toggleCard('monitoring','Monitoring Settings')}</div>
-          <div id="admin-monitoring" hidden={collapsed.monitoring}><MonitoringSettings signals={fileSignals} busy={busy} onChange={next=>{setFileSignals(next);setSaved(false);setSaveMessage('')}} sqlSignals={sqlSignals} onSqlSignalsChange={next=>{setSqlSignals(next);setSaved(false);setSaveMessage('')}} sqlConnections={sqlConnections} sftpServers={sftpServers} fileImpersonations={fileImpersonations} onConnectionsChange={next=>{if(next.sqlConnections)setSqlConnections(next.sqlConnections);if(next.sftpServers)setSftpServers(next.sftpServers);if(next.fileImpersonations)setFileImpersonations(next.fileImpersonations);setSaved(false);setSaveMessage('')}}/></div>
+          <div id="admin-monitoring" hidden={collapsed.monitoring}><MonitoringSettings signals={fileSignals} busy={busy} onChange={next=>{setFileSignals(next);setSaved(false);setSaveMessage('')}} sqlSignals={sqlSignals} onSqlSignalsChange={next=>{setSqlSignals(next);setSaved(false);setSaveMessage('')}} sqlConnections={sqlConnections} sftpServers={sftpServers} fileImpersonations={fileImpersonations} flowChecks={flowChecks} onConnectionsChange={next=>{if(next.sqlConnections)setSqlConnections(next.sqlConnections);if(next.sftpServers)setSftpServers(next.sftpServers);if(next.fileImpersonations)setFileImpersonations(next.fileImpersonations);setSaved(false);setSaveMessage('')}}/></div>
         </article>
         <article id="card-flows" tabIndex="-1" className="panel admin-panel flow-checking-panel">
           <div className="panel-heading"><div className="panel-title-icon"><Icon name="check"/></div><div><h2>Flow Checking</h2><p>Manage flow types and their query checks</p></div><button className="add-button" hidden={collapsed.flows} disabled={busy} onClick={addFlowType}>+ Add flow type</button>{toggleCard('flows','Flow Checking')}</div>
@@ -577,7 +585,7 @@ function Admin({adUser='' } = {}) {
           <p className="flow-note">SQL Server connections are managed in Monitoring Settings. Each flow check uses the selected connection's server, database, authentication and timeout.</p>
           {flowTypes.length===0&&<p className="flow-check-empty">No flow types configured.</p>}
           {flowTypes.map((type,typeIndex)=><section className="flow-type" key={type.id}>
-          <div className="flow-check-heading flow-type-heading"><h3>{type.name||'New flow type'}</h3><span className="flow-count">{flowChecks.filter(check=>(check.flowTypeId??defaultFlowTypeId)===type.id).length} checks</span><button className="add-button" disabled={busy} onClick={()=>{setCollapsedFlowTypes(current=>({...current,[type.id]:false}));updateFlowChecks([...flowChecks,{flowTypeId:type.id,name:'',connectionId:'',query:'',enabled:true,checkFileExists:false,filePath:''}])}}>+ Add flow check</button><button className="text-button" disabled={busy} onClick={()=>{
+          <div className="flow-check-heading flow-type-heading"><h3>{type.name||'New flow type'}</h3><span className="flow-count">{flowChecks.filter(check=>(check.flowTypeId??defaultFlowTypeId)===type.id).length} checks</span><button className="add-button" disabled={busy} onClick={()=>{setCollapsedFlowTypes(current=>({...current,[type.id]:false}));updateFlowChecks([...flowChecks,{flowTypeId:type.id,name:'',connectionId:'',query:'',enabled:true,checkFileExists:false,filePath:'',impersonationId:''}])}}>+ Add flow check</button><button className="text-button" disabled={busy} onClick={()=>{
             if(flowChecks.some(check=>(check.flowTypeId??defaultFlowTypeId)===type.id)){setSaveMessage('Remove the checks in this flow type before removing it.');return}
             updateFlowTypes(flowTypes.filter(item=>item.id!==type.id));
           }}>Remove flow type</button><button type="button" className="card-toggle" aria-label={`${collapsedFlowTypes[type.id]?'Expand':'Collapse'} flow type ${type.name||'New flow type'}`} aria-expanded={!collapsedFlowTypes[type.id]} aria-controls={`flow-type-${type.id}`} onClick={()=>setCollapsedFlowTypes(current=>({...current,[type.id]:!current[type.id]}))}><Icon name="chevron" size={18}/></button></div>
@@ -590,9 +598,14 @@ function Admin({adUser='' } = {}) {
               <label>Flow Checking Name<input aria-label={`Flow Checking Name ${index+1}`} maxLength={200} value={check.name} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,name:event.target.value}:item))}/></label>
               <label>SQL Server connection<select aria-label={`SQL Server connection ${index+1}`} value={check.connectionId||''} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,connectionId:event.target.value}:item))}><option value="">Select a SQL Server connection</option>{sqlConnections.map(connection=><option key={connection.id} value={connection.id}>{connection.name}</option>)}</select></label>
             </div>
+            <div className="flow-query-actions"><button type="button" className="add-button flow-sample-button" disabled={busy} aria-label={`Generate Sample SQL Query for flow check ${index+1}`} onClick={()=>generateSampleQuery(index)}>Generate Sample SQL Query</button><span>Inserts a commented example that explains the @sn parameter, how results are displayed, drill-down and things to take note of. It follows the "check file exists in path" setting below; save configuration to keep it.</span></div>
             <label className="flow-query-label">SQL Query<textarea spellCheck={false} aria-label={`SQL Query ${index+1}`} rows={6} value={check.query} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,query:event.target.value}:item))}/></label>
             <label className="flow-file-toggle"><input type="checkbox" checked={check.checkFileExists} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,checkFileExists:event.target.checked}:item))}/>check file exists in path</label>
             {check.checkFileExists&&<label className="flow-query-label">Network path<input aria-label={`File network path ${index+1}`} maxLength={200} value={check.filePath} disabled={busy} placeholder="\\server\share" onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,filePath:event.target.value}:item))}/></label>}
+            {check.checkFileExists&&<label className="flow-file-toggle"><input type="checkbox" aria-label={`Use file-based impersonation ${index+1}`} checked={Boolean(check.impersonationId)} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,impersonationId:event.target.checked?(fileImpersonations[0]?.id||'__select__'):''}:item))}/>use file-based impersonation to access the path</label>}
+            {check.checkFileExists&&!check.impersonationId&&<p className="flow-impersonation-hint">The network path is accessed with the API service account.</p>}
+            {check.checkFileExists&&check.impersonationId&&<label className="flow-query-label">File-based impersonation<select aria-label={`File-based impersonation ${index+1}`} value={check.impersonationId} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,impersonationId:event.target.value}:item))}><option value="__select__">Select a file-based impersonation</option>{fileImpersonations.map(account=><option key={account.id} value={account.id}>{account.name}</option>)}</select></label>}
+            {check.checkFileExists&&check.impersonationId&&fileImpersonations.length===0&&<p className="flow-impersonation-hint">No file-based impersonations configured. Add one in Monitoring Settings → Connections first.</p>}
           </div>)}
           </div>
           </section>)}

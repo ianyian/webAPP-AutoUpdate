@@ -7,6 +7,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { transformWithOxc } from 'vite';
 import { validateFileSignals, validateSqlSignals, monitoringGroups, monitoringDirections, monitoringFormats, monitoringRoles, monitoringFailures, monitoringColours, sqlAuthentications, sftpAuthentications, newFileSignal } from '../monitoring-settings.mjs';
 import { defaultFlowTypeId, defaultFlowTypes } from '../flow-types.mjs';
+import { sampleFlowQuery } from '../flow-sample-query.mjs';
 
 const source = (await readFile(new URL('./main.jsx', import.meta.url), 'utf8'))
   .replace(/^import .*;$/gm, '');
@@ -153,8 +154,10 @@ function componentControls(fetch, configuration = {
   let effectDependencies;
   let cleanup;
   const events = new Map();
+  const confirmations = [];
+  let confirmResult = true;
   const context = vm.createContext({
-    validateFileSignals, validateSqlSignals, defaultFlowTypeId, defaultFlowTypes, MonitoringSettings: () => null, AppUpdate: () => null, VersionBadge: () => null,
+    validateFileSignals, validateSqlSignals, defaultFlowTypeId, defaultFlowTypes, sampleFlowQuery, MonitoringSettings: () => null, AppUpdate: () => null, VersionBadge: () => null,
     React,
     AbortController,
     useState(initial) {
@@ -181,6 +184,7 @@ function componentControls(fetch, configuration = {
     setTimeout(callback) { callback(); },
     window: {
       location: { hash: '#/admin' },
+      confirm(message) { confirmations.push(message); return confirmResult; },
       addEventListener(name, callback) { events.set(name, callback); },
       removeEventListener(name) { events.delete(name); }
     },
@@ -212,8 +216,67 @@ function componentControls(fetch, configuration = {
   render.focus = async () => {
     await events.get('focus')?.();
   };
+  render.confirmations = confirmations;
+  render.setConfirmResult = value => { confirmResult = value; };
   return render;
 }
+
+test('File exists checks can choose a file-based impersonation from the configured connections', async () => {
+  const render = componentControls(async () => { throw new Error('No API call expected'); }, {
+    connection: { timeout: 30 }, paths: [], flowTypes: defaultFlowTypes(),
+    fileImpersonations: [{ id: 'imp-a', name: 'Share reader', username: 'DOMAIN\\reader', description: '', hasSecret: true }, { id: 'imp-b', name: 'Archive reader', username: 'DOMAIN\\archive', description: '', hasSecret: true }],
+    flowChecks: [
+      { flowTypeId: defaultFlowTypeId, name: 'Plain', connectionId: '', query: 'SELECT 1', enabled: true, checkFileExists: false, filePath: '' },
+      { flowTypeId: defaultFlowTypeId, name: 'File', connectionId: '', query: 'SELECT 1', enabled: true, checkFileExists: true, filePath: '\\\\fs\\drop' }
+    ]
+  });
+  await render.ready();
+  const find = label => render().nodes.find(node => node.props?.['aria-label'] === label);
+  assert.equal(find('Use file-based impersonation 1'), undefined, 'Only shown when "check file exists in path" is enabled');
+  assert.equal(find('Use file-based impersonation 2').props.checked, false);
+  assert.equal(find('File-based impersonation 2'), undefined);
+  assert.match(render().html, /accessed with the API service account/);
+  find('Use file-based impersonation 2').props.onChange({ target: { checked: true } });
+  assert.equal(find('Use file-based impersonation 2').props.checked, true);
+  assert.equal(find('File-based impersonation 2').props.value, 'imp-a');
+  assert.match(render().html, /<option value="imp-a"[^>]*>Share reader<\/option><option value="imp-b"[^>]*>Archive reader<\/option>/);
+  find('File-based impersonation 2').props.onChange({ target: { value: 'imp-b' } });
+  assert.equal(find('File-based impersonation 2').props.value, 'imp-b');
+  find('Use file-based impersonation 2').props.onChange({ target: { checked: false } });
+  assert.equal(find('File-based impersonation 2'), undefined);
+});
+
+test('Generate Sample SQL Query fills each flow check and confirms before replacing a query', async () => {
+  const render = componentControls(async () => { throw new Error('No API call expected'); }, {
+    connection: { timeout: 30 }, paths: [], flowTypes: defaultFlowTypes(),
+    flowChecks: [
+      { flowTypeId: defaultFlowTypeId, name: 'Empty', connectionId: '', query: '', enabled: true, checkFileExists: false, filePath: '' },
+      { flowTypeId: defaultFlowTypeId, name: 'Existing', connectionId: '', query: 'SELECT 1 AS Keep', enabled: true, checkFileExists: false, filePath: '' },
+      { flowTypeId: defaultFlowTypeId, name: 'File', connectionId: '', query: '', enabled: true, checkFileExists: true, filePath: '\\\\server\\share' }
+    ]
+  });
+  await render.ready();
+  const textarea = (nodes, number) => nodes.find(node => node.props?.['aria-label'] === `SQL Query ${number}`);
+  const generate = number => render().nodes.find(node => node.props?.['aria-label'] === `Generate Sample SQL Query for flow check ${number}`);
+  assert.ok(generate(1), 'Each flow check has a Generate Sample SQL Query button');
+  assert.match(render().html, />Generate Sample SQL Query</);
+
+  generate(1).props.onClick();
+  assert.equal(render.confirmations.length, 0, 'An empty query is filled without asking');
+  assert.equal(textarea(render().nodes, 1).props.value, sampleFlowQuery());
+
+  render.setConfirmResult(false);
+  generate(2).props.onClick();
+  assert.equal(render.confirmations.length, 1, 'Replacing an existing query asks first');
+  assert.equal(textarea(render().nodes, 2).props.value, 'SELECT 1 AS Keep');
+  render.setConfirmResult(true);
+  generate(2).props.onClick();
+  assert.equal(textarea(render().nodes, 2).props.value, sampleFlowQuery());
+
+  generate(3).props.onClick();
+  assert.equal(textarea(render().nodes, 3).props.value, sampleFlowQuery({ checkFileExists: true }));
+  assert.doesNotMatch(render().html, /Configuration saved/);
+});
 
 test('Save sends network paths to the API before reporting success', async () => {
   const requests = [];

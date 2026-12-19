@@ -916,6 +916,12 @@ html[data-theme=dark] .flow-checking-panel .flow-check-entry>.flow-check-heading
     background: #1d242a;
     border-bottom: 1px solid #353940
 }
+html[data-theme=dark] .flow-checking-panel .flow-query-label select {
+    border: 1px solid #3b4047;
+    border-radius: 7px;
+    background: #161b22;
+    color: #a7b1c0
+}
 html[data-theme=dark] .flow-check-name {
     color: #97a0b1
 }

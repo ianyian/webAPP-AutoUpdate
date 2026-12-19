@@ -11,6 +11,7 @@ import { isAllowedPortalAdmin, isHostAddress, localAdminBoundary } from './local
 import { newFileSignal, newSqlSignal, validateConnectionSettings } from './monitoring-settings.mjs';
 import { defaultFlowTypes } from './flow-types.mjs';
 import { sqlSignalSample } from './sql-signal-sample.mjs';
+import { sampleFlowQuery } from './flow-sample-query.mjs';
 
 test('File signal settings persist, validate ranges and survive legacy configuration saves', async t => {
   const directory=await mkdtemp(join(tmpdir(),'signal-monitoring-settings-'));
@@ -446,6 +447,52 @@ test('Configuration export and staged import round-trip all sections without wri
   }
 });
 
+test('Import keeps local connections and Portal Admin users, re-links references and adds unknown connections', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'signal-config-keep-local-'));
+  t.after(() => rm(directory, { recursive:true, force:true }));
+  const file = join(directory, 'configuration.json');
+  const api = await serveConfiguration(t, file);
+  const transfer = (action, body) => fetch(`http://127.0.0.1:${api.server.address().port}/api/admin/configuration${action ? `/${action}` : ''}`, {
+    method:'POST', headers:{ 'Content-Type':'application/json', 'X-IIS-User':'DOMAIN\\Me' }, body:JSON.stringify(body)
+  });
+  const sql = (id, name, server) => ({ id, name, server, database:'DB', timeout:30, authentication:'Windows (service account)', username:'' });
+  const flow = (name, connectionId) => ({ name, connectionId, query:'SELECT 1 AS Found WHERE @sn IS NOT NULL', enabled:true, checkFileExists:false, filePath:'' });
+  const local = {
+    connection:{ timeout:30 }, paths:[], fileSignals:[], sqlSignals:[], fileImpersonations:[], portalAdmins:['DOMAIN\\Me'],
+    flowChecks:[flow('Local flow', 'local-prod')],
+    sqlConnections:[sql('local-prod', 'Production DB', 'LOCALSQL'), sql('shared-id', 'Local reporting', 'LOCALREPORT')],
+    sftpServers:[{ id:'local-sftp', name:'Local SFTP', host:'local-files', port:22, username:'reader', authentication:'Private key file', privateKeyFile:'C:\\keys\\local' }]
+  };
+  assert.equal((await api.save(local)).status, 200);
+  const original = await readFile(file, 'utf8');
+  const exported = { format:'signal-central-configuration', version:1, configuration:{
+    connection:{ timeout:60 }, paths:[], fileSignals:[], fileImpersonations:[], portalAdmins:['OTHER\\Admin'],
+    flowChecks:[flow('By name', 'remote-prod'), flow('By id', 'shared-id'), flow('New connection', 'remote-new')],
+    sqlSignals:[{ ...newSqlSignal(), code:'SIG', connectionId:'remote-prod', query:"SELECT 'OK' AS Status, NULL AS ErrorMessage" }],
+    sqlConnections:[sql('remote-prod', ' production db ', 'REMOTESQL'), sql('shared-id', 'Remote reporting', 'REMOTEREPORT'), sql('remote-new', 'Archive', 'ARCHIVESQL')],
+    sftpServers:[{ id:'remote-sftp', name:'local sftp', host:'remote-files', port:22, username:'other', authentication:'Private key file', privateKeyFile:'C:\\keys\\remote' }]
+  } };
+  const response = await transfer('import', exported);
+  assert.equal(response.status, 200);
+  const result = await response.json();
+  const staged = result.configuration;
+  assert.deepEqual(result.addedConnections, ['Archive']);
+  assert.deepEqual(staged.sqlConnections.map(item => [item.id, item.name, item.server]), [
+    ['local-prod', 'Production DB', 'LOCALSQL'], ['shared-id', 'Local reporting', 'LOCALREPORT'], ['remote-new', 'Archive', 'ARCHIVESQL']
+  ]);
+  assert.deepEqual(staged.sftpServers.map(item => [item.id, item.host]), [['local-sftp', 'local-files']]);
+  assert.deepEqual(staged.flowChecks.map(check => check.connectionId), ['local-prod', 'shared-id', 'remote-new']);
+  assert.equal(staged.sqlSignals[0].connectionId, 'local-prod');
+  assert.deepEqual(staged.portalAdmins, ['DOMAIN\\Me']);
+  assert.deepEqual(staged.connection, { timeout:60 });
+  assert.equal(await readFile(file, 'utf8'), original, 'Import must not write until Save configuration');
+  assert.equal((await transfer('', staged)).status, 200);
+  const stored = JSON.parse(await readFile(file, 'utf8'));
+  assert.deepEqual(stored.portalAdmins, ['DOMAIN\\Me']);
+  assert.deepEqual(stored.sqlConnections.map(item => item.server), ['LOCALSQL', 'LOCALREPORT', 'ARCHIVESQL']);
+  assert.deepEqual(stored.flowChecks.map(check => check.name), ['By name', 'By id', 'New connection']);
+});
+
 test('Configuration transfer preserves DPAPI credentials and rejects undecryptable imports', async t => {
   if (process.platform !== 'win32') return t.skip('Windows DPAPI is required.');
   const directory = await mkdtemp(join(tmpdir(), 'signal-config-secret-transfer-'));
@@ -469,12 +516,22 @@ test('Configuration transfer preserves DPAPI credentials and rejects undecryptab
   assert.ok(exported.configuration.sqlConnections[0].protectedSecret);
   assert.ok(exported.configuration.sftpServers[0].protectedSecret);
   assert.equal('protectedSecret' in publicConfig.sqlConnections[0], false);
+  const matched = structuredClone(exported);
+  matched.configuration.sqlConnections[0].protectedSecret = 'not-a-dpapi-secret';
+  const before = JSON.parse(await readFile(file, 'utf8'));
+  const matchedResponse = await transfer('import', matched);
+  assert.equal(matchedResponse.status, 200, 'A connection that exists on this machine is kept, so its imported credential is ignored');
+  const keptStaged = (await matchedResponse.json()).configuration;
+  assert.equal(keptStaged.sqlConnections[0].hasSecret, true);
+  assert.equal('protectedSecret' in keptStaged.sqlConnections[0], false);
+  assert.equal((await api.save(keptStaged)).status, 200);
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).sqlConnections[0]._secret, before.sqlConnections[0]._secret);
+  assert.equal((await api.save({ ...config, sqlConnections:[], sftpServers:[] })).status, 200);
   const invalid = structuredClone(exported);
   invalid.configuration.sqlConnections[0].protectedSecret = 'not-a-dpapi-secret';
   const bad = await transfer('import', invalid);
   assert.equal(bad.status, 400);
   assert.match((await bad.json()).message, /same Windows account and machine/);
-  assert.equal((await api.save({ ...config, sqlConnections:[], sftpServers:[] })).status, 200);
   const stagedResponse = await transfer('import', exported);
   assert.equal(stagedResponse.status, 200);
   const staged = (await stagedResponse.json()).configuration;
@@ -506,7 +563,7 @@ test('Portable configuration transfer requires credentials to be re-entered on t
     ]
   };
   assert.equal((await source.save(config)).status, 200);
-  assert.equal((await destination.save({ ...config, sqlConnections:[{ ...config.sqlConnections[0], password:'destination-password' }] })).status, 200);
+  assert.equal((await destination.save({ ...config, sqlConnections:[], sftpServers:[] })).status, 200);
   const transfer = (api, action, body) => fetch(`http://127.0.0.1:${api.server.address().port}/api/admin/configuration/${action}`, {
     method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify(body)
   });
@@ -541,6 +598,14 @@ test('Portable configuration transfer requires credentials to be re-entered on t
   assert.ok(stored.sftpServers[0]._secret);
   assert.equal('requiresPassword' in stored.sqlConnections[0], false);
   assert.equal('requiresPassword' in stored.sftpServers[0], false);
+  const again = await transfer(destination, 'import', exported);
+  assert.equal(again.status, 200);
+  const keptStaged = (await again.json()).configuration;
+  assert.ok([...keptStaged.sqlConnections, ...keptStaged.sftpServers].every(item => !item.requiresPassword), 'Connections already on this machine keep their saved passwords');
+  assert.equal((await destination.save(keptStaged)).status, 200);
+  const kept = JSON.parse(await readFile(destinationFile, 'utf8'));
+  assert.deepEqual(kept.sqlConnections.map(item => item._secret), stored.sqlConnections.map(item => item._secret));
+  assert.deepEqual(kept.sftpServers.map(item => item._secret), stored.sftpServers.map(item => item._secret));
   const invalid = structuredClone(exported);
   invalid.configuration.sqlConnections[0].protectedSecret = 'not-a-dpapi-secret';
   assert.equal((await transfer(destination, 'import', invalid)).status, 400);
@@ -594,6 +659,21 @@ test('Flow query table identification handles SQL names, comments and literals',
     ['SELECT * FROM OPENJSON(@sn)', null],
     ['SELECT * FROM #temp', '#temp']
   ]) assert.equal(firstFlowQueryTable(query), expected, query);
+});
+
+test('Flow sample queries bind @sn, ignore their comments and follow the file check mode', () => {
+  for (const checkFileExists of [false, true]) {
+    const sample = sampleFlowQuery({ checkFileExists });
+    const code = sample.slice(sample.indexOf('*/') + 2);
+    assert.equal(firstFlowQueryTable(sample), 'dbo.ffSerialNumber');
+    assert.match(code, /WHERE sn\.Value = @sn;/);
+    assert.doesNotMatch(code, /DECLARE\s+@sn/i);
+    assert.doesNotMatch(code, /'[^'\r\n]*@sn/);
+  }
+  assert.match(sampleFlowQuery(), /Result set 2/);
+  assert.match(sampleFlowQuery(), /double-click opens ffUnit/);
+  assert.match(sampleFlowQuery({ checkFileExists: true }), /FIRST COLUMN of the FIRST ROW/);
+  assert.match(sampleFlowQuery({ checkFileExists: true }), /\\\\server\\share\\ABC123\.xml/);
 });
 
 test('Flow execution uses saved queries and bound serial numbers with independent results', async t => {
@@ -730,6 +810,47 @@ test('Flow file checks search the configured path for the first returned column 
   assert.match(results.Escape.error,/not a plain file name/);
   assert.match(results.BadPath.error,/Unable to access network path/);
   for(const name of ['Blank','Escape','BadPath'])assert.equal(results[name].hasRecords,null);
+});
+
+test('Flow file checks can use a file-based impersonation to access the network path', async t => {
+  if (process.platform !== 'win32') return t.skip('Windows DPAPI is required.');
+  const directory=await mkdtemp(join(tmpdir(),'signal-flow-impersonation-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const calls=[];
+  const api=await serveConfiguration(t,join(directory,'configuration.json'),{
+    platform:'win32',
+    sqlOperation:async settings=>JSON.stringify({hasRecords:true,firstValue:{Found:'SN-1.xml',Missing:'SN-2.xml',Denied:'denied.xml'}[settings.server]}),
+    fileOperation:async (credentials,operation,path,options)=>{
+      calls.push({credentials,operation,path,options});
+      if(options?.name==='denied.xml')throw new Error('Access denied');
+      return {found:options?.name==='SN-1.xml'};
+    }
+  });
+  const share='\\\\fs\\drop';
+  const check=(name,extra={})=>({name,server:name,database:'DB',query:'SELECT FileName FROM Units WHERE SN = @sn',checkFileExists:true,filePath:share,impersonationId:'imp',...extra});
+  const base={connection:{timeout:30},paths:[],fileSignals:[],sqlSignals:[],sqlConnections:[],sftpServers:[],
+    fileImpersonations:[{id:'imp',name:'Share reader',username:'DOMAIN\\reader',description:'',password:'share-password'}]};
+  for(const impersonationId of ['missing','__select__']){
+    const rejected=await api.save({...base,flowChecks:[check('Found',{impersonationId})]});
+    assert.equal(rejected.status,400);
+    assert.match((await rejected.json()).message,/Select an existing file-based impersonation for flow check "Found"/);
+  }
+  assert.equal((await api.save({...base,flowChecks:[check('Found'),check('Missing'),check('Denied'),check('Plain',{checkFileExists:false,filePath:''})]})).status,200);
+  const saved=await (await api.get()).json();
+  assert.deepEqual(saved.flowChecks.map(item=>item.impersonationId),['imp','imp','imp',undefined],'The impersonation is kept only for file checks');
+  const response=await fetch(`http://127.0.0.1:${api.server.address().port}/api/flow-checking`,{
+    method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({serialNumber:'SN-1'})
+  });
+  const results=Object.fromEntries((await response.json()).results.map(result=>[result.name,result]));
+  assert.deepEqual(results.Found,{name:'Found',hasRecords:true,error:null,filePath:join(share,'SN-1.xml')});
+  assert.deepEqual(results.Missing,{name:'Missing',hasRecords:false,error:null,source:join(share,'SN-2.xml')});
+  assert.match(results.Denied.error,/Access denied/);
+  assert.equal(results.Denied.hasRecords,null);
+  assert.equal(calls.length,3);
+  assert.ok(calls.every(call=>call.operation==='exists'&&call.path===share&&
+    call.credentials.username==='DOMAIN\\reader'&&call.credentials.password==='share-password'));
+  const used=await api.save({...base,fileImpersonations:[],flowChecks:[check('Found')]});
+  assert.equal(used.status,400,'An impersonation used by a flow check cannot be removed');
 });
 
 test('Empty flow results report the query table or configured file path', async t => {

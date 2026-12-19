@@ -119,6 +119,60 @@ export function substituteSqlSignalPlaceholders(query, frequency, overdue, hours
     .replaceAll('{LastUTCTimeStamp}', new Date(now - hours * 3600000).toISOString());
 }
 
+// Import keeps this machine's saved connections and Portal Admin list. Imported references are
+// re-pointed to the local connection with the same id, or else the same name; imported
+// connections with no local match are added.
+function keepLocalConnections(imported, local) {
+  const kept = new Set();
+  const added = [];
+  const merge = (importedItems, localItems) => {
+    const locals = (Array.isArray(localItems) ? localItems : []).map(({ _secret, ...item }) => {
+      const copy = { ...item, hasSecret: Boolean(_secret), ...(_secret ? { protectedSecret: _secret } : {}) };
+      kept.add(copy);
+      return copy;
+    });
+    const nameOf = item => typeof item?.name === 'string' ? item.name.trim().toLowerCase() : '';
+    const items = [...locals];
+    const ids = new Map();
+    for (const item of importedItems) {
+      const match = locals.find(localItem => localItem.id === item?.id) ||
+        (nameOf(item) && locals.find(localItem => nameOf(localItem) === nameOf(item)));
+      if (match) {
+        ids.set(item.id, match.id);
+        continue;
+      }
+      items.push(item);
+      if (nameOf(item)) added.push(item.name.trim());
+    }
+    return { items, ids };
+  };
+  const sql = merge(imported.sqlConnections, local.sqlConnections);
+  const sftp = merge(imported.sftpServers, local.sftpServers);
+  const files = merge(imported.fileImpersonations, local.fileImpersonations);
+  const remap = (ids, value) => typeof value === 'string' && ids.has(value) ? ids.get(value) : value;
+  const { portalAdmins: _importedPortalAdmins, ...configuration } = imported;
+  return {
+    kept,
+    added,
+    configuration: {
+      ...configuration,
+      sqlConnections: sql.items,
+      sftpServers: sftp.items,
+      fileImpersonations: files.items,
+      flowChecks: configuration.flowChecks.map(check => {
+        if (!check?.connectionId && !check?.impersonationId) return check;
+        return {
+          ...check,
+          ...(check.connectionId ? { connectionId: remap(sql.ids, check.connectionId) } : {}),
+          ...(check.impersonationId ? { impersonationId: remap(files.ids, check.impersonationId) } : {})
+        };
+      }),
+      sqlSignals: configuration.sqlSignals.map(signal => signal?.connectionId ? { ...signal, connectionId: remap(sql.ids, signal.connectionId) } : signal),
+      fileSignals: configuration.fileSignals.map(signal => signal?.impersonationId ? { ...signal, impersonationId: remap(files.ids, signal.impersonationId) } : signal)
+    }
+  };
+}
+
 function migrateSqlSignal(signal) {
   if (!signal || typeof signal !== 'object' || signal.query !== undefined || typeof signal.procedure !== 'string') return signal;
   const { procedure, ...rest } = signal;
@@ -174,16 +228,17 @@ function drilldownTable(column) {
   return tables.length ? tables : null;
 }
 
-async function flowFileExists(folder, fileName) {
+async function flowFileExists(folder, fileName, impersonatedExists = null) {
   if (typeof folder !== 'string' || !folder.trim()) throw new Error('The file check network path is not configured.');
   if (typeof fileName !== 'string' || !fileName.trim()) throw new Error('The query did not return a file name in the first column.');
   const name = fileName.trim();
   if (/[\\/:]/.test(name) || name === '.' || name === '..') throw new Error(`The returned file name "${name}" is not a plain file name.`);
+  const filePath = join(folder.trim(), name);
+  if (impersonatedExists) return { found: await impersonatedExists(folder.trim(), name), filePath };
   const directory = await stat(folder.trim()).catch(error => {
     throw new Error(`Unable to access network path "${folder.trim()}": ${error.message}`);
   });
   if (!directory.isDirectory()) throw new Error(`Network path "${folder.trim()}" is not a folder.`);
-  const filePath = join(folder.trim(), name);
   try {
     return { found: (await stat(filePath)).isFile(), filePath };
   } catch (error) {
@@ -235,7 +290,7 @@ function runSqlOperation(connection, operation, parameters = {}) {
   }));
 }
 
-function runImpersonatedFileOperation(credentials, operation, path) {
+function runImpersonatedFileOperation(credentials, operation, path, options = {}) {
   return new Promise((resolveOperation, rejectOperation) => {
     const child = execFile('powershell.exe', [
       '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
@@ -246,7 +301,7 @@ function runImpersonatedFileOperation(credentials, operation, path) {
       catch (parseError) { rejectOperation(new Error(`Invalid file helper response: ${parseError.message}`)); }
     });
     child.stdin.on('error', rejectOperation);
-    child.stdin.end(JSON.stringify({ ...credentials, operation, path }));
+    child.stdin.end(JSON.stringify({ ...credentials, operation, path, ...options }));
   });
 }
 
@@ -395,7 +450,7 @@ app.post('/api/flow-checking', async (req, res) => {
     return res.status(400).json({ message: 'Enter a Serial Number.' });
   }
   try {
-    const { flowChecks, flowTypes, sqlConnections = [], connection } = await readConfiguration();
+    const { flowChecks, flowTypes, sqlConnections = [], fileImpersonations = [], connection } = await readConfiguration();
     if (!Array.isArray(flowChecks)) throw new Error('Saved flow checks are invalid.');
     const typeError = validateFlowTypes(flowTypes, flowChecks);
     if (typeError) throw new Error(typeError);
@@ -446,7 +501,19 @@ app.post('/api/flow-checking', async (req, res) => {
         if (!result.hasRecords) {
           return { name, hasRecords: false, error: null, source: check.filePath };
         }
-        const file = await monitoringFileAccess(() => flowFileExists(check.filePath, result.firstValue));
+        let impersonatedExists = null;
+        if (check.impersonationId) {
+          const account = fileImpersonations.find(item => item.id === check.impersonationId);
+          if (!account) throw new Error('The selected file-based impersonation no longer exists.');
+          if (!account._secret) throw new Error(`The file-based impersonation "${account.name}" has no saved password.`);
+          const credentials = { username:account.username, password:await unprotectSecret(account._secret, platform) };
+          impersonatedExists = async (folder, fileName) => {
+            const response = await fileOperation(credentials, 'exists', folder, { name:fileName });
+            if (typeof response?.found !== 'boolean') throw new Error('Invalid file check response.');
+            return response.found;
+          };
+        }
+        const file = await monitoringFileAccess(() => flowFileExists(check.filePath, result.firstValue, impersonatedExists));
         return { name, hasRecords: file.found, error: null, ...(file.found ? { filePath: file.filePath } : { source: file.filePath }) };
       } catch (error) {
         console.error(`Flow check "${name}" failed:`, error.message);
@@ -833,6 +900,7 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
   const exporting = req.path.endsWith('/export');
   const portable = exporting && req.body?.portable === true;
   const portableImport = importing && req.body?.credentialsOmitted === true;
+  let importMerge = null;
   if (importing) {
     if (req.body?.format !== 'signal-central-configuration' || req.body?.version !== 1 ||
         !req.body.configuration || typeof req.body.configuration !== 'object') {
@@ -849,6 +917,17 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
       item.hasSecret !== false || 'password' in item || 'protectedSecret' in item || '_secret' in item)) {
       return res.status(400).json({ success:false, message:'Invalid portable configuration credentials.' });
     }
+    if (['flowChecks','sqlSignals','fileSignals','sqlConnections','sftpServers','fileImpersonations'].some(key => req.body[key].some(item => !item || typeof item !== 'object'))) {
+      return res.status(400).json({ success:false, message:'The import contains invalid configuration entries.' });
+    }
+    let localConfiguration;
+    try { localConfiguration = await readConfiguration(); }
+    catch (error) {
+      console.error('Failed to load configuration before importing:', error.message);
+      return res.status(500).json({ success:false, message:'Unable to load saved configuration before importing.' });
+    }
+    importMerge = keepLocalConnections(req.body, localConfiguration);
+    req.body = importMerge.configuration;
   }
   const { connection, paths, flowChecks = [] } = req.body || {};
   if (req.body?.portalAdmins !== undefined && (!Array.isArray(req.body.portalAdmins) || req.body.portalAdmins.some(user => typeof user !== 'string' || !user.trim() || user.trim().length > 200))) {
@@ -877,7 +956,8 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
     typeof check.query !== 'string' || !check.query.trim() ||
     (check.enabled !== undefined && typeof check.enabled !== 'boolean') ||
     (check.checkFileExists !== undefined && typeof check.checkFileExists !== 'boolean') ||
-    (check.checkFileExists === true && (typeof check.filePath !== 'string' || !check.filePath.trim() || check.filePath.trim().length > 200)))) {
+    (check.checkFileExists === true && (typeof check.filePath !== 'string' || !check.filePath.trim() || check.filePath.trim().length > 200)) ||
+    (check.impersonationId !== undefined && (typeof check.impersonationId !== 'string' || check.impersonationId.length > 100)))) {
     return res.status(400).json({ success: false, message: 'Each flow check requires a name, an existing SQL Server connection, a SQL query, and a boolean Enable setting. When file checking is enabled, enter a network path of up to 200 characters.' });
   }
   let savedConfiguration;
@@ -902,8 +982,13 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
     : !(typeof check.server === 'string' && check.server.trim() && typeof check.database === 'string' && check.database.trim()))) {
     return res.status(400).json({ success:false, message:'Each flow check must select an existing SQL Server connection.' });
   }
+  const flowWithoutImpersonation = flowChecks.find(check => check.checkFileExists === true && check.impersonationId &&
+    !fileImpersonations.some(item => item.id === check.impersonationId));
+  if (flowWithoutImpersonation) {
+    return res.status(400).json({ success:false, message:`Select an existing file-based impersonation for flow check "${flowWithoutImpersonation.name.trim()}".` });
+  }
   const validationSqlConnections = portableImport
-    ? sqlConnections.map(item => ({ ...item, hasSecret:item.requiresPassword }))
+    ? sqlConnections.map(item => importMerge.kept.has(item) ? item : { ...item, hasSecret:item.requiresPassword })
     : sqlConnections;
   const settingsError = validateConnectionSettings(validationSqlConnections, sftpServers);
   if (settingsError) return res.status(400).json({ success: false, message: settingsError });
@@ -923,7 +1008,7 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
     if (!portableImport && item.requiresPassword && !item.password) {
       return res.status(400).json({ success:false, message:`Enter the password or key passphrase for imported connection "${item.name}".` });
     }
-    if (item.protectedSecret !== undefined) {
+    if (item.protectedSecret !== undefined && !importMerge?.kept.has(item)) {
       if (typeof item.protectedSecret !== 'string' || !item.protectedSecret || item.protectedSecret.length > 20000) {
         return res.status(400).json({ success:false, message:'Invalid encrypted connection credential.' });
       }
@@ -977,7 +1062,8 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
       query: check.query,
       enabled: check.enabled === undefined ? true : check.enabled,
       checkFileExists: check.checkFileExists === true,
-      filePath: check.checkFileExists === true ? check.filePath.trim() : ''
+      filePath: check.checkFileExists === true ? check.filePath.trim() : '',
+      ...(check.checkFileExists === true && check.impersonationId ? { impersonationId:check.impersonationId } : {})
     })),
     fileSignals: fileSignals.map(signal => ({
       code:signal.code.trim(), description:signal.description.trim(), group:signal.group, direction:signal.direction,
@@ -1006,6 +1092,7 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
   };
   if (importing || exporting) {
     const transferConnections = (stored, original) => stored.map(({ _secret, ...item }, index) => {
+      if (importMerge?.kept.has(original[index])) return { ...item, hasSecret:Boolean(_secret) };
       if (portable || portableImport) return { ...item, hasSecret:false, requiresPassword:portable ? Boolean(_secret) : original[index].requiresPassword };
       return { ...item, hasSecret:Boolean(_secret), ...(_secret ? { protectedSecret:_secret } : {}) };
     });
@@ -1016,7 +1103,7 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
       sftpServers:transferConnections(storedSftpServers, sftpServers),
       fileImpersonations:transferConnections(storedFileImpersonations, fileImpersonations)
     };
-    if (importing) return res.json({ success:true, configuration:transferable });
+    if (importing) return res.json({ success:true, configuration:transferable, addedConnections:importMerge.added });
     res.set('Content-Disposition', 'attachment; filename="signal-central-configuration.json"');
     return res.json({ format:'signal-central-configuration', version:1, ...(portable ? { credentialsOmitted:true } : {}), configuration:transferable });
   }

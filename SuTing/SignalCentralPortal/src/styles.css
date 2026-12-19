@@ -207,6 +207,11 @@ label.theme-option:has(input:checked){border-color:#5d85c9;box-shadow:0 0 0 2px 
 .flow-checking-panel .flow-check-entry>.flow-check-heading{margin:0;padding:8px 12px;background:#f8fafc;border-bottom:1px solid #edf0f4;font-size:13px}
 .flow-checking-panel .flow-check-entry>.form-grid{padding:14px 14px 0;grid-template-columns:repeat(3,minmax(0,1fr))}
 .flow-checking-panel .flow-check-entry>.flow-query-label,.flow-checking-panel .flow-check-entry>.flow-file-toggle{margin:14px 14px 0}
+.flow-checking-panel .flow-check-entry>.flow-query-actions{display:flex;align-items:center;gap:12px;margin:14px 14px 0}
+.flow-checking-panel .flow-check-entry>.flow-impersonation-hint{margin:6px 14px 0;font-size:12px;opacity:.75}
+.flow-checking-panel .flow-query-label select{height:38px;border:1px solid #dde3ea;border-radius:7px;padding:0 10px;background:#fff;color:#59677a;font-size:13px;text-transform:none;letter-spacing:0}
+.flow-query-actions .flow-sample-button{flex:none}
+.flow-query-actions span{font-size:12px;opacity:.75}
 .flow-checking-panel .flow-check-entry>:last-child{margin-bottom:14px}
 .flow-check-name{font-weight:500;color:#748096}
 .flow-checking-panel .flow-query-label{text-transform:uppercase;letter-spacing:.04em}

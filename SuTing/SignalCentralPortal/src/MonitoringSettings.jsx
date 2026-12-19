@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import SqlSignalSettings from './SqlSignalSettings.jsx';
 import { monitoringGroups, monitoringDirections, monitoringFormats, monitoringRoles, monitoringFailures, monitoringColours, sqlAuthentications, sftpAuthentications, newFileSignal, validateFileSignals } from '../monitoring-settings.mjs';
 
-export default function MonitoringSettings({signals, onChange, sqlSignals, onSqlSignalsChange, busy, sqlConnections, sftpServers, fileImpersonations = [], onConnectionsChange}) {
+export default function MonitoringSettings({signals, onChange, sqlSignals, onSqlSignalsChange, busy, sqlConnections, sftpServers, fileImpersonations = [], flowChecks = [], onConnectionsChange}) {
   const [tab,setTab]=useState('Connections');
   const [editing,setEditing]=useState(null);
   const [error,setError]=useState('');
@@ -58,6 +58,8 @@ export default function MonitoringSettings({signals, onChange, sqlSignals, onSql
   const deleteFile=()=>{
     const account=fileImpersonations[fileEditing.index];
     if(signals.some(signal=>signal.impersonationId===account.id)){setConnectionError(`Cannot delete "${account.name}": it is used by a file-based signal.`);return}
+    const flowCheck=flowChecks.find(check=>check.checkFileExists&&check.impersonationId===account.id);
+    if(flowCheck){setConnectionError(`Cannot delete "${account.name}": it is used by flow check "${flowCheck.name||'New flow check'}".`);return}
     if(window.confirm(`Delete file impersonation "${account.name}"?`)){
       onConnectionsChange({fileImpersonations:fileImpersonations.filter((_,index)=>index!==fileEditing.index)});
       setFileEditing(null);setConnectionError('');
