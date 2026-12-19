@@ -75,7 +75,8 @@ For a different machine, install a release with portable import support on both
 machines. On the source, click **Export for another machine**, then transfer the
 JSON file to the destination and use **Import settings**. Portable exports omit
 SQL, Windows and file impersonation passwords, SFTP passwords and key passphrases. In **Monitoring
-Settings → Connections**, re-enter each credential identified after import before
+Settings → Connections**, re-enter each credential identified after import (only
+connections added because they do not exist on the destination) before
 clicking **Save configuration**. Passwords are protected using the destination
 service account when saved. A regular backup containing DPAPI credentials cannot
 be converted on the destination; create a portable export on the source instead.
@@ -87,7 +88,14 @@ service identity when no impersonation credentials are configured. Both export
 types can contain sensitive configuration, so transfer and store them securely.
 
 **Import settings** selects an exported JSON file and, after confirmation and
-validation, replaces all on-screen settings. It does not merge or save them.
+validation, replaces the on-screen settings. It does not save them. This
+machine's saved **SQL Server connections, SFTP servers, file impersonations and
+Portal Admin list are kept** with their saved passwords; the file's versions of
+them are ignored. Imported flow checks, SQL signals and file signals are linked
+to the local connection with the same ID, or otherwise the same name
+(case-insensitive). An imported connection with no local match is added as a new
+connection; enter its password if the import message lists it. Unsaved on-screen
+connection edits are replaced by the saved ones.
 Review the imported settings and click **Save configuration** to persist, or
 **Cancel** to restore the saved configuration. Invalid files or credentials that
 cannot be decrypted are rejected without changing settings.
@@ -284,7 +292,13 @@ Checking reads the first column of the first returned record as a file name and
 looks for that file directly inside the configured path (no subfolders). Found
 is green, not found (or no records returned) is white, and an empty/invalid file
 name or inaccessible path is red with the error message. File access uses the
-API service account.
+API service account unless **use file-based impersonation to access the path**
+is ticked. That checkbox appears with the network path; ticking it shows a
+**File-based impersonation** list taken from **Monitoring Settings → Connections →
+File-based Impersonation**, and the file check then runs as the selected Windows
+account. Save requires an existing impersonation to be selected, and an
+impersonation used by a flow check cannot be deleted. The selection is saved only
+while **check file exists in path** is ticked.
 
 **Save configuration** persists flow checks with the other settings; **Cancel**
 restores saved entries. Existing configurations start with no flow checks.
@@ -341,6 +355,15 @@ only the required SELECT permissions; configured SQL executes with that account'
 permissions. SQL-only query results are sent to the browser running the search;
 avoid returning sensitive columns that users should not see. The SQL operation
 has a 64 MiB output limit; exceeding it reports an error for that check.
+
+Each flow check has a **Generate Sample SQL Query** button above SQL Query. It
+fills the query with a commented T-SQL example (example `ff…` table names to
+replace) that explains the `@sn` parameter, card status, how result sets and
+values are displayed, drill-down column naming, and things to take note of. The
+sample follows the **check file exists in path** setting: with it ticked, the
+sample returns a single file name in the first column. Replacing a non-empty
+query asks for confirmation first; the sample is kept only after **Save
+configuration**.
 
 ## Folder monitoring
 

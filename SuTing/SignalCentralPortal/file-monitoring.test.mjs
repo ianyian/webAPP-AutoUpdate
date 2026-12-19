@@ -189,6 +189,7 @@ test('File impersonation credentials apply to monitoring, content search and fil
   const portable = await (await post('/api/admin/configuration/export', { ...visible, portable:true })).json();
   assert.equal(portable.configuration.fileImpersonations[0].requiresPassword, true);
   assert.doesNotMatch(JSON.stringify(portable), /private-password|protectedSecret/);
+  assert.equal((await post('/api/admin/configuration', { ...visible, fileSignals:[], fileImpersonations:[] })).status, 200);
   const imported = await post('/api/admin/configuration/import', portable);
   assert.equal(imported.status, 200);
   const staged = (await imported.json()).configuration;
