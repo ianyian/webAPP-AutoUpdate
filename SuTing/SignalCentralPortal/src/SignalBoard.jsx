@@ -33,7 +33,7 @@ function RefreshButton({ signal, view }) {
   </>;
 }
 
-// One signal. Healthy tiles stay quiet (white with a green lamp); a problem colours the whole tile.
+// One signal. Healthy tiles stay quiet (white with a green bar); a problem colours the whole tile.
 function Tile({ signal, view, showSource, showGroup }) {
   const result = view.result(signal), status = view.status(signal), problem = isProblem(status);
   const reasons = view.reasons(signal);
@@ -41,9 +41,9 @@ function Tile({ signal, view, showSource, showGroup }) {
   const { rows, note } = problem || !result ? { rows:[], note:"" } : metrics(signal, result, view.hours, view.now);
   return <article className={`monitoring-tile ${statusClass(status)}${problem ? ' solid' : ''}${view.isNew(signal) ? ' is-new' : ''}${view.refreshing(signal) ? ' refreshing' : ''}`}>
     <button className="signal-tile-main" onClick={() => view.open(signal)} aria-label={`${openLabel(signal)}, ${view.isNew(signal) ? 'new, ' : ''}${status}`}>
-      <span className={`tile-lamp ${statusClass(status)}`}><BoardIcon name={status}/><span className="visually-hidden">{status}</span></span>
+      <span className={`tile-lamp ${statusClass(status)}`}><span className="tile-type">{typeLabel(signal)}</span></span>
       <span className="tile-body">
-        <span className="tile-heading"><strong title={signal.code}>{signal.code}</strong><span>{view.isNew(signal) && <em className="new-badge">New</em>}{typeLabel(signal)}</span></span>
+        <span className="tile-heading"><strong title={signal.code}>{signal.code}</strong>{view.isNew(signal) && <span><em className="new-badge">New</em></span>}</span>
         <span className="tile-description">{signal.description}{showGroup ? `, ${signal.group}` : ''}</span>
         {showSource && source(signal) && <span className="tile-connection">{source(signal)}</span>}
         <span className="tile-values">
@@ -66,9 +66,9 @@ function ProblemCard({ signal, view, showSource }) {
   const age = silence(signal, result, reasons[0], view.now);
   return <article className={`monitoring-tile problem-card solid ${statusClass(status)}${view.isNew(signal) ? ' is-new' : ''}${view.refreshing(signal) ? ' refreshing' : ''}`}>
     <button className="signal-tile-main" onClick={() => view.open(signal)} aria-label={`${openLabel(signal)}, ${view.isNew(signal) ? 'new, ' : ''}${status}`}>
-      <span className={`tile-lamp ${statusClass(status)}`}><BoardIcon name={status}/></span>
+      <span className={`tile-lamp ${statusClass(status)}`}><span className="tile-type">{typeLabel(signal)}</span></span>
       <span className="tile-body">
-        <span className="tile-heading"><strong title={signal.code}>{signal.code}</strong><span>{view.isNew(signal) && <em className="new-badge">New</em>}{status}, {typeLabel(signal)}</span></span>
+        <span className="tile-heading"><strong title={signal.code}>{signal.code}</strong><span>{view.isNew(signal) && <em className="new-badge">New</em>}{status}</span></span>
         <span className="tile-description">{[signal.description, showSource && source(signal)].filter(Boolean).join('. ')}</span>
         <span className="problem-facts">
           <span className="tile-reason" title={reasons.join(' ')}>{headline(reasons[0]) || status}</span>

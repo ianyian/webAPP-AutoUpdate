@@ -96,6 +96,55 @@ test('Monitoring says so when every signal is OK', async ({ page }) => {
   await expect(page.locator('.problem-card')).toHaveCount(0);
 });
 
+test('Tile bars show the signal type at the bottom without status icons', async ({ page }) => {
+  const signals = [
+    ['A', 'sql', 'Inbound', 'OK'], ['B', 'sql', 'Outbound', 'Failed'],
+    ['C', 'file', 'Inbound', 'OK'], ['D', 'file', 'Outbound', 'Overdue'],
+    ['E', 'sftp', 'Inbound', 'Unknown'], ['F', 'sftp', 'Outbound', 'OK']
+  ];
+  await page.addInitScript(() => { Element.prototype.requestFullscreen = () => Promise.resolve(); });
+  await page.route('**/api/monitoring', route => route.fulfill({ json: signals.map(([code, type, direction], index) => ({
+    code, type, direction, group: 'ERP', description: `${code} interface`, tileOrder: index, autoRefresh: 0
+  })) }));
+  const reply = route => {
+    const code = decodeURIComponent(new URL(route.request().url()).pathname.split('/').pop());
+    const status = signals.find(signal => signal[0] === code)[3];
+    return route.fulfill({ json: { status, count: 0, checkedAt: minutesAgo(1), reasons: [], paths: [], resultSets: [] } });
+  };
+  await page.route('**/api/monitoring/*?hours=*', reply);
+  await page.route('**/api/monitoring-sql/*?hours=*', reply);
+  await page.route('**/api/monitoring-sftp/*?hours=*', reply);
+  await page.setViewportSize({ width: 1600, height: 900 });
+  await page.goto(`${url}/#/monitoring`);
+  await expect(page.locator('.signals-monitoring h1')).toHaveText('3 signals need attention');
+
+  const checkTiles = async () => {
+    const tiles = page.locator('.monitoring-tile');
+    await expect(tiles).toHaveCount(6);
+    for (const [code, type, direction, status] of signals) {
+      const tile = tiles.filter({ has: page.locator('.tile-heading strong', { hasText: code }) });
+      const bar = tile.locator('.tile-lamp');
+      await expect(bar.locator('svg')).toHaveCount(0);
+      await expect(bar.locator('.tile-type')).toHaveText(`${type === 'file' ? 'File' : type.toUpperCase()} ${direction === 'Inbound' ? 'in' : 'out'}`);
+      await expect(tile.locator('.signal-tile-main')).toHaveAttribute('aria-label', new RegExp(`${status}$`));
+      expect(await bar.evaluate(element => {
+        const label = element.querySelector('.tile-type');
+        const barBox = element.getBoundingClientRect(), labelBox = label.getBoundingClientRect();
+        return label.scrollWidth <= label.clientWidth && labelBox.left >= barBox.left && labelBox.right <= barBox.right &&
+          labelBox.bottom <= barBox.bottom && barBox.bottom - labelBox.bottom < parseFloat(getComputedStyle(element).fontSize);
+      })).toBe(true);
+    }
+  };
+  await checkTiles();
+  for (const layout of ['category', 'compact']) {
+    await page.getByLabel('Dashboard layout').selectOption(layout);
+    await checkTiles();
+  }
+  await page.getByRole('button', { name: 'TV mode' }).click();
+  await page.getByLabel('TV design').selectOption('category', { force: true });
+  await checkTiles();
+});
+
 // 100 signals, 25 of them failed.
 async function mockHundred(page, { autoRefresh = 0, failed = index => index < 25 } = {}) {
   const list = Array.from({ length: 100 }, (_, index) => ({ code: `SIG${String(index).padStart(3, '0')}`, group: ['ERP', 'Customer', 'Internal'][index % 3], type: 'sql',
