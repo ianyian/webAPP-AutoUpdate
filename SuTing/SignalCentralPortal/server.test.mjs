@@ -159,6 +159,37 @@ test('Generated SQL sample is saved and substituted for monitoring', async t => 
   assert.doesNotMatch(executed, /\{(?:ExpectedFrequencyInMin|OverdueWhenNothingInMin|LastUTCTimeStamp)\}/);
 });
 
+test('Run Query executes an unsaved SQL signal query and reports the tile status', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'signal-sql-run-'));
+  t.after(() => rm(directory, { recursive:true, force:true }));
+  const calls = [];
+  let resultSets = [{ columns:['Status','ErrorMessage'], rows:[['Failed','Late']] }, { columns:['ID'], rows:[['1']] }];
+  const api = await serveConfiguration(t, join(directory, 'configuration.json'), { platform:'win32',
+    sqlOperation:async (connection, operation, parameters) => { calls.push({ connection, operation, parameters }); return JSON.stringify({ resultSets }); } });
+  const url = `http://127.0.0.1:${api.server.address().port}/api/admin/run-sql-signal-query`;
+  const run = body => fetch(url, { method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify(body) });
+  const connection = { id:'new', name:'New', server:'SQL', database:'DB', timeout:30, authentication:'Windows (service account)', username:'' };
+
+  const response = await run({ connection, query:'SELECT {ExpectedFrequencyInMin}, {OverdueWhenNothingInMin}', frequency:15, overdue:60 });
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.equal(body.status, 'Failed');
+  assert.equal(body.errorMessage, 'Late');
+  assert.deepEqual(body.resultSets, resultSets);
+  assert.deepEqual(calls[0].connection, { server:'SQL', database:'DB', timeout:30 });
+  assert.equal(calls[0].operation, 'monitoring-query');
+  assert.equal(calls[0].parameters.query, 'SELECT 15, 60');
+
+  resultSets = [{ columns:['ID'], rows:[['1']] }];
+  const unchecked = await (await run({ connection, query:'SELECT 1', frequency:0, overdue:0 })).json();
+  assert.match(unchecked.warning, /Status/);
+  assert.deepEqual(unchecked.resultSets, resultSets);
+
+  assert.equal((await run({ connection, query:'  ', frequency:0, overdue:0 })).status, 400);
+  assert.equal((await run({ connection:{ ...connection, authentication:'SQL account', username:'sa' }, query:'SELECT 1', frequency:0, overdue:0 })).status, 400);
+  assert.equal(calls.length, 2);
+});
+
 test('SQL monitoring runs the configured query and reports its status independently of file signals', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'signal-sql-monitoring-'));
   t.after(() => rm(directory, { recursive:true, force:true }));
@@ -1242,6 +1273,8 @@ test('Portal Admin allowlist blocks other and spoofed identities', async t => {
   assert.equal(blocked.status, 403);
   const allowed = await fetch(`${base}/api/admin/runtime-user`, { headers: { 'X-IIS-User': 'DOMAIN\\Alice' } });
   assert.equal(allowed.status, 200);
+  const runQuery = await fetch(`${base}/api/admin/run-sql-signal-query`, { method:'POST', headers: { 'X-IIS-User': 'DOMAIN\\Bob', 'Content-Type':'application/json' }, body:'{}' });
+  assert.equal(runQuery.status, 403);
 });
 
   async function serveConfiguration(t, configurationFile, options = {}) {

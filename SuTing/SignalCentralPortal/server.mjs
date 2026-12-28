@@ -627,32 +627,74 @@ app.post('/api/admin/test-connection', async (req, res) => {
   }
 });
 
-app.post('/api/admin/test-sql-connection', async (req, res) => {
-  const { id, server, database, timeout = 30, authentication, username = '' } = req.body || {};
-  let { password = '' } = req.body || {};
+// Resolves a staged (possibly unsaved) SQL connection from the admin page. A blank password
+// falls back to the saved encrypted one. Returns { status, message } when the request is unusable.
+async function stagedSqlConnection(body) {
+  const { id, server, database, timeout = 30, authentication, username = '', password = '', requiresPassword } = body || {};
   const validationError = validateConnection({ server, database, timeout });
-  if (validationError) return res.status(400).json({ success: false, message: validationError });
+  if (validationError) return { status: 400, message: validationError };
   if (!['Windows (service account)', 'SQL account'].includes(authentication) ||
       typeof username !== 'string' || typeof password !== 'string' ||
-      (authentication !== 'Windows (service account)' && authentication !== 'SQL account') ||
       (authentication === 'SQL account' && !username.trim())) {
-    return res.status(400).json({ success: false, message: 'Provide a valid authentication method and its required credentials.' });
+    return { status: 400, message: 'Provide a valid authentication method and its required credentials.' };
   }
-  if (platform !== 'win32') {
-    return res.status(501).json({ success: false, message: 'SQL Server connection tests require the API to run on Windows.' });
+  if (platform !== 'win32') return { status: 501, message: 'SQL Server connections require the API to run on Windows.' };
+  let secret = password;
+  if ((authentication === 'SQL account' || (authentication === 'Windows (service account)' && username.trim())) && !secret) {
+    if (requiresPassword) return { status: 400, message: 'Enter the imported SQL or Windows password for this connection.' };
+    const saved = await readConfiguration();
+    const item = (saved.sqlConnections || []).find(connection => connection.id === id);
+    if (!item?._secret) return { status: 400, message: 'Enter the SQL or Windows authentication password for this connection.' };
+    secret = await unprotectSecret(item._secret, platform);
   }
+  return { connection: { server, database, timeout }, credentials: { authentication, username, password: secret } };
+}
+
+// The first result table must contain one Status and one ErrorMessage column; returns null otherwise.
+function sqlSignalStatus(resultSets) {
+  const first = resultSets[0];
+  const statusColumns = first ? first.columns.flatMap((column, index) => column.toLowerCase() === 'status' ? [index] : []) : [];
+  const messageColumns = first ? first.columns.flatMap((column, index) => column.toLowerCase() === 'errormessage' ? [index] : []) : [];
+  const status = first?.rows[0]?.[statusColumns[0]];
+  if (statusColumns.length !== 1 || messageColumns.length !== 1 ||
+      typeof status !== 'string' || !['OK', 'Failed', 'Overdue', 'Unknown'].includes(status.trim())) return null;
+  return { status: status.trim(), errorMessage: first.rows[0][messageColumns[0]] };
+}
+
+app.post('/api/admin/test-sql-connection', async (req, res) => {
   try {
-    if ((authentication === 'SQL account' || (authentication === 'Windows (service account)' && username.trim())) && !password) {
-      if (req.body?.requiresPassword) return res.status(400).json({ success: false, message: 'Enter the imported SQL or Windows password to test this connection.' });
-      const saved = await readConfiguration();
-      const item = saved.sqlConnections.find(connection => connection.id === id);
-      if (!item?._secret) return res.status(400).json({ success: false, message: 'Enter the SQL or Windows authentication password to test this connection.' });
-      password = await unprotectSecret(item._secret, platform);
-    }
-    await sqlOperation({ server, database, timeout }, 'test', { authentication, username, password });
+    const staged = await stagedSqlConnection(req.body);
+    if (staged.message) return res.status(staged.status).json({ success: false, message: staged.message });
+    await sqlOperation(staged.connection, 'test', staged.credentials);
     res.json({ success: true, message: 'Connection successful.' });
   } catch (error) {
     console.error('SQL Server connection test failed:', error.message);
+    res.status(502).json({ success: false, message: error.message });
+  }
+});
+
+app.post('/api/admin/run-sql-signal-query', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const { connection, query, frequency, overdue } = req.body || {};
+  if (typeof query !== 'string' || !query.trim() || query.length > 1000000) {
+    return res.status(400).json({ success: false, message: 'Enter a SQL query to run.' });
+  }
+  if (![frequency, overdue].every(value => Number.isInteger(value) && value >= 0)) {
+    return res.status(400).json({ success: false, message: 'Expected frequency and overdue minutes must be whole numbers of zero or more.' });
+  }
+  try {
+    const staged = await stagedSqlConnection(connection);
+    if (staged.message) return res.status(staged.status).json({ success: false, message: staged.message });
+    const output = await sqlOperation(staged.connection, 'monitoring-query', {
+      ...staged.credentials, query: substituteSqlSignalPlaceholders(query, frequency, overdue)
+    });
+    const result = JSON.parse(output);
+    if (!validResultTables(result?.resultSets)) throw new Error('The query returned invalid result tables.');
+    const status = sqlSignalStatus(result.resultSets);
+    res.json({ success: true, ...(status || { warning: 'The first result table must contain a row with one valid Status (OK, Failed, Overdue or Unknown) and one ErrorMessage column.' }),
+      resultSets: result.resultSets, checkedAt: new Date().toISOString() });
+  } catch (error) {
+    console.error('SQL Server signal query test failed:', error.message);
     res.status(502).json({ success: false, message: error.message });
   }
 });
@@ -834,17 +876,12 @@ app.get('/api/monitoring-sql/:code', async (req, res) => {
     });
     const result = JSON.parse(output);
     if (!validResultTables(result?.resultSets)) throw new Error('The query returned invalid result tables.');
-    const first = result.resultSets[0];
-    const statusColumns = first ? first.columns.flatMap((column, index) => column.toLowerCase() === 'status' ? [index] : []) : [];
-    const messageColumns = first ? first.columns.flatMap((column, index) => column.toLowerCase() === 'errormessage' ? [index] : []) : [];
-    const status = first?.rows[0]?.[statusColumns[0]];
-    const errorMessage = first?.rows[0]?.[messageColumns[0]];
-    if (statusColumns.length !== 1 || messageColumns.length !== 1 ||
-        typeof status !== 'string' || !['OK', 'Failed', 'Overdue', 'Unknown'].includes(status.trim())) {
+    const status = sqlSignalStatus(result.resultSets);
+    if (!status) {
       return res.status(502).json({ message: 'The first result table must contain a row with one valid Status and one ErrorMessage column.',
         resultSets: result.resultSets, checkedAt: new Date().toISOString() });
     }
-    res.json({ status: status.trim(), errorMessage, resultSets: result.resultSets, checkedAt: new Date().toISOString() });
+    res.json({ ...status, resultSets: result.resultSets, checkedAt: new Date().toISOString() });
   } catch (error) {
     console.error('SQL Server monitoring failed:', error.message);
     res.status(502).json({ message: 'Unable to load SQL Server signal. Check the connection and SQL query result.' });

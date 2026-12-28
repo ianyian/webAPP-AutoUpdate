@@ -47,7 +47,7 @@ export function createLocalAdminBoundary(configurationFile) {
       res.end(JSON.stringify({ canAdmin, adUser: identity || null }));
       return;
     }
-    if ((path === '/api/admin/runtime-user' || path === '/api/admin/portal-admins' || path.startsWith('/api/admin/files/') || path === '/api/admin/test-connection' || path === '/api/admin/test-file-impersonation' ||
+    if ((path === '/api/admin/runtime-user' || path === '/api/admin/portal-admins' || path.startsWith('/api/admin/files/') || path === '/api/admin/test-connection' || path === '/api/admin/run-sql-signal-query' || path === '/api/admin/test-file-impersonation' ||
         (path.startsWith('/api/admin/app-update') && req.method !== 'GET') ||
         ((path === '/api/admin/configuration' || path.startsWith('/api/admin/configuration/')) && req.method !== 'GET')) && !canAdmin) {
       res.writeHead(403, { 'Content-Type': 'application/json' });

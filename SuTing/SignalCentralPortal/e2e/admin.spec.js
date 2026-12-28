@@ -624,6 +624,21 @@ test('SQL Server signal settings stage, validate, persist and link to connection
     page.once('dialog', confirmation => confirmation.accept());
     await dialog.getByRole('button', { name:'Generate Sample Script' }).click();
     await expect(dialog.getByLabel('SQL Query')).toHaveValue(sample);
+    let runRequest;
+    await page.route('**/api/admin/run-sql-signal-query', route => {
+      runRequest = route.request().postDataJSON();
+      return route.fulfill({ json:{ success:true, status:'OK', errorMessage:null, checkedAt:new Date().toISOString(),
+        resultSets:[{ columns:['Status','ErrorMessage'], rows:[['OK',null]] }, { columns:['EventName'], rows:[['Example event']] }] } });
+    });
+    await dialog.getByRole('button', { name:'Run Query' }).click();
+    const results = page.getByRole('dialog', { name:'Run Query - Results' });
+    await expect(results.getByText('Tile status: OK')).toBeVisible();
+    await expect(results.getByRole('region', { name:'SQL query result set 2' })).toContainText('Example event');
+    expect(runRequest.query).toBe(sample);
+    expect(runRequest.connection.id).toBe('erp');
+    await results.getByRole('button', { name:'Close' }).click();
+    await expect(results).toHaveCount(0);
+    await expect(dialog).toBeVisible();
     const query = sample;
     await expect(dialog.getByRole('button', { name:'Test procedure' })).toHaveCount(0);
     await dialog.getByLabel('Tile auto-refresh (minutes)').fill('61');

@@ -148,7 +148,13 @@ and are preserved, but are no longer editable. The connection is referenced by i
 stable ID, so renaming it preserves the association. Remove or reassign all
 signals using a connection before deleting it. Existing stored procedure
 settings are converted to `EXEC` queries on read and persisted on the next save.
-There is no query test button in the editor.
+**Run Query** (beside **Generate Sample Script**) immediately executes the
+editor's current, unsaved query against the selected connection (including
+unsaved connection edits) and shows every result table in a popup, together with
+the tile status that the first table would produce or a warning if it lacks a
+valid `Status`/`ErrorMessage` row. Placeholders use the editor's timing values
+and the last 24 hours for `{LastUTCTimeStamp}`. The query really runs, so any
+side effects happen. It requires Portal Admin access.
 **Generate Sample Script** fills the SQL Query with a self-contained, read-only
 SQL Server example showing the placeholders, required status result, and a
 second result table. It confirms before replacing a non-empty query. The example
