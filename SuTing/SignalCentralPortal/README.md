@@ -75,7 +75,8 @@ For a different machine, install a release with portable import support on both
 machines. On the source, click **Export for another machine**, then transfer the
 JSON file to the destination and use **Import settings**. Portable exports omit
 SQL, Windows and file impersonation passwords, SFTP passwords and key passphrases. In **Monitoring
-Settings → Connections**, re-enter each credential identified after import before
+Settings → Connections**, re-enter each credential identified after import (only
+connections added because they do not exist on the destination) before
 clicking **Save configuration**. Passwords are protected using the destination
 service account when saved. A regular backup containing DPAPI credentials cannot
 be converted on the destination; create a portable export on the source instead.
@@ -87,7 +88,14 @@ service identity when no impersonation credentials are configured. Both export
 types can contain sensitive configuration, so transfer and store them securely.
 
 **Import settings** selects an exported JSON file and, after confirmation and
-validation, replaces all on-screen settings. It does not merge or save them.
+validation, replaces the on-screen settings. It does not save them. This
+machine's saved **SQL Server connections, SFTP servers, file impersonations and
+Portal Admin list are kept** with their saved passwords; the file's versions of
+them are ignored. Imported flow checks, SQL signals and file signals are linked
+to the local connection with the same ID, or otherwise the same name
+(case-insensitive). An imported connection with no local match is added as a new
+connection; enter its password if the import message lists it. Unsaved on-screen
+connection edits are replaced by the saved ones.
 Review the imported settings and click **Save configuration** to persist, or
 **Cancel** to restore the saved configuration. Invalid files or credentials that
 cannot be decrypted are rejected without changing settings.
@@ -140,7 +148,19 @@ and are preserved, but are no longer editable. The connection is referenced by i
 stable ID, so renaming it preserves the association. Remove or reassign all
 signals using a connection before deleting it. Existing stored procedure
 settings are converted to `EXEC` queries on read and persisted on the next save.
-There is no query test button in the editor.
+The SQL signal editor's **Save** and **Run Query** check direct SQL statements for writes to
+physical tables; writes to table variables and temporary tables are allowed.
+Existing queries remain usable until edited, but the editor requires a query
+to pass this check before saving it. The check cannot inspect stored procedures
+or dynamic SQL, and is not a security boundary: use SQL Server permissions to
+restrict physical-table writes.
+**Run Query** (beside **Generate Sample Script**) immediately executes the
+editor's current, unsaved query against the selected connection (including
+unsaved connection edits) and shows every result table in a popup, together with
+the tile status that the first table would produce or a warning if it lacks a
+valid `Status`/`ErrorMessage` row. Placeholders use the editor's timing values
+and the last 24 hours for `{LastUTCTimeStamp}`. The query really runs, so any
+side effects happen. It requires Portal Admin access.
 **Generate Sample Script** fills the SQL Query with a self-contained, read-only
 SQL Server example showing the placeholders, required status result, and a
 second result table. It confirms before replacing a non-empty query. The example
@@ -158,12 +178,25 @@ API service identity unchanged so saved credentials remain decryptable. The
 SFTP **Test** action checks host
 reachability only; it does not authenticate or verify the SSH host key.
 
-The SFTP signals and Display tabs remain placeholders.
+The **SFTP signals** tab manages signals with the same settings, paths, roles and
+monitoring rules as file-based signals. Instead of the file-based impersonation
+checkbox, each SFTP signal selects one of the SFTP servers from the **Connections**
+tab, and all of its paths are read from that server (for example `/outbound/wip`).
+The server is referenced by its stable ID, so renaming it keeps the association; an
+SFTP server used by an SFTP signal cannot be deleted. Each check opens one SSH session
+(at most four at once), authenticates with the saved password or private key file
+and passphrase, and closes it afterwards. SFTP reports no creation time, so arrival
+and WIP times use each file's modified time. The SSH host key is accepted without
+pinning.
+
+The Display tab remains a placeholder.
 
 ## Monitoring dashboard
 
 **Monitoring** opens by default and is also available in the workspace sidebar. Enabled
-file-based and SQL Server signals appear grouped and ordered by their saved settings. Tiles
+file-based, SFTP and SQL Server signals appear grouped and ordered by their saved settings. SFTP
+tiles are marked **SFTP** and show the server name; opening one browses and searches its files
+like a file-based signal. Tiles
 load when the page opens, refresh individually, or refresh automatically at
 their configured interval; zero disables automatic refresh. Refresh all also
 reloads the saved signal configuration. The time selector filters the WIP file
@@ -235,6 +268,7 @@ status and its failure messages follow the selected **Failed when** rule: a
 matching file in an Error path, a file older than the maximum WIP time, a parse
 error, or any of these. Expected frequency is stored but does not independently
 change the status; the separate overdue interval controls Overdue status.
+WIP and overdue messages include their configured thresholds in minutes.
 JSON, XML, CSV and HTML are checked for syntax; TXT
 has no syntax validation. HTML is checked as a complete HTML document. Zero
 disables each timing rule. If no file arrived within the overdue interval, the
@@ -284,7 +318,13 @@ Checking reads the first column of the first returned record as a file name and
 looks for that file directly inside the configured path (no subfolders). Found
 is green, not found (or no records returned) is white, and an empty/invalid file
 name or inaccessible path is red with the error message. File access uses the
-API service account.
+API service account unless **use file-based impersonation to access the path**
+is ticked. That checkbox appears with the network path; ticking it shows a
+**File-based impersonation** list taken from **Monitoring Settings → Connections →
+File-based Impersonation**, and the file check then runs as the selected Windows
+account. Save requires an existing impersonation to be selected, and an
+impersonation used by a flow check cannot be deleted. The selection is saved only
+while **check file exists in path** is ticked.
 
 **Save configuration** persists flow checks with the other settings; **Cancel**
 restores saved entries. Existing configurations start with no flow checks.
@@ -341,6 +381,15 @@ only the required SELECT permissions; configured SQL executes with that account'
 permissions. SQL-only query results are sent to the browser running the search;
 avoid returning sensitive columns that users should not see. The SQL operation
 has a 64 MiB output limit; exceeding it reports an error for that check.
+
+Each flow check has a **Generate Sample SQL Query** button above SQL Query. It
+fills the query with a commented T-SQL example (example `ff…` table names to
+replace) that explains the `@sn` parameter, card status, how result sets and
+values are displayed, drill-down column naming, and things to take note of. The
+sample follows the **check file exists in path** setting: with it ticked, the
+sample returns a single file name in the first column. Replacing a non-empty
+query asks for confirmation first; the sample is kept only after **Save
+configuration**.
 
 ## Folder monitoring
 

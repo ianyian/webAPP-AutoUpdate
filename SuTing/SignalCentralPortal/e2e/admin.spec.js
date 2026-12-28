@@ -8,7 +8,7 @@ import { createServer } from 'vite';
 import react from '@vitejs/plugin-react';
 import { createApp } from '../server.mjs';
 import { localAdminPlugin } from '../local-access.mjs';
-import { newFileSignal } from '../monitoring-settings.mjs';
+import { newFileSignal, newSqlSignal } from '../monitoring-settings.mjs';
 import { defaultFlowTypes, defaultFlowTypeId } from '../flow-types.mjs';
 
 let directory;
@@ -512,7 +512,7 @@ test('Monitoring settings add, edit, save, cancel and delete file signals', asyn
   await expandAdminCards(page, 'Monitoring Settings');
   const card=page.locator('.admin-panel').filter({has:page.getByRole('heading',{name:'Monitoring Settings'})});
   await expect(card).toBeVisible();
-  for (const tab of ['SFTP signals','Display']) {
+  for (const tab of ['Display']) {
     await card.getByRole('tab',{name:tab,exact:true}).click();
     await expect(card.getByText(`${tab} settings are not available yet.`)).toBeVisible();
   }
@@ -592,6 +592,46 @@ test('Monitoring settings add, edit, save, cancel and delete file signals', asyn
   await expect(card.getByText('No file-based signals configured.')).toBeVisible();
 });
 
+test('SQL signal editor blocks physical writes but allows temporary table writes', async ({ page }) => {
+  const connection = { id:'erp', name:'ERP', server:'sql', database:'db', timeout:30, authentication:'Windows (service account)', username:'' };
+  const signal = { ...newSqlSignal(), code:'TEST', connectionId:'erp', query:'SELECT 1' };
+  const runRequests = [];
+  await page.route('**/api/admin/run-sql-signal-query', route => {
+    runRequests.push(route.request().postDataJSON());
+    return route.fulfill({ json:{ success:true, status:'OK', errorMessage:null, checkedAt:new Date().toISOString(),
+      resultSets:[{ columns:['Status','ErrorMessage'], rows:[['OK',null]] }] } });
+  });
+  await writeFile(configurationFile, JSON.stringify({ connection:{ timeout:30 }, paths:[], flowChecks:[], sqlConnections:[connection], sqlSignals:[signal] }));
+  await page.goto(`${url}/#/admin`);
+  await expandAdminCards(page, 'Monitoring Settings');
+  const card = page.locator('.admin-panel').filter({ has:page.getByRole('heading', { name:'Monitoring Settings' }) });
+  await card.getByRole('tab', { name:'SQL Server signals' }).click();
+  await card.getByRole('button', { name:'Edit' }).click();
+  const dialog = page.getByRole('dialog', { name:'Edit SQL Server Signal' });
+  for (const query of ['INSERT INTO dbo.Orders VALUES (1)', 'UPDATE dbo.Orders SET id = 1', 'DELETE FROM dbo.Orders']) {
+    await dialog.getByLabel('SQL Query').fill(query);
+    await dialog.getByRole('button', { name:'Save', exact:true }).click();
+    await expect(dialog.getByRole('alert')).toContainText('must not change physical tables');
+    await dialog.getByRole('button', { name:'Run Query' }).click();
+    const results = page.getByRole('dialog', { name:'Run Query - Results' });
+    await expect(results.getByRole('alert')).toContainText('must not change physical tables');
+    await results.getByRole('button', { name:'Close' }).click();
+  }
+  expect(runRequests).toHaveLength(0);
+  const allowed = 'INSERT INTO @items VALUES (1); UPDATE #items SET id = 2; DELETE FROM #items;';
+  await dialog.getByLabel('SQL Query').fill(allowed);
+  await dialog.getByRole('button', { name:'Run Query' }).click();
+  const results = page.getByRole('dialog', { name:'Run Query - Results' });
+  await expect(results.getByText('Tile status: OK')).toBeVisible();
+  expect(runRequests).toHaveLength(1);
+  expect(runRequests[0].query).toBe(allowed);
+  await results.getByRole('button', { name:'Close' }).click();
+  await dialog.getByRole('button', { name:'Save', exact:true }).click();
+  await expect(dialog).toHaveCount(0);
+  await card.getByRole('button', { name:'Edit' }).click();
+  await expect(page.getByRole('dialog', { name:'Edit SQL Server Signal' }).getByLabel('SQL Query')).toHaveValue(allowed);
+});
+
 test('SQL Server signal settings stage, validate, persist and link to connections', async ({ page }) => {
   let original;
   try { original = await readFile(configurationFile); }
@@ -624,6 +664,21 @@ test('SQL Server signal settings stage, validate, persist and link to connection
     page.once('dialog', confirmation => confirmation.accept());
     await dialog.getByRole('button', { name:'Generate Sample Script' }).click();
     await expect(dialog.getByLabel('SQL Query')).toHaveValue(sample);
+    let runRequest;
+    await page.route('**/api/admin/run-sql-signal-query', route => {
+      runRequest = route.request().postDataJSON();
+      return route.fulfill({ json:{ success:true, status:'OK', errorMessage:null, checkedAt:new Date().toISOString(),
+        resultSets:[{ columns:['Status','ErrorMessage'], rows:[['OK',null]] }, { columns:['EventName'], rows:[['Example event']] }] } });
+    });
+    await dialog.getByRole('button', { name:'Run Query' }).click();
+    const results = page.getByRole('dialog', { name:'Run Query - Results' });
+    await expect(results.getByText('Tile status: OK')).toBeVisible();
+    await expect(results.getByRole('region', { name:'SQL query result set 2' })).toContainText('Example event');
+    expect(runRequest.query).toBe(sample);
+    expect(runRequest.connection.id).toBe('erp');
+    await results.getByRole('button', { name:'Close' }).click();
+    await expect(results).toHaveCount(0);
+    await expect(dialog).toBeVisible();
     const query = sample;
     await expect(dialog.getByRole('button', { name:'Test procedure' })).toHaveCount(0);
     await dialog.getByLabel('Tile auto-refresh (minutes)').fill('61');
@@ -678,6 +733,61 @@ test('SQL Server signal settings stage, validate, persist and link to connection
     await expandAdminCards(page, 'Monitoring Settings');
     await card.getByRole('tab', { name:'SQL Server signals' }).click();
     await expect(card.getByText('No SQL Server signals configured.')).toBeVisible();
+  } finally {
+    if (original) await writeFile(configurationFile, original);
+    else await rm(configurationFile, { force:true });
+  }
+});
+
+test('SFTP signal settings select an SFTP server, persist and appear on Monitoring', async ({ page }) => {
+  let original;
+  try { original = await readFile(configurationFile); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const servers = [
+    { id:'partner', name:'Partner', host:'sftp.partner', port:22, username:'svc', authentication:'Private key file', privateKeyFile:'C:\\keys\\partner' },
+    { id:'bank', name:'Bank', host:'sftp.bank', port:2222, username:'svc', authentication:'Private key file', privateKeyFile:'C:\\keys\\bank' }
+  ];
+  await writeFile(configurationFile, JSON.stringify({ connection:{ timeout:30 }, paths:[], flowChecks:[], fileSignals:[], sqlConnections:[], sftpServers:servers }));
+  try {
+    await page.goto(`${url}/#/admin`);
+    await expandAdminCards(page, 'Monitoring Settings');
+    const card = page.locator('.admin-panel').filter({ has:page.getByRole('heading', { name:'Monitoring Settings' }) });
+    await card.getByRole('tab', { name:'SFTP signals', exact:true }).click();
+    await expect(card.getByText('No SFTP signals configured.')).toBeVisible();
+    await card.getByRole('button', { name:'+ Add SFTP Signal' }).click();
+    let dialog = page.getByRole('dialog', { name:'Add SFTP Signal' });
+    await expect(dialog.getByLabel('Use file-based impersonation for all paths')).toHaveCount(0);
+    await expect(dialog.getByLabel('SFTP server')).toHaveValue('partner');
+    await dialog.getByLabel('SFTP server').selectOption('');
+    await dialog.getByLabel('Signal code').fill('BANK_OUT');
+    await dialog.getByLabel('File name pattern').fill('*.csv');
+    await dialog.getByRole('button', { name:'+ Add path' }).click();
+    await dialog.getByLabel('Signal path 1', { exact:true }).fill('/outbound/wip');
+    await dialog.getByRole('button', { name:'Save', exact:true }).click();
+    await expect(dialog.getByRole('alert')).toContainText('Select an existing SFTP server');
+    await dialog.getByLabel('SFTP server').selectOption({ label:'Bank (sftp.bank)' });
+    await dialog.getByRole('button', { name:'Save', exact:true }).click();
+    await expect(card.locator('tbody tr')).toContainText(['BANK_OUT']);
+    await expect(card.locator('tbody tr')).toContainText(['Bank']);
+    await page.getByRole('button', { name:'Save configuration', exact:true }).click();
+    await expect(page.getByText('Configuration saved', { exact:true })).toBeVisible();
+    expect(JSON.parse(await readFile(configurationFile, 'utf8')).sftpSignals.map(signal => [signal.code, signal.sftpServerId])).toEqual([['BANK_OUT', 'bank']]);
+    await page.reload();
+    await expandAdminCards(page, 'Monitoring Settings');
+    await card.getByRole('tab', { name:'SFTP signals', exact:true }).click();
+    await card.getByRole('button', { name:'Edit' }).click();
+    dialog = page.getByRole('dialog', { name:'Edit SFTP Signal' });
+    await expect(dialog.getByLabel('SFTP server')).toHaveValue('bank');
+    await expect(dialog.getByLabel('Signal path 1', { exact:true })).toHaveValue('/outbound/wip');
+    await dialog.getByRole('button', { name:'Cancel' }).click();
+    await card.getByRole('tab', { name:'Connections', exact:true }).click();
+    await card.locator('.connection-settings-card').filter({ has:page.getByRole('heading', { name:'SFTP servers' }) }).getByRole('button', { name:'Edit' }).nth(1).click();
+    await page.getByRole('dialog', { name:'Edit SFTP server' }).getByRole('button', { name:'Delete' }).click();
+    await expect(card.getByRole('alert')).toContainText('used by an SFTP signal');
+    await page.goto(`${url}/#/monitoring`);
+    const tile = page.locator('.monitoring-tile').filter({ hasText:'BANK_OUT' });
+    await expect(tile).toContainText('SFTP · IN');
+    await expect(tile).toContainText('SFTP: Bank');
   } finally {
     if (original) await writeFile(configurationFile, original);
     else await rm(configurationFile, { force:true });

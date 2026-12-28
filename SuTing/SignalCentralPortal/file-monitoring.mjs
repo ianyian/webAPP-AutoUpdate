@@ -1,5 +1,5 @@
 import { opendir, readFile, stat } from 'node:fs/promises';
-import { join, relative } from 'node:path';
+import { join, posix, relative } from 'node:path';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { SaxesParser } from 'saxes';
 import { parse as parseCsv } from 'csv-parse/sync';
@@ -29,16 +29,18 @@ function validateContent(content, format) {
 }
 
 async function listPath(config, access) {
+  // SFTP servers use forward-slash paths regardless of the platform the API runs on.
+  const paths = access?.posix ? posix : { join, relative };
   const files = [];
   async function visit(directory) {
     const entries = access ? await access.list(directory) : await opendir(directory);
     for await (const entry of entries) {
-      const path = join(directory, entry.name);
+      const path = paths.join(directory, entry.name);
       if ((access ? entry.directory : entry.isDirectory()) && config.subfolders) await visit(path);
       else if ((access ? entry.file : entry.isFile()) && matchesPattern(entry.name, config.pattern)) {
         const info = access ? entry : await stat(path);
         if ((!access && !info.isFile()) || !Number.isFinite(info.birthtimeMs)) throw new Error('A file changed during monitoring.');
-        files.push({ name: relative(config.path, path), created: new Date(info.birthtimeMs).toISOString(), size: info.size, absolutePath: path, modifiedMs: access ? info.modifiedMs : info.mtimeMs });
+        files.push({ name: paths.relative(config.path, path), created: new Date(info.birthtimeMs).toISOString(), size: info.size, absolutePath: path, modifiedMs: access ? info.modifiedMs : info.mtimeMs });
       }
     }
   }
@@ -62,6 +64,10 @@ export async function scanSignalPaths(signal, access = null) {
 // path, Archive and Processed included, which on a production share is thousands of files per minute.
 const parseCache = new Map();
 const PARSE_CACHE_LIMIT = 200000;
+
+function minutesText(minutes) {
+  return `${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`;
+}
 
 async function checkParse(file, format, access, cacheNamespace) {
   const key = `${cacheNamespace}|${format}|${file.absolutePath}`;
@@ -91,7 +97,7 @@ export async function inspectFileSignal(signal, hours, now = Date.now(), access 
   const elapsed = latest === null ? Infinity : now - latest;
   if (['Stay in WIP too long', 'Any of the above'].includes(signal.failedWhen) &&
       signal.maxWip > 0 && wipFiles.some(file => now - Date.parse(file.created) > signal.maxWip * 60000)) {
-    failures.push('A file has stayed in WIP longer than the configured maximum.');
+    failures.push(`A file has stayed in WIP longer than the configured maximum of ${minutesText(signal.maxWip)}.`);
   }
   if (['File lands in Error path', 'Any of the above'].includes(signal.failedWhen) &&
       paths.some(path => path.role === 'Error' && path.files.length)) failures.push('A matching file is in an Error path.');
@@ -111,7 +117,7 @@ export async function inspectFileSignal(signal, hours, now = Date.now(), access 
   const overdue = signal.overdue > 0 && elapsed > signal.overdue * 60000 && !paths.some(path => path.error);
   const status = failures.length ? 'Failed' : issues.length ? 'Unknown' : overdue ? 'Overdue' : 'OK';
   return {
-    status, reasons: [...failures, ...issues, ...(overdue ? ['No matching file arrived within the overdue interval.'] : [])],
+    status, reasons: [...failures, ...issues, ...(overdue ? [`No matching file arrived within the configured overdue interval of ${minutesText(signal.overdue)}.`] : [])],
     count: !wipPaths.length || wipPaths.some(path => path.error) ? null : wipFiles.filter(file => {
       const created = Date.parse(file.created);
       return created >= now - hours * 3600000 && created <= now;

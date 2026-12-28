@@ -9,8 +9,9 @@ import { mkdir, opendir, readFile, rename, rm, stat, writeFile } from 'node:fs/p
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createLocalAdminBoundary } from './local-access.mjs';
 import { defaultFlowTypeId, defaultFlowTypes, validateFlowTypes } from './flow-types.mjs';
-import { validateConnectionSettings, validateFileImpersonations, validateFileSignals, validateSqlSignals } from './monitoring-settings.mjs';
+import { sqlQueryWriteError, validateConnectionSettings, validateFileImpersonations, validateFileSignals, validateSftpSignals, validateSqlSignals } from './monitoring-settings.mjs';
 import { inspectFileSignal, publicMonitoringResult, scanSignalPaths } from './file-monitoring.mjs';
+import { openSftpAccess } from './sftp-access.mjs';
 import { registerAppUpdate, serveClient } from './app-update.mjs';
 import { registerFileAdmin } from './file-admin.mjs';
 
@@ -45,6 +46,8 @@ function createSingleFlight() {
 const monitoringFileAccess = createLimiter(4);
 // SQL checks each start powershell.exe; many tiles on many screens must not start dozens at once.
 const sqlProcesses = createLimiter(4);
+// Each SFTP signal check opens its own SSH session; cap how many are open at once.
+const sftpSessions = createLimiter(4);
 
 function validateConnection(connection) {
   if (!connection || typeof connection.server !== 'string' || !connection.server.trim() ||
@@ -119,6 +122,61 @@ export function substituteSqlSignalPlaceholders(query, frequency, overdue, hours
     .replaceAll('{LastUTCTimeStamp}', new Date(now - hours * 3600000).toISOString());
 }
 
+// Import keeps this machine's saved connections and Portal Admin list. Imported references are
+// re-pointed to the local connection with the same id, or else the same name; imported
+// connections with no local match are added.
+function keepLocalConnections(imported, local) {
+  const kept = new Set();
+  const added = [];
+  const merge = (importedItems, localItems) => {
+    const locals = (Array.isArray(localItems) ? localItems : []).map(({ _secret, ...item }) => {
+      const copy = { ...item, hasSecret: Boolean(_secret), ...(_secret ? { protectedSecret: _secret } : {}) };
+      kept.add(copy);
+      return copy;
+    });
+    const nameOf = item => typeof item?.name === 'string' ? item.name.trim().toLowerCase() : '';
+    const items = [...locals];
+    const ids = new Map();
+    for (const item of importedItems) {
+      const match = locals.find(localItem => localItem.id === item?.id) ||
+        (nameOf(item) && locals.find(localItem => nameOf(localItem) === nameOf(item)));
+      if (match) {
+        ids.set(item.id, match.id);
+        continue;
+      }
+      items.push(item);
+      if (nameOf(item)) added.push(item.name.trim());
+    }
+    return { items, ids };
+  };
+  const sql = merge(imported.sqlConnections, local.sqlConnections);
+  const sftp = merge(imported.sftpServers, local.sftpServers);
+  const files = merge(imported.fileImpersonations, local.fileImpersonations);
+  const remap = (ids, value) => typeof value === 'string' && ids.has(value) ? ids.get(value) : value;
+  const { portalAdmins: _importedPortalAdmins, ...configuration } = imported;
+  return {
+    kept,
+    added,
+    configuration: {
+      ...configuration,
+      sqlConnections: sql.items,
+      sftpServers: sftp.items,
+      fileImpersonations: files.items,
+      flowChecks: configuration.flowChecks.map(check => {
+        if (!check?.connectionId && !check?.impersonationId) return check;
+        return {
+          ...check,
+          ...(check.connectionId ? { connectionId: remap(sql.ids, check.connectionId) } : {}),
+          ...(check.impersonationId ? { impersonationId: remap(files.ids, check.impersonationId) } : {})
+        };
+      }),
+      sqlSignals: configuration.sqlSignals.map(signal => signal?.connectionId ? { ...signal, connectionId: remap(sql.ids, signal.connectionId) } : signal),
+      fileSignals: configuration.fileSignals.map(signal => signal?.impersonationId ? { ...signal, impersonationId: remap(files.ids, signal.impersonationId) } : signal),
+      sftpSignals: configuration.sftpSignals.map(signal => signal?.sftpServerId ? { ...signal, sftpServerId: remap(sftp.ids, signal.sftpServerId) } : signal)
+    }
+  };
+}
+
 function migrateSqlSignal(signal) {
   if (!signal || typeof signal !== 'object' || signal.query !== undefined || typeof signal.procedure !== 'string') return signal;
   const { procedure, ...rest } = signal;
@@ -174,16 +232,17 @@ function drilldownTable(column) {
   return tables.length ? tables : null;
 }
 
-async function flowFileExists(folder, fileName) {
+async function flowFileExists(folder, fileName, impersonatedExists = null) {
   if (typeof folder !== 'string' || !folder.trim()) throw new Error('The file check network path is not configured.');
   if (typeof fileName !== 'string' || !fileName.trim()) throw new Error('The query did not return a file name in the first column.');
   const name = fileName.trim();
   if (/[\\/:]/.test(name) || name === '.' || name === '..') throw new Error(`The returned file name "${name}" is not a plain file name.`);
+  const filePath = join(folder.trim(), name);
+  if (impersonatedExists) return { found: await impersonatedExists(folder.trim(), name), filePath };
   const directory = await stat(folder.trim()).catch(error => {
     throw new Error(`Unable to access network path "${folder.trim()}": ${error.message}`);
   });
   if (!directory.isDirectory()) throw new Error(`Network path "${folder.trim()}" is not a folder.`);
-  const filePath = join(folder.trim(), name);
   try {
     return { found: (await stat(filePath)).isFile(), filePath };
   } catch (error) {
@@ -235,7 +294,7 @@ function runSqlOperation(connection, operation, parameters = {}) {
   }));
 }
 
-function runImpersonatedFileOperation(credentials, operation, path) {
+function runImpersonatedFileOperation(credentials, operation, path, options = {}) {
   return new Promise((resolveOperation, rejectOperation) => {
     const child = execFile('powershell.exe', [
       '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
@@ -246,7 +305,7 @@ function runImpersonatedFileOperation(credentials, operation, path) {
       catch (parseError) { rejectOperation(new Error(`Invalid file helper response: ${parseError.message}`)); }
     });
     child.stdin.on('error', rejectOperation);
-    child.stdin.end(JSON.stringify({ ...credentials, operation, path }));
+    child.stdin.end(JSON.stringify({ ...credentials, operation, path, ...options }));
   });
 }
 
@@ -258,6 +317,7 @@ export function createApp({
     fileURLToPath(new URL('./data/configuration.json', import.meta.url)),
   sqlOperation = runSqlOperation,
   fileOperation = runImpersonatedFileOperation,
+  sftpAccess = openSftpAccess,
   platform = process.platform,
   // false: API only (dev mode mounts Vite instead of the built dist folder).
   client = true
@@ -395,7 +455,7 @@ app.post('/api/flow-checking', async (req, res) => {
     return res.status(400).json({ message: 'Enter a Serial Number.' });
   }
   try {
-    const { flowChecks, flowTypes, sqlConnections = [], connection } = await readConfiguration();
+    const { flowChecks, flowTypes, sqlConnections = [], fileImpersonations = [], connection } = await readConfiguration();
     if (!Array.isArray(flowChecks)) throw new Error('Saved flow checks are invalid.');
     const typeError = validateFlowTypes(flowTypes, flowChecks);
     if (typeError) throw new Error(typeError);
@@ -446,7 +506,19 @@ app.post('/api/flow-checking', async (req, res) => {
         if (!result.hasRecords) {
           return { name, hasRecords: false, error: null, source: check.filePath };
         }
-        const file = await monitoringFileAccess(() => flowFileExists(check.filePath, result.firstValue));
+        let impersonatedExists = null;
+        if (check.impersonationId) {
+          const account = fileImpersonations.find(item => item.id === check.impersonationId);
+          if (!account) throw new Error('The selected file-based impersonation no longer exists.');
+          if (!account._secret) throw new Error(`The file-based impersonation "${account.name}" has no saved password.`);
+          const credentials = { username:account.username, password:await unprotectSecret(account._secret, platform) };
+          impersonatedExists = async (folder, fileName) => {
+            const response = await fileOperation(credentials, 'exists', folder, { name:fileName });
+            if (typeof response?.found !== 'boolean') throw new Error('Invalid file check response.');
+            return response.found;
+          };
+        }
+        const file = await monitoringFileAccess(() => flowFileExists(check.filePath, result.firstValue, impersonatedExists));
         return { name, hasRecords: file.found, error: null, ...(file.found ? { filePath: file.filePath } : { source: file.filePath }) };
       } catch (error) {
         console.error(`Flow check "${name}" failed:`, error.message);
@@ -555,32 +627,76 @@ app.post('/api/admin/test-connection', async (req, res) => {
   }
 });
 
-app.post('/api/admin/test-sql-connection', async (req, res) => {
-  const { id, server, database, timeout = 30, authentication, username = '' } = req.body || {};
-  let { password = '' } = req.body || {};
+// Resolves a staged (possibly unsaved) SQL connection from the admin page. A blank password
+// falls back to the saved encrypted one. Returns { status, message } when the request is unusable.
+async function stagedSqlConnection(body) {
+  const { id, server, database, timeout = 30, authentication, username = '', password = '', requiresPassword } = body || {};
   const validationError = validateConnection({ server, database, timeout });
-  if (validationError) return res.status(400).json({ success: false, message: validationError });
+  if (validationError) return { status: 400, message: validationError };
   if (!['Windows (service account)', 'SQL account'].includes(authentication) ||
       typeof username !== 'string' || typeof password !== 'string' ||
-      (authentication !== 'Windows (service account)' && authentication !== 'SQL account') ||
       (authentication === 'SQL account' && !username.trim())) {
-    return res.status(400).json({ success: false, message: 'Provide a valid authentication method and its required credentials.' });
+    return { status: 400, message: 'Provide a valid authentication method and its required credentials.' };
   }
-  if (platform !== 'win32') {
-    return res.status(501).json({ success: false, message: 'SQL Server connection tests require the API to run on Windows.' });
+  if (platform !== 'win32') return { status: 501, message: 'SQL Server connections require the API to run on Windows.' };
+  let secret = password;
+  if ((authentication === 'SQL account' || (authentication === 'Windows (service account)' && username.trim())) && !secret) {
+    if (requiresPassword) return { status: 400, message: 'Enter the imported SQL or Windows password for this connection.' };
+    const saved = await readConfiguration();
+    const item = (saved.sqlConnections || []).find(connection => connection.id === id);
+    if (!item?._secret) return { status: 400, message: 'Enter the SQL or Windows authentication password for this connection.' };
+    secret = await unprotectSecret(item._secret, platform);
   }
+  return { connection: { server, database, timeout }, credentials: { authentication, username, password: secret } };
+}
+
+// The first result table must contain one Status and one ErrorMessage column; returns null otherwise.
+function sqlSignalStatus(resultSets) {
+  const first = resultSets[0];
+  const statusColumns = first ? first.columns.flatMap((column, index) => column.toLowerCase() === 'status' ? [index] : []) : [];
+  const messageColumns = first ? first.columns.flatMap((column, index) => column.toLowerCase() === 'errormessage' ? [index] : []) : [];
+  const status = first?.rows[0]?.[statusColumns[0]];
+  if (statusColumns.length !== 1 || messageColumns.length !== 1 ||
+      typeof status !== 'string' || !['OK', 'Failed', 'Overdue', 'Unknown'].includes(status.trim())) return null;
+  return { status: status.trim(), errorMessage: first.rows[0][messageColumns[0]] };
+}
+
+app.post('/api/admin/test-sql-connection', async (req, res) => {
   try {
-    if ((authentication === 'SQL account' || (authentication === 'Windows (service account)' && username.trim())) && !password) {
-      if (req.body?.requiresPassword) return res.status(400).json({ success: false, message: 'Enter the imported SQL or Windows password to test this connection.' });
-      const saved = await readConfiguration();
-      const item = saved.sqlConnections.find(connection => connection.id === id);
-      if (!item?._secret) return res.status(400).json({ success: false, message: 'Enter the SQL or Windows authentication password to test this connection.' });
-      password = await unprotectSecret(item._secret, platform);
-    }
-    await sqlOperation({ server, database, timeout }, 'test', { authentication, username, password });
+    const staged = await stagedSqlConnection(req.body);
+    if (staged.message) return res.status(staged.status).json({ success: false, message: staged.message });
+    await sqlOperation(staged.connection, 'test', staged.credentials);
     res.json({ success: true, message: 'Connection successful.' });
   } catch (error) {
     console.error('SQL Server connection test failed:', error.message);
+    res.status(502).json({ success: false, message: error.message });
+  }
+});
+
+app.post('/api/admin/run-sql-signal-query', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const { connection, query, frequency, overdue } = req.body || {};
+  if (typeof query !== 'string' || !query.trim() || query.length > 1000000) {
+    return res.status(400).json({ success: false, message: 'Enter a SQL query to run.' });
+  }
+  if (![frequency, overdue].every(value => Number.isInteger(value) && value >= 0)) {
+    return res.status(400).json({ success: false, message: 'Expected frequency and overdue minutes must be whole numbers of zero or more.' });
+  }
+  const writeError = sqlQueryWriteError(query);
+  if (writeError) return res.status(400).json({ success: false, message: writeError });
+  try {
+    const staged = await stagedSqlConnection(connection);
+    if (staged.message) return res.status(staged.status).json({ success: false, message: staged.message });
+    const output = await sqlOperation(staged.connection, 'monitoring-query', {
+      ...staged.credentials, query: substituteSqlSignalPlaceholders(query, frequency, overdue)
+    });
+    const result = JSON.parse(output);
+    if (!validResultTables(result?.resultSets)) throw new Error('The query returned invalid result tables.');
+    const status = sqlSignalStatus(result.resultSets);
+    res.json({ success: true, ...(status || { warning: 'The first result table must contain a row with one valid Status (OK, Failed, Overdue or Unknown) and one ErrorMessage column.' }),
+      resultSets: result.resultSets, checkedAt: new Date().toISOString() });
+  } catch (error) {
+    console.error('SQL Server signal query test failed:', error.message);
     res.status(502).json({ success: false, message: error.message });
   }
 });
@@ -677,9 +793,43 @@ async function monitoringSqlConfiguration() {
   return { signals: signals.filter(signal => signal.enabled), connections };
 }
 
+async function monitoringSftpConfiguration() {
+  const { sftpSignals = [], sftpServers = [] } = await readConfiguration();
+  const error = validateSftpSignals(sftpSignals, sftpServers);
+  if (error) throw new Error(error);
+  return { signals: sftpSignals.filter(signal => signal.enabled), servers: sftpServers };
+}
+
+// A signal source describes where a file-style signal's paths are read from. run(task) calls
+// task(access, guard): access is null for the API account, guard limits each file operation.
+async function prepareFileSignal(signal) {
+  const access = await fileAccessForSignal(signal);
+  return { key: access?.cacheKey || 'service', run: task => task(access, monitoringFileAccess) };
+}
+
+async function prepareSftpSignal(signal) {
+  const { servers } = await monitoringSftpConfiguration();
+  const server = servers.find(item => item.id === signal.sftpServerId);
+  if (!server) throw new Error('The selected SFTP server no longer exists.');
+  const { _secret, ...settings } = server;
+  if (server.authentication === 'Password' && !_secret) throw new Error(`The SFTP server "${server.name}" has no saved password.`);
+  return {
+    key: JSON.stringify(['sftp', settings, _secret || '']),
+    // One SSH session per check: the session itself is the limited resource, so operations inside it run unguarded.
+    run: task => sftpSessions(async () => {
+      const secret = _secret ? await unprotectSecret(_secret, platform) : '';
+      const access = await sftpAccess(settings, secret);
+      try { return await task(access, operation => operation()); }
+      finally { access.close(); }
+    })
+  };
+}
+
+const readSignalFile = (access, path) => access ? access.read(path) : readFile(path, 'utf8');
+
 app.get('/api/monitoring', async (_req, res) => {
   try {
-    const [signals, sql] = await Promise.all([monitoringSignals(), monitoringSqlConfiguration()]);
+    const [signals, sql, sftp] = await Promise.all([monitoringSignals(), monitoringSqlConfiguration(), monitoringSftpConfiguration()]);
     const publicSignal = ({ code, description, group, direction, tileOrder, colour, autoRefresh }) =>
       ({ code, description, group, direction, tileOrder, colour, autoRefresh });
     res.set('Cache-Control', 'no-store').json([
@@ -687,6 +837,10 @@ app.get('/api/monitoring', async (_req, res) => {
       ...sql.signals.map(signal => {
         const { server, database } = sql.connections.find(connection => connection.id === signal.connectionId);
         return { ...publicSignal(signal), type: 'sql', server, database };
+      }),
+      ...sftp.signals.map(signal => {
+        const { name, host } = sftp.servers.find(server => server.id === signal.sftpServerId);
+        return { ...publicSignal(signal), type: 'sftp', server: name, host };
       })
     ]);
   } catch (error) {
@@ -724,87 +878,94 @@ app.get('/api/monitoring-sql/:code', async (req, res) => {
     });
     const result = JSON.parse(output);
     if (!validResultTables(result?.resultSets)) throw new Error('The query returned invalid result tables.');
-    const first = result.resultSets[0];
-    const statusColumns = first ? first.columns.flatMap((column, index) => column.toLowerCase() === 'status' ? [index] : []) : [];
-    const messageColumns = first ? first.columns.flatMap((column, index) => column.toLowerCase() === 'errormessage' ? [index] : []) : [];
-    const status = first?.rows[0]?.[statusColumns[0]];
-    const errorMessage = first?.rows[0]?.[messageColumns[0]];
-    if (statusColumns.length !== 1 || messageColumns.length !== 1 ||
-        typeof status !== 'string' || !['OK', 'Failed', 'Overdue', 'Unknown'].includes(status.trim())) {
+    const status = sqlSignalStatus(result.resultSets);
+    if (!status) {
       return res.status(502).json({ message: 'The first result table must contain a row with one valid Status and one ErrorMessage column.',
         resultSets: result.resultSets, checkedAt: new Date().toISOString() });
     }
-    res.json({ status: status.trim(), errorMessage, resultSets: result.resultSets, checkedAt: new Date().toISOString() });
+    res.json({ ...status, resultSets: result.resultSets, checkedAt: new Date().toISOString() });
   } catch (error) {
     console.error('SQL Server monitoring failed:', error.message);
     res.status(502).json({ message: 'Unable to load SQL Server signal. Check the connection and SQL query result.' });
   }
 });
 
-app.get('/api/monitoring/:code/files/:id', async (req, res) => {
-  try {
-    const signal = (await monitoringSignals()).find(item => item.code === req.params.code);
-    if (!signal) return res.status(404).json({ message: 'Signal not found.' });
-    const access = await fileAccessForSignal(signal);
-    const paths = await monitoringFileAccess(() => scanSignalPaths(signal, access));
-    const publicPaths = publicMonitoringResult({ paths }).paths;
-    for (let index = 0; index < paths.length; index++) {
-      const fileIndex = publicPaths[index].files.findIndex(file => file.id === req.params.id);
-      if (fileIndex !== -1) {
-        const content = await monitoringFileAccess(() => access ? access.read(paths[index].files[fileIndex].absolutePath) : readFile(paths[index].files[fileIndex].absolutePath, 'utf8'));
-        return res.set('Cache-Control', 'no-store').type('text/plain').send(content);
-      }
-    }
-    if (paths.some(path => path.error)) return res.status(503).json({ message: 'A configured path could not be read.' });
-    return res.status(404).json({ message: 'File not found. Refresh the file list.' });
-  } catch (error) {
-    console.error('Failed to load monitoring file:', error.message);
-    res.status(500).json({ message: 'Unable to read the file.' });
-  }
-});
+const fileSignalSources = [
+  { prefix: '/api/monitoring', kind: 'file', signals: monitoringSignals, prepare: prepareFileSignal },
+  { prefix: '/api/monitoring-sftp', kind: 'sftp', signals: async () => (await monitoringSftpConfiguration()).signals, prepare: prepareSftpSignal }
+];
 
-app.get('/api/monitoring/:code/search', async (req, res) => {
-  const query = typeof req.query.q === 'string' ? req.query.q.trim().toLocaleLowerCase() : '';
-  if (!query) return res.status(400).json({ message: 'A search term is required.' });
-  try {
-    const signal = (await monitoringSignals()).find(item => item.code === req.params.code);
-    if (!signal) return res.status(404).json({ message: 'Signal not found.' });
-    const access = await fileAccessForSignal(signal);
-    const paths = await monitoringFileAccess(() => scanSignalPaths(signal, access));
-    if (paths.some(path => path.error)) return res.status(503).json({ message: 'A configured path could not be read.' });
-    const publicPaths = publicMonitoringResult({ paths }).paths;
-    const matches = [];
-    for (let pathIndex = 0; pathIndex < paths.length; pathIndex++) {
-      for (let fileIndex = 0; fileIndex < paths[pathIndex].files.length; fileIndex++) {
-        const file = paths[pathIndex].files[fileIndex];
-        if (file.name.toLocaleLowerCase().includes(query) ||
-            (await monitoringFileAccess(() => access ? access.read(file.absolutePath) : readFile(file.absolutePath, 'utf8'))).toLocaleLowerCase().includes(query)) {
-          matches.push(publicPaths[pathIndex].files[fileIndex].id);
+for (const { prefix, kind, signals, prepare } of fileSignalSources) {
+  app.get(`${prefix}/:code/files/:id`, async (req, res) => {
+    try {
+      const signal = (await signals()).find(item => item.code === req.params.code);
+      if (!signal) return res.status(404).json({ message: 'Signal not found.' });
+      const { run } = await prepare(signal);
+      const result = await run(async (access, guard) => {
+        const paths = await guard(() => scanSignalPaths(signal, access));
+        const publicPaths = publicMonitoringResult({ paths }).paths;
+        for (let index = 0; index < paths.length; index++) {
+          const fileIndex = publicPaths[index].files.findIndex(file => file.id === req.params.id);
+          if (fileIndex !== -1) return { content: await guard(() => readSignalFile(access, paths[index].files[fileIndex].absolutePath)) };
         }
-      }
+        return { unreadable: paths.some(path => path.error) };
+      });
+      if (result.content !== undefined) return res.set('Cache-Control', 'no-store').type('text/plain').send(result.content);
+      if (result.unreadable) return res.status(503).json({ message: 'A configured path could not be read.' });
+      return res.status(404).json({ message: 'File not found. Refresh the file list.' });
+    } catch (error) {
+      console.error(`Failed to load ${kind} monitoring file:`, error.message);
+      res.status(500).json({ message: 'Unable to read the file.' });
     }
-    res.set('Cache-Control', 'no-store').json({ matches });
-  } catch (error) {
-    console.error('Failed to search monitoring files:', error.message);
-    res.status(500).json({ message: 'Unable to search the configured files.' });
-  }
-});
+  });
 
-app.get('/api/monitoring/:code', async (req, res) => {
-  const hours = Number(req.query.hours);
-  if (![1, 6, 24, 168, 720].includes(hours)) return res.status(400).json({ message: 'Invalid monitoring time window.' });
-  try {
-    const signal = (await monitoringSignals()).find(item => item.code === req.params.code);
-    if (!signal) return res.status(404).json({ message: 'Signal not found.' });
-    const access = await fileAccessForSignal(signal);
-    const result = await sharedCheck(JSON.stringify(['file', hours, signal, access?.cacheKey]),
-      () => monitoringFileAccess(() => inspectFileSignal(signal, hours, Date.now(), access, access?.cacheKey || 'service')));
-    res.set('Cache-Control', 'no-store').json(publicMonitoringResult(result));
-  } catch (error) {
-    console.error('Failed to check monitoring signal:', error.message);
-    res.status(500).json({ message: 'Unable to check this signal.' });
-  }
-});
+  app.get(`${prefix}/:code/search`, async (req, res) => {
+    const query = typeof req.query.q === 'string' ? req.query.q.trim().toLocaleLowerCase() : '';
+    if (!query) return res.status(400).json({ message: 'A search term is required.' });
+    try {
+      const signal = (await signals()).find(item => item.code === req.params.code);
+      if (!signal) return res.status(404).json({ message: 'Signal not found.' });
+      const { run } = await prepare(signal);
+      const matches = await run(async (access, guard) => {
+        const paths = await guard(() => scanSignalPaths(signal, access));
+        if (paths.some(path => path.error)) return null;
+        const publicPaths = publicMonitoringResult({ paths }).paths;
+        const found = [];
+        for (let pathIndex = 0; pathIndex < paths.length; pathIndex++) {
+          for (let fileIndex = 0; fileIndex < paths[pathIndex].files.length; fileIndex++) {
+            const file = paths[pathIndex].files[fileIndex];
+            if (file.name.toLocaleLowerCase().includes(query) ||
+                (await guard(() => readSignalFile(access, file.absolutePath))).toLocaleLowerCase().includes(query)) {
+              found.push(publicPaths[pathIndex].files[fileIndex].id);
+            }
+          }
+        }
+        return found;
+      });
+      if (!matches) return res.status(503).json({ message: 'A configured path could not be read.' });
+      res.set('Cache-Control', 'no-store').json({ matches });
+    } catch (error) {
+      console.error(`Failed to search ${kind} monitoring files:`, error.message);
+      res.status(500).json({ message: 'Unable to search the configured files.' });
+    }
+  });
+
+  app.get(`${prefix}/:code`, async (req, res) => {
+    const hours = Number(req.query.hours);
+    if (![1, 6, 24, 168, 720].includes(hours)) return res.status(400).json({ message: 'Invalid monitoring time window.' });
+    try {
+      const signal = (await signals()).find(item => item.code === req.params.code);
+      if (!signal) return res.status(404).json({ message: 'Signal not found.' });
+      const { key, run } = await prepare(signal);
+      const result = await sharedCheck(JSON.stringify([kind, hours, signal, key]),
+        () => run((access, guard) => guard(() => inspectFileSignal(signal, hours, Date.now(), access, key))));
+      res.set('Cache-Control', 'no-store').json(publicMonitoringResult(result));
+    } catch (error) {
+      console.error(`Failed to check ${kind} monitoring signal:`, error.message);
+      res.status(500).json({ message: 'Unable to check this signal.' });
+    }
+  });
+}
 
 app.get('/api/folder-monitoring', async (_req, res) => {
   try {
@@ -833,6 +994,7 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
   const exporting = req.path.endsWith('/export');
   const portable = exporting && req.body?.portable === true;
   const portableImport = importing && req.body?.credentialsOmitted === true;
+  let importMerge = null;
   if (importing) {
     if (req.body?.format !== 'signal-central-configuration' || req.body?.version !== 1 ||
         !req.body.configuration || typeof req.body.configuration !== 'object') {
@@ -840,15 +1002,28 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
     }
     req.body = req.body.configuration;
     if (req.body.fileImpersonations === undefined) req.body.fileImpersonations = [];
+    if (req.body.sftpSignals === undefined) req.body.sftpSignals = [];
     if (['paths','flowChecks','fileSignals','sqlSignals','sqlConnections','sftpServers'].some(key => !Array.isArray(req.body[key]))) {
       return res.status(400).json({ success:false, message:'The import must contain all configuration sections.' });
     }
     if (!Array.isArray(req.body.fileImpersonations)) return res.status(400).json({ success:false, message:'File impersonations must be a list.' });
+    if (!Array.isArray(req.body.sftpSignals)) return res.status(400).json({ success:false, message:'SFTP signals must be a list.' });
     if (portableImport && [...req.body.sqlConnections, ...req.body.sftpServers, ...req.body.fileImpersonations].some(item =>
       !item || typeof item !== 'object' || typeof item.requiresPassword !== 'boolean' ||
       item.hasSecret !== false || 'password' in item || 'protectedSecret' in item || '_secret' in item)) {
       return res.status(400).json({ success:false, message:'Invalid portable configuration credentials.' });
     }
+    if (['flowChecks','sqlSignals','fileSignals','sftpSignals','sqlConnections','sftpServers','fileImpersonations'].some(key => req.body[key].some(item => !item || typeof item !== 'object'))) {
+      return res.status(400).json({ success:false, message:'The import contains invalid configuration entries.' });
+    }
+    let localConfiguration;
+    try { localConfiguration = await readConfiguration(); }
+    catch (error) {
+      console.error('Failed to load configuration before importing:', error.message);
+      return res.status(500).json({ success:false, message:'Unable to load saved configuration before importing.' });
+    }
+    importMerge = keepLocalConnections(req.body, localConfiguration);
+    req.body = importMerge.configuration;
   }
   const { connection, paths, flowChecks = [] } = req.body || {};
   if (req.body?.portalAdmins !== undefined && (!Array.isArray(req.body.portalAdmins) || req.body.portalAdmins.some(user => typeof user !== 'string' || !user.trim() || user.trim().length > 200))) {
@@ -877,7 +1052,8 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
     typeof check.query !== 'string' || !check.query.trim() ||
     (check.enabled !== undefined && typeof check.enabled !== 'boolean') ||
     (check.checkFileExists !== undefined && typeof check.checkFileExists !== 'boolean') ||
-    (check.checkFileExists === true && (typeof check.filePath !== 'string' || !check.filePath.trim() || check.filePath.trim().length > 200)))) {
+    (check.checkFileExists === true && (typeof check.filePath !== 'string' || !check.filePath.trim() || check.filePath.trim().length > 200)) ||
+    (check.impersonationId !== undefined && (typeof check.impersonationId !== 'string' || check.impersonationId.length > 100)))) {
     return res.status(400).json({ success: false, message: 'Each flow check requires a name, an existing SQL Server connection, a SQL query, and a boolean Enable setting. When file checking is enabled, enter a network path of up to 200 characters.' });
   }
   let savedConfiguration;
@@ -902,17 +1078,36 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
     : !(typeof check.server === 'string' && check.server.trim() && typeof check.database === 'string' && check.database.trim()))) {
     return res.status(400).json({ success:false, message:'Each flow check must select an existing SQL Server connection.' });
   }
+  const flowWithoutImpersonation = flowChecks.find(check => check.checkFileExists === true && check.impersonationId &&
+    !fileImpersonations.some(item => item.id === check.impersonationId));
+  if (flowWithoutImpersonation) {
+    return res.status(400).json({ success:false, message:`Select an existing file-based impersonation for flow check "${flowWithoutImpersonation.name.trim()}".` });
+  }
   const validationSqlConnections = portableImport
-    ? sqlConnections.map(item => ({ ...item, hasSecret:item.requiresPassword }))
+    ? sqlConnections.map(item => importMerge.kept.has(item) ? item : { ...item, hasSecret:item.requiresPassword })
     : sqlConnections;
   const settingsError = validateConnectionSettings(validationSqlConnections, sftpServers);
   if (settingsError) return res.status(400).json({ success: false, message: settingsError });
+  const sftpSignals = req.body?.sftpSignals === undefined ? (savedConfiguration.sftpSignals || []) : req.body.sftpSignals;
+  const sftpSignalError = validateSftpSignals(sftpSignals, sftpServers);
+  if (sftpSignalError) return res.status(400).json({ success: false, message: sftpSignalError });
   const sqlSignals = req.body?.sqlSignals === undefined ? (savedConfiguration.sqlSignals === undefined ? [] : savedConfiguration.sqlSignals) : req.body.sqlSignals;
   const flowTypes = req.body?.flowTypes === undefined ? (importing ? defaultFlowTypes() : savedConfiguration.flowTypes) : req.body.flowTypes;
   const flowTypeError = validateFlowTypes(flowTypes, flowChecks);
   if (flowTypeError) return res.status(400).json({ success:false, message:flowTypeError });
   const sqlSignalError = validateSqlSignals(sqlSignals, sqlConnections);
   if (sqlSignalError) return res.status(400).json({ success: false, message: sqlSignalError });
+  // Queries saved before this rule existed keep working; new or changed queries are checked.
+  const savedSqlQueries = new Map();
+  for (const signal of savedConfiguration.sqlSignals || []) {
+    savedSqlQueries.set(signal?.query, (savedSqlQueries.get(signal?.query) || 0) + 1);
+  }
+  for (const signal of sqlSignals) {
+    const remaining = savedSqlQueries.get(signal.query) || 0;
+    if (remaining) savedSqlQueries.set(signal.query, remaining - 1);
+    const writeError = remaining ? null : sqlQueryWriteError(signal.query);
+    if (writeError) return res.status(400).json({ success: false, message: `Signal "${signal.code}": ${writeError}` });
+  }
   const oldSqlSecrets = new Map((savedConfiguration.sqlConnections || []).map(item => [item.id, item._secret]));
   const oldSftpSecrets = new Map((savedConfiguration.sftpServers || []).map(item => [item.id, item._secret]));
   const oldFileSecrets = new Map((savedConfiguration.fileImpersonations || []).map(item => [item.id, item._secret]));
@@ -923,7 +1118,7 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
     if (!portableImport && item.requiresPassword && !item.password) {
       return res.status(400).json({ success:false, message:`Enter the password or key passphrase for imported connection "${item.name}".` });
     }
-    if (item.protectedSecret !== undefined) {
+    if (item.protectedSecret !== undefined && !importMerge?.kept.has(item)) {
       if (typeof item.protectedSecret !== 'string' || !item.protectedSecret || item.protectedSecret.length > 20000) {
         return res.status(400).json({ success:false, message:'Invalid encrypted connection credential.' });
       }
@@ -966,6 +1161,13 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
     console.error('Failed to protect a connection credential:', error.message);
     return res.status(500).json({ success: false, message: error.message });
   }
+  const storedPathSignal = signal => ({
+    tileOrder:signal.tileOrder, colour:signal.colour, pattern:signal.pattern.trim(), format:signal.format,
+    recordPath:signal.recordPath.trim(), keyField:signal.keyField.trim(),
+    paths:signal.paths.map(path=>({role:path.role,path:path.path.trim(),subfolders:path.subfolders})),
+    autoRefresh:signal.autoRefresh, frequency:signal.frequency, failedWhen:signal.failedWhen,
+    maxWip:signal.maxWip, overdue:signal.overdue, enabled:signal.enabled
+  });
   const configuration = {
     ...(req.body?.portalAdmins !== undefined || savedConfiguration.portalAdmins !== undefined ? { portalAdmins } : {}),
     connection: { timeout: connection?.timeout ?? 30 },
@@ -977,17 +1179,18 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
       query: check.query,
       enabled: check.enabled === undefined ? true : check.enabled,
       checkFileExists: check.checkFileExists === true,
-      filePath: check.checkFileExists === true ? check.filePath.trim() : ''
+      filePath: check.checkFileExists === true ? check.filePath.trim() : '',
+      ...(check.checkFileExists === true && check.impersonationId ? { impersonationId:check.impersonationId } : {})
     })),
     fileSignals: fileSignals.map(signal => ({
       code:signal.code.trim(), description:signal.description.trim(), group:signal.group, direction:signal.direction,
       ...(signal.impersonationId ? { impersonationId:signal.impersonationId } : {}),
-      tileOrder:signal.tileOrder, colour:signal.colour, pattern:signal.pattern.trim(), format:signal.format,
-      recordPath:signal.recordPath.trim(), keyField:signal.keyField.trim(),
-      paths:signal.paths.map(path=>({role:path.role,path:path.path.trim(),subfolders:path.subfolders})),
-      autoRefresh:signal.autoRefresh, frequency:signal.frequency, failedWhen:signal.failedWhen,
-      maxWip:signal.maxWip, overdue:signal.overdue, enabled:signal.enabled
+      ...storedPathSignal(signal)
     })),
+    ...(req.body?.sftpSignals !== undefined || savedConfiguration.sftpSignals !== undefined ? { sftpSignals: sftpSignals.map(signal => ({
+      code:signal.code.trim(), description:signal.description.trim(), group:signal.group, direction:signal.direction,
+      sftpServerId:signal.sftpServerId, ...storedPathSignal(signal)
+    })) } : {}),
     ...(req.body?.sqlSignals !== undefined || savedConfiguration.sqlSignals !== undefined ? { sqlSignals: sqlSignals.map(signal => ({
       code:signal.code.trim(), description:signal.description.trim(), group:signal.group, direction:signal.direction,
       tileOrder:signal.tileOrder, colour:signal.colour, connectionId:signal.connectionId,
@@ -1006,17 +1209,19 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
   };
   if (importing || exporting) {
     const transferConnections = (stored, original) => stored.map(({ _secret, ...item }, index) => {
+      if (importMerge?.kept.has(original[index])) return { ...item, hasSecret:Boolean(_secret) };
       if (portable || portableImport) return { ...item, hasSecret:false, requiresPassword:portable ? Boolean(_secret) : original[index].requiresPassword };
       return { ...item, hasSecret:Boolean(_secret), ...(_secret ? { protectedSecret:_secret } : {}) };
     });
     const transferable = {
       ...configuration,
       sqlSignals:configuration.sqlSignals || [],
+      sftpSignals:configuration.sftpSignals || [],
       sqlConnections:transferConnections(storedSqlConnections, sqlConnections),
       sftpServers:transferConnections(storedSftpServers, sftpServers),
       fileImpersonations:transferConnections(storedFileImpersonations, fileImpersonations)
     };
-    if (importing) return res.json({ success:true, configuration:transferable });
+    if (importing) return res.json({ success:true, configuration:transferable, addedConnections:importMerge.added });
     res.set('Content-Disposition', 'attachment; filename="signal-central-configuration.json"');
     return res.json({ format:'signal-central-configuration', version:1, ...(portable ? { credentialsOmitted:true } : {}), configuration:transferable });
   }

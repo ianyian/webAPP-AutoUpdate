@@ -46,6 +46,21 @@ public static class FileImpersonation {
     } elseif ($request.operation -eq 'read') {
         $bytes = [System.IO.File]::ReadAllBytes([string]$request.path)
         [Console]::Out.Write((ConvertTo-Json -InputObject @{ content = [Convert]::ToBase64String($bytes) } -Compress))
+    } elseif ($request.operation -eq 'exists') {
+        $folder = [string]$request.path
+        try { $folderAttributes = [System.IO.File]::GetAttributes($folder) }
+        catch { throw "Unable to access network path `"$folder`": $($_.Exception.GetBaseException().Message)" }
+        if (-not ($folderAttributes -band [System.IO.FileAttributes]::Directory)) { throw "Network path `"$folder`" is not a folder." }
+        $found = $false
+        try {
+            $found = -not ([System.IO.File]::GetAttributes([System.IO.Path]::Combine($folder, [string]$request.name)) -band [System.IO.FileAttributes]::Directory)
+        } catch {
+            $base = $_.Exception.GetBaseException()
+            if (-not ($base -is [System.IO.FileNotFoundException] -or $base -is [System.IO.DirectoryNotFoundException])) {
+                throw "Unable to check file `"$([string]$request.name)`": $($base.Message)"
+            }
+        }
+        [Console]::Out.Write((ConvertTo-Json -InputObject @{ found = $found } -Compress))
     } else {
         throw 'Unsupported file operation.'
     }

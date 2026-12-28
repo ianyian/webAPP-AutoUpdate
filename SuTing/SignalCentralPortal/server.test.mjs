@@ -8,9 +8,10 @@ import { fileURLToPath } from 'node:url';
 import { tmpdir, userInfo } from 'node:os';
 import app, { createApp, firstFlowQueryTable, substituteSqlSignalPlaceholders } from './server.mjs';
 import { isAllowedPortalAdmin, isHostAddress, localAdminBoundary } from './local-access.mjs';
-import { newFileSignal, newSqlSignal, validateConnectionSettings } from './monitoring-settings.mjs';
+import { newFileSignal, newSqlSignal, sqlQueryWriteError, validateConnectionSettings } from './monitoring-settings.mjs';
 import { defaultFlowTypes } from './flow-types.mjs';
 import { sqlSignalSample } from './sql-signal-sample.mjs';
+import { sampleFlowQuery } from './flow-sample-query.mjs';
 
 test('File signal settings persist, validate ranges and survive legacy configuration saves', async t => {
   const directory=await mkdtemp(join(tmpdir(),'signal-monitoring-settings-'));
@@ -156,6 +157,97 @@ test('Generated SQL sample is saved and substituted for monitoring', async t => 
   assert.match(executed, /DECLARE @OverdueWhenNothingInMin int = 60;/);
   assert.match(executed, /DECLARE @LastUTCTimeStamp datetimeoffset = '\d{4}-\d\d-\d\dT[^']+Z';/);
   assert.doesNotMatch(executed, /\{(?:ExpectedFrequencyInMin|OverdueWhenNothingInMin|LastUTCTimeStamp)\}/);
+});
+
+test('SQL signal queries may only change table variables and temp tables', () => {
+  for (const query of [
+    sqlSignalSample,
+    'DECLARE @t TABLE (id int); INSERT INTO @t SELECT 1; INSERT @t VALUES (2); UPDATE @t SET id = 3; DELETE FROM @t; DELETE @t; SELECT * FROM @t;',
+    'CREATE TABLE #work (id int); INSERT INTO #work SELECT id FROM dbo.Orders; UPDATE TOP (5) #work SET id = 0; DELETE TOP (1) FROM [#work]; TRUNCATE TABLE #work;',
+    'SELECT id INTO #copy FROM dbo.Orders; SELECT id INTO ##shared FROM dbo.Orders; INSERT tempdb..#copy VALUES (1);',
+    'UPDATE w SET id = o.id FROM #work AS w JOIN dbo.Orders o ON o.id = w.id; DELETE w FROM #work w;',
+    '/* outer /* nested */ still a comment */ UPDATE #work SET id = 1;',
+    'MERGE #work AS t USING dbo.Orders AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET id = s.id WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id) WHEN NOT MATCHED BY SOURCE THEN DELETE;',
+    "DELETE FROM #t OUTPUT deleted.id INTO @log; SELECT 'DELETE FROM dbo.Orders' AS Note; -- UPDATE dbo.Orders SET id = 1\n/* INSERT INTO dbo.Orders */ SELECT [Update], [Delete] FROM dbo.Audit;",
+    'DECLARE c CURSOR FOR SELECT id FROM dbo.Orders; FETCH NEXT FROM c INTO @id;'
+  ]) assert.equal(sqlQueryWriteError(query), null, query);
+  for (const [query, statement] of [
+    ['INSERT INTO dbo.Orders VALUES (1)', 'INSERT INTO dbo.Orders'],
+    ['insert Orders values (1)', 'INSERT Orders'],
+    ['UPDATE [dbo].[Orders] SET Status = 1', 'UPDATE [dbo].[Orders]'],
+    ['DELETE FROM Orders WHERE id = 1', 'DELETE Orders'],
+    ['DELETE TOP (10) Orders', 'DELETE Orders'],
+    ['UPDATE o SET Status = 1 FROM dbo.Orders o JOIN #work w ON w.id = o.id', 'UPDATE o'],
+    ['SELECT * FROM #work AS o; UPDATE o SET Status = 1 FROM dbo.Orders o', 'UPDATE o'],
+    ['UPDATE o SET Status = 1 FROM dbo.Orders o; SELECT * FROM #work AS o', 'UPDATE o'],
+    ['UPDATE o SET Status = 1 SELECT * FROM #work AS o', 'UPDATE o'],
+    ['DELETE FROM [@physical]', 'DELETE [@physical]'],
+    ['SELECT * INTO dbo.Copy FROM dbo.Orders', 'INTO dbo.Copy'],
+    ['DELETE FROM #t OUTPUT deleted.id INTO dbo.Log', 'INTO dbo.Log'],
+    ['MERGE INTO dbo.Orders AS t USING #s AS s ON 1 = 0 WHEN NOT MATCHED THEN INSERT VALUES (1);', 'MERGE INTO dbo.Orders'],
+    ['MERGE dbo.Orders AS t USING #s AS s ON 1 = 0 WHEN MATCHED THEN DELETE;', 'MERGE dbo.Orders'],
+    ['TRUNCATE TABLE dbo.Orders', 'TRUNCATE dbo.Orders']
+  ]) assert.match(sqlQueryWriteError(query) || '', new RegExp(`\\(${statement.replace(/[.[\]()]/g, '\\$&')}\\)`), query);
+  assert.match(sqlQueryWriteError('DELETE FROM (SELECT * FROM dbo.Orders) AS d'), /target cannot be verified/);
+});
+
+test('Saving rejects new SQL signal queries that change physical tables but keeps existing ones', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'signal-sql-write-'));
+  t.after(() => rm(directory, { recursive:true, force:true }));
+  const file = join(directory, 'configuration.json');
+  const sqlConnection = { id:'erp', name:'ERP', server:'SQL', database:'DB', timeout:30, authentication:'Windows (service account)', username:'' };
+  const legacy = { ...newSqlSignal(), code:'LEGACY', connectionId:'erp', query:'DELETE FROM dbo.Log; SELECT 1;' };
+  await writeFile(file, JSON.stringify({ connection:{ timeout:30 }, paths:[], flowChecks:[], sqlConnections:[sqlConnection], sqlSignals:[legacy] }));
+  const api = await serveConfiguration(t, file, { platform:'win32' });
+  const config = { connection:{ timeout:30 }, paths:[], flowChecks:[], sqlConnections:[sqlConnection], sqlSignals:[legacy] };
+  assert.equal((await api.save(config)).status, 200);
+  const duplicate = await api.save({ ...config, sqlSignals:[legacy, { ...legacy, code:'DUPLICATE' }] });
+  assert.equal(duplicate.status, 400);
+  const blocked = await api.save({ ...config, sqlSignals:[legacy, { ...legacy, code:'NEW', query:'UPDATE dbo.Orders SET id = 1' }] });
+  assert.equal(blocked.status, 400);
+  assert.match((await blocked.json()).message, /Signal "NEW".*UPDATE dbo\.Orders/);
+  assert.equal((await api.save({ ...config, sqlSignals:[legacy, { ...legacy, code:'NEW', query:'UPDATE #t SET id = 1' }] })).status, 200);
+});
+
+test('Run Query executes an unsaved SQL signal query and reports the tile status', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'signal-sql-run-'));
+  t.after(() => rm(directory, { recursive:true, force:true }));
+  const calls = [];
+  let resultSets = [{ columns:['Status','ErrorMessage'], rows:[['Failed','Late']] }, { columns:['ID'], rows:[['1']] }];
+  const api = await serveConfiguration(t, join(directory, 'configuration.json'), { platform:'win32',
+    sqlOperation:async (connection, operation, parameters) => { calls.push({ connection, operation, parameters }); return JSON.stringify({ resultSets }); } });
+  const url = `http://127.0.0.1:${api.server.address().port}/api/admin/run-sql-signal-query`;
+  const run = body => fetch(url, { method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify(body) });
+  const connection = { id:'new', name:'New', server:'SQL', database:'DB', timeout:30, authentication:'Windows (service account)', username:'' };
+
+  const response = await run({ connection, query:'SELECT {ExpectedFrequencyInMin}, {OverdueWhenNothingInMin}', frequency:15, overdue:60 });
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.equal(body.status, 'Failed');
+  assert.equal(body.errorMessage, 'Late');
+  assert.deepEqual(body.resultSets, resultSets);
+  assert.deepEqual(calls[0].connection, { server:'SQL', database:'DB', timeout:30 });
+  assert.equal(calls[0].operation, 'monitoring-query');
+  assert.equal(calls[0].parameters.query, 'SELECT 15, 60');
+
+  resultSets = [{ columns:['ID'], rows:[['1']] }];
+  const unchecked = await (await run({ connection, query:'SELECT 1', frequency:0, overdue:0 })).json();
+  assert.match(unchecked.warning, /Status/);
+  assert.deepEqual(unchecked.resultSets, resultSets);
+
+  for (const query of ['INSERT INTO dbo.Orders VALUES (1)', 'UPDATE dbo.Orders SET id = 1', 'DELETE FROM dbo.Orders']) {
+    const blocked = await run({ connection, query, frequency:0, overdue:0 });
+    assert.equal(blocked.status, 400);
+    assert.match((await blocked.json()).message, /must not change physical tables/);
+  }
+  assert.equal(calls.length, 2);
+  const scratchQuery = 'INSERT INTO @items VALUES (1); UPDATE #items SET id = 2; DELETE FROM #items;';
+  assert.equal((await run({ connection, query:scratchQuery, frequency:0, overdue:0 })).status, 200);
+  assert.equal(calls[2].parameters.query, scratchQuery);
+
+  assert.equal((await run({ connection, query:'  ', frequency:0, overdue:0 })).status, 400);
+  assert.equal((await run({ connection:{ ...connection, authentication:'SQL account', username:'sa' }, query:'SELECT 1', frequency:0, overdue:0 })).status, 400);
+  assert.equal(calls.length, 3);
 });
 
 test('SQL monitoring runs the configured query and reports its status independently of file signals', async t => {
@@ -446,6 +538,52 @@ test('Configuration export and staged import round-trip all sections without wri
   }
 });
 
+test('Import keeps local connections and Portal Admin users, re-links references and adds unknown connections', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'signal-config-keep-local-'));
+  t.after(() => rm(directory, { recursive:true, force:true }));
+  const file = join(directory, 'configuration.json');
+  const api = await serveConfiguration(t, file);
+  const transfer = (action, body) => fetch(`http://127.0.0.1:${api.server.address().port}/api/admin/configuration${action ? `/${action}` : ''}`, {
+    method:'POST', headers:{ 'Content-Type':'application/json', 'X-IIS-User':'DOMAIN\\Me' }, body:JSON.stringify(body)
+  });
+  const sql = (id, name, server) => ({ id, name, server, database:'DB', timeout:30, authentication:'Windows (service account)', username:'' });
+  const flow = (name, connectionId) => ({ name, connectionId, query:'SELECT 1 AS Found WHERE @sn IS NOT NULL', enabled:true, checkFileExists:false, filePath:'' });
+  const local = {
+    connection:{ timeout:30 }, paths:[], fileSignals:[], sqlSignals:[], fileImpersonations:[], portalAdmins:['DOMAIN\\Me'],
+    flowChecks:[flow('Local flow', 'local-prod')],
+    sqlConnections:[sql('local-prod', 'Production DB', 'LOCALSQL'), sql('shared-id', 'Local reporting', 'LOCALREPORT')],
+    sftpServers:[{ id:'local-sftp', name:'Local SFTP', host:'local-files', port:22, username:'reader', authentication:'Private key file', privateKeyFile:'C:\\keys\\local' }]
+  };
+  assert.equal((await api.save(local)).status, 200);
+  const original = await readFile(file, 'utf8');
+  const exported = { format:'signal-central-configuration', version:1, configuration:{
+    connection:{ timeout:60 }, paths:[], fileSignals:[], fileImpersonations:[], portalAdmins:['OTHER\\Admin'],
+    flowChecks:[flow('By name', 'remote-prod'), flow('By id', 'shared-id'), flow('New connection', 'remote-new')],
+    sqlSignals:[{ ...newSqlSignal(), code:'SIG', connectionId:'remote-prod', query:"SELECT 'OK' AS Status, NULL AS ErrorMessage" }],
+    sqlConnections:[sql('remote-prod', ' production db ', 'REMOTESQL'), sql('shared-id', 'Remote reporting', 'REMOTEREPORT'), sql('remote-new', 'Archive', 'ARCHIVESQL')],
+    sftpServers:[{ id:'remote-sftp', name:'local sftp', host:'remote-files', port:22, username:'other', authentication:'Private key file', privateKeyFile:'C:\\keys\\remote' }]
+  } };
+  const response = await transfer('import', exported);
+  assert.equal(response.status, 200);
+  const result = await response.json();
+  const staged = result.configuration;
+  assert.deepEqual(result.addedConnections, ['Archive']);
+  assert.deepEqual(staged.sqlConnections.map(item => [item.id, item.name, item.server]), [
+    ['local-prod', 'Production DB', 'LOCALSQL'], ['shared-id', 'Local reporting', 'LOCALREPORT'], ['remote-new', 'Archive', 'ARCHIVESQL']
+  ]);
+  assert.deepEqual(staged.sftpServers.map(item => [item.id, item.host]), [['local-sftp', 'local-files']]);
+  assert.deepEqual(staged.flowChecks.map(check => check.connectionId), ['local-prod', 'shared-id', 'remote-new']);
+  assert.equal(staged.sqlSignals[0].connectionId, 'local-prod');
+  assert.deepEqual(staged.portalAdmins, ['DOMAIN\\Me']);
+  assert.deepEqual(staged.connection, { timeout:60 });
+  assert.equal(await readFile(file, 'utf8'), original, 'Import must not write until Save configuration');
+  assert.equal((await transfer('', staged)).status, 200);
+  const stored = JSON.parse(await readFile(file, 'utf8'));
+  assert.deepEqual(stored.portalAdmins, ['DOMAIN\\Me']);
+  assert.deepEqual(stored.sqlConnections.map(item => item.server), ['LOCALSQL', 'LOCALREPORT', 'ARCHIVESQL']);
+  assert.deepEqual(stored.flowChecks.map(check => check.name), ['By name', 'By id', 'New connection']);
+});
+
 test('Configuration transfer preserves DPAPI credentials and rejects undecryptable imports', async t => {
   if (process.platform !== 'win32') return t.skip('Windows DPAPI is required.');
   const directory = await mkdtemp(join(tmpdir(), 'signal-config-secret-transfer-'));
@@ -469,12 +607,22 @@ test('Configuration transfer preserves DPAPI credentials and rejects undecryptab
   assert.ok(exported.configuration.sqlConnections[0].protectedSecret);
   assert.ok(exported.configuration.sftpServers[0].protectedSecret);
   assert.equal('protectedSecret' in publicConfig.sqlConnections[0], false);
+  const matched = structuredClone(exported);
+  matched.configuration.sqlConnections[0].protectedSecret = 'not-a-dpapi-secret';
+  const before = JSON.parse(await readFile(file, 'utf8'));
+  const matchedResponse = await transfer('import', matched);
+  assert.equal(matchedResponse.status, 200, 'A connection that exists on this machine is kept, so its imported credential is ignored');
+  const keptStaged = (await matchedResponse.json()).configuration;
+  assert.equal(keptStaged.sqlConnections[0].hasSecret, true);
+  assert.equal('protectedSecret' in keptStaged.sqlConnections[0], false);
+  assert.equal((await api.save(keptStaged)).status, 200);
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).sqlConnections[0]._secret, before.sqlConnections[0]._secret);
+  assert.equal((await api.save({ ...config, sqlConnections:[], sftpServers:[] })).status, 200);
   const invalid = structuredClone(exported);
   invalid.configuration.sqlConnections[0].protectedSecret = 'not-a-dpapi-secret';
   const bad = await transfer('import', invalid);
   assert.equal(bad.status, 400);
   assert.match((await bad.json()).message, /same Windows account and machine/);
-  assert.equal((await api.save({ ...config, sqlConnections:[], sftpServers:[] })).status, 200);
   const stagedResponse = await transfer('import', exported);
   assert.equal(stagedResponse.status, 200);
   const staged = (await stagedResponse.json()).configuration;
@@ -506,7 +654,7 @@ test('Portable configuration transfer requires credentials to be re-entered on t
     ]
   };
   assert.equal((await source.save(config)).status, 200);
-  assert.equal((await destination.save({ ...config, sqlConnections:[{ ...config.sqlConnections[0], password:'destination-password' }] })).status, 200);
+  assert.equal((await destination.save({ ...config, sqlConnections:[], sftpServers:[] })).status, 200);
   const transfer = (api, action, body) => fetch(`http://127.0.0.1:${api.server.address().port}/api/admin/configuration/${action}`, {
     method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify(body)
   });
@@ -541,6 +689,14 @@ test('Portable configuration transfer requires credentials to be re-entered on t
   assert.ok(stored.sftpServers[0]._secret);
   assert.equal('requiresPassword' in stored.sqlConnections[0], false);
   assert.equal('requiresPassword' in stored.sftpServers[0], false);
+  const again = await transfer(destination, 'import', exported);
+  assert.equal(again.status, 200);
+  const keptStaged = (await again.json()).configuration;
+  assert.ok([...keptStaged.sqlConnections, ...keptStaged.sftpServers].every(item => !item.requiresPassword), 'Connections already on this machine keep their saved passwords');
+  assert.equal((await destination.save(keptStaged)).status, 200);
+  const kept = JSON.parse(await readFile(destinationFile, 'utf8'));
+  assert.deepEqual(kept.sqlConnections.map(item => item._secret), stored.sqlConnections.map(item => item._secret));
+  assert.deepEqual(kept.sftpServers.map(item => item._secret), stored.sftpServers.map(item => item._secret));
   const invalid = structuredClone(exported);
   invalid.configuration.sqlConnections[0].protectedSecret = 'not-a-dpapi-secret';
   assert.equal((await transfer(destination, 'import', invalid)).status, 400);
@@ -594,6 +750,21 @@ test('Flow query table identification handles SQL names, comments and literals',
     ['SELECT * FROM OPENJSON(@sn)', null],
     ['SELECT * FROM #temp', '#temp']
   ]) assert.equal(firstFlowQueryTable(query), expected, query);
+});
+
+test('Flow sample queries bind @sn, ignore their comments and follow the file check mode', () => {
+  for (const checkFileExists of [false, true]) {
+    const sample = sampleFlowQuery({ checkFileExists });
+    const code = sample.slice(sample.indexOf('*/') + 2);
+    assert.equal(firstFlowQueryTable(sample), 'dbo.ffSerialNumber');
+    assert.match(code, /WHERE sn\.Value = @sn;/);
+    assert.doesNotMatch(code, /DECLARE\s+@sn/i);
+    assert.doesNotMatch(code, /'[^'\r\n]*@sn/);
+  }
+  assert.match(sampleFlowQuery(), /Result set 2/);
+  assert.match(sampleFlowQuery(), /double-click opens ffUnit/);
+  assert.match(sampleFlowQuery({ checkFileExists: true }), /FIRST COLUMN of the FIRST ROW/);
+  assert.match(sampleFlowQuery({ checkFileExists: true }), /\\\\server\\share\\ABC123\.xml/);
 });
 
 test('Flow execution uses saved queries and bound serial numbers with independent results', async t => {
@@ -730,6 +901,113 @@ test('Flow file checks search the configured path for the first returned column 
   assert.match(results.Escape.error,/not a plain file name/);
   assert.match(results.BadPath.error,/Unable to access network path/);
   for(const name of ['Blank','Escape','BadPath'])assert.equal(results[name].hasRecords,null);
+});
+
+test('Flow file checks can use a file-based impersonation to access the network path', async t => {
+  if (process.platform !== 'win32') return t.skip('Windows DPAPI is required.');
+  const directory=await mkdtemp(join(tmpdir(),'signal-flow-impersonation-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const calls=[];
+  const api=await serveConfiguration(t,join(directory,'configuration.json'),{
+    platform:'win32',
+    sqlOperation:async settings=>JSON.stringify({hasRecords:true,firstValue:{Found:'SN-1.xml',Missing:'SN-2.xml',Denied:'denied.xml'}[settings.server]}),
+    fileOperation:async (credentials,operation,path,options)=>{
+      calls.push({credentials,operation,path,options});
+      if(options?.name==='denied.xml')throw new Error('Access denied');
+      return {found:options?.name==='SN-1.xml'};
+    }
+  });
+  const share='\\\\fs\\drop';
+  const check=(name,extra={})=>({name,server:name,database:'DB',query:'SELECT FileName FROM Units WHERE SN = @sn',checkFileExists:true,filePath:share,impersonationId:'imp',...extra});
+  const base={connection:{timeout:30},paths:[],fileSignals:[],sqlSignals:[],sqlConnections:[],sftpServers:[],
+    fileImpersonations:[{id:'imp',name:'Share reader',username:'DOMAIN\\reader',description:'',password:'share-password'}]};
+  for(const impersonationId of ['missing','__select__']){
+    const rejected=await api.save({...base,flowChecks:[check('Found',{impersonationId})]});
+    assert.equal(rejected.status,400);
+    assert.match((await rejected.json()).message,/Select an existing file-based impersonation for flow check "Found"/);
+  }
+  assert.equal((await api.save({...base,flowChecks:[check('Found'),check('Missing'),check('Denied'),check('Plain',{checkFileExists:false,filePath:''})]})).status,200);
+  const saved=await (await api.get()).json();
+  assert.deepEqual(saved.flowChecks.map(item=>item.impersonationId),['imp','imp','imp',undefined],'The impersonation is kept only for file checks');
+  const response=await fetch(`http://127.0.0.1:${api.server.address().port}/api/flow-checking`,{
+    method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({serialNumber:'SN-1'})
+  });
+  const results=Object.fromEntries((await response.json()).results.map(result=>[result.name,result]));
+  assert.deepEqual(results.Found,{name:'Found',hasRecords:true,error:null,filePath:join(share,'SN-1.xml')});
+  assert.deepEqual(results.Missing,{name:'Missing',hasRecords:false,error:null,source:join(share,'SN-2.xml')});
+  assert.match(results.Denied.error,/Access denied/);
+  assert.equal(results.Denied.hasRecords,null);
+  assert.equal(calls.length,3);
+  assert.ok(calls.every(call=>call.operation==='exists'&&call.path===share&&
+    call.credentials.username==='DOMAIN\\reader'&&call.credentials.password==='share-password'));
+  const used=await api.save({...base,fileImpersonations:[],flowChecks:[check('Found')]});
+  assert.equal(used.status,400,'An impersonation used by a flow check cannot be removed');
+});
+
+test('SFTP signals persist with their SFTP server and are monitored through an SFTP session', async t => {
+  const directory=await mkdtemp(join(tmpdir(),'signal-sftp-signals-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const now=Date.now();
+  const sessions=[];
+  const tree={
+    '/out/wip':[{name:'a.json',file:true,directory:false,size:2,birthtimeMs:now-60000,modifiedMs:now-60000},{name:'sub',file:false,directory:true}],
+    '/out/wip/sub':[{name:'b.json',file:true,directory:false,size:8,birthtimeMs:now-30000,modifiedMs:now-30000}]
+  };
+  const api=await serveConfiguration(t,join(directory,'configuration.json'),{
+    sftpAccess:async (server,secret)=>{
+      const session={server,secret,closed:false,reads:[]};
+      sessions.push(session);
+      return {
+        posix:true,
+        list:async path=>{ if(!tree[path])throw new Error('No such file'); return tree[path]; },
+        read:async path=>{ session.reads.push(path); return path.endsWith('b.json')?'{"needle":1}':'{}'; },
+        close:()=>{ session.closed=true; }
+      };
+    }
+  });
+  const server={id:'partner',name:'Partner',host:'sftp.example',port:2222,username:'svc',authentication:'Private key file',privateKeyFile:'C:\\keys\\id_ed25519',password:''};
+  const signal={...newFileSignal(),code:'PARTNER_OUT',pattern:'*.json',format:'JSON',failedWhen:'Parse error',sftpServerId:'partner',
+    paths:[{role:'WIP / Active',path:'/out/wip',subfolders:true}]};
+  const base={connection:{timeout:30},paths:[],flowChecks:[],fileSignals:[],sqlSignals:[],sqlConnections:[],sftpServers:[server]};
+  for(const sftpServerId of ['missing','']){
+    const rejected=await api.save({...base,sftpSignals:[{...signal,sftpServerId}]});
+    assert.equal(rejected.status,400);
+    assert.match((await rejected.json()).message,/Select an existing SFTP server for signal "PARTNER_OUT"/);
+  }
+  assert.equal((await api.save({...base,sftpSignals:[signal,{...signal,code:'partner_out'}]})).status,400,'SFTP signal codes are unique');
+  assert.equal((await api.save({...base,sftpSignals:[signal]})).status,200);
+  assert.equal((await (await api.get()).json()).sftpSignals[0].sftpServerId,'partner');
+  const used=await api.save({...base,sftpServers:[],sftpSignals:[signal]});
+  assert.equal(used.status,400,'An SFTP server used by a signal cannot be removed');
+
+  const root=`http://127.0.0.1:${api.server.address().port}`;
+  const list=await (await fetch(`${root}/api/monitoring`)).json();
+  assert.deepEqual(list.find(item=>item.code==='PARTNER_OUT'),{code:'PARTNER_OUT',description:'',group:'ERP',direction:'Inbound',tileOrder:0,
+    colour:signal.colour,autoRefresh:60,type:'sftp',server:'Partner',host:'sftp.example'});
+  assert.equal((await fetch(`${root}/api/monitoring/PARTNER_OUT?hours=24`)).status,404,'SFTP signals are not served as local file signals');
+
+  const result=await (await fetch(`${root}/api/monitoring-sftp/PARTNER_OUT?hours=24`)).json();
+  assert.equal(result.status,'OK');
+  assert.equal(result.count,2);
+  assert.deepEqual(result.paths[0].files.map(file=>file.name),['a.json','sub/b.json']);
+  assert.equal(sessions.length,1);
+  assert.equal(sessions[0].server.host,'sftp.example');
+  assert.equal(sessions[0].server._secret,undefined,'The encrypted secret is not handed to the SFTP client');
+  assert.equal(sessions[0].secret,'');
+  assert.deepEqual(sessions[0].reads.sort(),['/out/wip/a.json','/out/wip/sub/b.json']);
+  assert.ok(sessions.every(session=>session.closed));
+
+  const fileId=result.paths[0].files.find(file=>file.name==='sub/b.json').id;
+  const content=await fetch(`${root}/api/monitoring-sftp/PARTNER_OUT/files/${fileId}`);
+  assert.equal(await content.text(),'{"needle":1}');
+  const search=await (await fetch(`${root}/api/monitoring-sftp/PARTNER_OUT/search?q=needle`)).json();
+  assert.deepEqual(search.matches,[fileId]);
+  assert.ok(sessions.every(session=>session.closed),'Every SFTP session is closed after use');
+
+  tree['/out/wip']=undefined;
+  const unreadable=await (await fetch(`${root}/api/monitoring-sftp/PARTNER_OUT?hours=24`)).json();
+  assert.equal(unreadable.status,'Unknown');
+  assert.equal(unreadable.paths[0].error,'Unable to read this path or its file details.');
 });
 
 test('Empty flow results report the query table or configured file path', async t => {
@@ -1055,6 +1333,8 @@ test('Portal Admin allowlist blocks other and spoofed identities', async t => {
   assert.equal(blocked.status, 403);
   const allowed = await fetch(`${base}/api/admin/runtime-user`, { headers: { 'X-IIS-User': 'DOMAIN\\Alice' } });
   assert.equal(allowed.status, 200);
+  const runQuery = await fetch(`${base}/api/admin/run-sql-signal-query`, { method:'POST', headers: { 'X-IIS-User': 'DOMAIN\\Bob', 'Content-Type':'application/json' }, body:'{}' });
+  assert.equal(runQuery.status, 403);
 });
 
   async function serveConfiguration(t, configurationFile, options = {}) {

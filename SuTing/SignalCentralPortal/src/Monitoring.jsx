@@ -23,7 +23,10 @@ function ago(value, now) {
   return `${Math.round(minutes / 1440)} d ago`;
 }
 
-const signalKey = signal => `${signal.type === 'sql' ? 'sql' : 'file'}:${signal.code}`;
+const signalKey = signal => `${signal.type || 'file'}:${signal.code}`;
+// File and SFTP signals share the file-browser API shape under different prefixes.
+const filesApi = signal => signal.type === 'sftp' ? '/api/monitoring-sftp' : '/api/monitoring';
+const typeName = signal => ({ sql: 'SQL', sftp: 'SFTP' })[signal.type] || 'FILE';
 
 async function jsonResponse(response) {
   const data = await response.json();
@@ -49,8 +52,8 @@ function SqlResults({ signal, result, refreshing, onClose }) {
   </dialog>;
 }
 
-async function fileContent(code, id, signal) {
-  const response = await fetch(`/api/monitoring/${encodeURIComponent(code)}/files/${id}`, { cache: 'no-store', signal });
+async function fileContent(signalConfig, id, signal) {
+  const response = await fetch(`${filesApi(signalConfig)}/${encodeURIComponent(signalConfig.code)}/files/${id}`, { cache: 'no-store', signal });
   if (!response.ok) {
     const data = await response.json();
     throw new Error(data.message || 'Unable to read the file.');
@@ -78,7 +81,7 @@ function FileBrowser({ signal, result, onClose, onRefresh }) {
     setMatches(null);
     const timer = setTimeout(async () => {
       try {
-        const data = await fetch(`/api/monitoring/${encodeURIComponent(signal.code)}/search?q=${encodeURIComponent(search)}`, { cache: 'no-store', signal: controller.signal }).then(jsonResponse);
+        const data = await fetch(`${filesApi(signal)}/${encodeURIComponent(signal.code)}/search?q=${encodeURIComponent(search)}`, { cache: 'no-store', signal: controller.signal }).then(jsonResponse);
         if (!Array.isArray(data.matches)) throw new Error('Invalid search result.');
         if (!controller.signal.aborted) setMatches(new Set(data.matches));
       } catch (error) {
@@ -86,7 +89,7 @@ function FileBrowser({ signal, result, onClose, onRefresh }) {
       }
     }, 300);
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [query, result, signal.code]);
+  }, [query, result, signal]);
   const openFile = async (file, trigger) => {
     previewTrigger.current = trigger;
     contentRequest.current?.abort();
@@ -94,7 +97,7 @@ function FileBrowser({ signal, result, onClose, onRefresh }) {
     contentRequest.current = controller;
     setPreviewFile(file); setContent(null); setContentError(''); setLoadingContent(true);
     try {
-      const text = await fileContent(signal.code, file.id, controller.signal);
+      const text = await fileContent(signal, file.id, controller.signal);
       if (!controller.signal.aborted) setContent({ name: file.name, text });
     } catch (error) {
       if (!controller.signal.aborted) setContentError(error.message);
@@ -110,7 +113,7 @@ function FileBrowser({ signal, result, onClose, onRefresh }) {
   };
   return <><dialog className="content-dialog signal-files-dialog" ref={element => { if (element && !element.open) element.showModal(); }} onCancel={onClose} onClose={onClose} aria-labelledby="signal-files-heading">
     <div className="signal-files-header">
-      <div><p className="signal-dialog-eyebrow">FILE-BASED SIGNAL</p><h2 id="signal-files-heading">{signal.code} files</h2><p>Browse matching files across configured paths.</p></div>
+      <div><p className="signal-dialog-eyebrow">{signal.type === 'sftp' ? 'SFTP SIGNAL' : 'FILE-BASED SIGNAL'}</p><h2 id="signal-files-heading">{signal.code} files</h2><p>{signal.type === 'sftp' ? `Browse matching files on SFTP server ${signal.server}.` : 'Browse matching files across configured paths.'}</p></div>
       <div className="monitoring-actions"><button className="refresh-button" onClick={onRefresh}>Refresh files</button><button className="cancel-button" onClick={onClose}>Close</button></div>
     </div>
     <label className="signal-file-search">Search files and contents<input value={query} onChange={event => setQuery(event.target.value)} placeholder="Search filename or content"/></label>
@@ -184,7 +187,7 @@ export default function Monitoring() {
       setRefreshing(current => ({ ...current, [key]: true }));
       clearTimeout(timers.get(key));
       try {
-        const url = signal.type === 'sql' ? `/api/monitoring-sql/${encodeURIComponent(signal.code)}?hours=${hours}` : `/api/monitoring/${encodeURIComponent(signal.code)}?hours=${hours}`;
+        const url = signal.type === 'sql' ? `/api/monitoring-sql/${encodeURIComponent(signal.code)}?hours=${hours}` : `${filesApi(signal)}/${encodeURIComponent(signal.code)}?hours=${hours}`;
         const data = await fetch(url, { cache: 'no-store', signal: controller.signal }).then(jsonResponse);
         if (!controller.signal.aborted) setResults(current => ({ ...current, [key]: data }));
       } catch (error) {
@@ -216,7 +219,8 @@ export default function Monitoring() {
         const reasons = [...(isSql && result?.errorMessage ? [result.errorMessage] : []), ...(result?.reasons || [])];
         const contents = <>
           {isSql && <span className="tile-connection"><span>Server: {signal.server}</span><span>Database: {signal.database}</span></span>}
-          <span className="tile-heading"><strong title={signal.code}>{signal.code}</strong><span>{isSql ? 'SQL' : 'FILE'} · {signal.direction === 'Inbound' ? 'IN' : 'OUT'}</span></span>
+          {signal.type === 'sftp' && <span className="tile-connection"><span title={signal.host}>SFTP: {signal.server}</span></span>}
+          <span className="tile-heading"><strong title={signal.code}>{signal.code}</strong><span>{typeName(signal)} · {signal.direction === 'Inbound' ? 'IN' : 'OUT'}</span></span>
           <span className="tile-description">{signal.description}</span>
           <span className="tile-count">{!isSql && <><span className="tile-number">{result?.count ?? '—'}</span>{' '}</>}<span className="tile-status">{status}</span></span>
           {!isSql && <span className="tile-meta" title={result?.latest ? `Latest arrival ${new Date(result.latest).toLocaleString()}` : undefined}>{result?.latest ? `Last file ${ago(result.latest, now)}` : 'No arrival available'}</span>}
@@ -226,12 +230,12 @@ export default function Monitoring() {
         </>;
         return <article className={`monitoring-tile ${statusClass(result?.status)}`} style={{ '--tile-colour': signal.colour }} key={key}>
           <button className="signal-tile-main" onClick={() => setSelected(key)} aria-label={isSql ? `Open ${signal.code} SQL query results` : `Open ${signal.code} files`}>{contents}</button>
-          <span className="tile-refresh-announcement" role="status">{refreshing[key] ? `Refreshing ${signal.code} ${isSql ? 'SQL' : 'file'} signal` : ''}</span>
+          <span className="tile-refresh-announcement" role="status">{refreshing[key] ? `Refreshing ${signal.code} ${isSql ? 'SQL' : signal.type === 'sftp' ? 'SFTP' : 'file'} signal` : ''}</span>
           <button className="tile-refresh" aria-label={`Refresh ${signal.code}${isSql ? ' SQL signal' : ''}`} disabled={!!refreshing[key]} onClick={() => refreshers.current[key]?.()}>↻</button>
         </article>;
   };
   const reasonsOf = signal => { const result = results[signalKey(signal)]; return [...(signal.type === 'sql' && result?.errorMessage ? [result.errorMessage] : []), ...(result?.reasons || [])]; };
-  const typeLabel = signal => `${signal.type === 'sql' ? 'SQL' : 'FILE'} · ${signal.direction === 'Inbound' ? 'IN' : 'OUT'}`;
+  const typeLabel = signal => `${typeName(signal)} · ${signal.direction === 'Inbound' ? 'IN' : 'OUT'}`;
   const tickerLayout = () => {
     const latestOf = signal => { const latest = results[signalKey(signal)]?.latest; return latest ? new Date(latest).getTime() : 0; };
     const problems = visible.filter(signal => statusOf(signal) in SEVERITY)

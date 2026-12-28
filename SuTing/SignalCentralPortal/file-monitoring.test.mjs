@@ -73,9 +73,13 @@ test('File monitoring applies time, path, format and error rules without partial
   assert.equal(result.paths[0].files.length, 1);
   result = await inspectFileSignal(signal, 1, created + 2.5 * 60000);
   assert.equal(result.status, 'Overdue');
+  assert.deepEqual(result.reasons, ['No matching file arrived within the configured overdue interval of 2 minutes.']);
   result = await inspectFileSignal({ ...signal, failedWhen: 'Stay in WIP too long' }, 1, created + 4 * 60000);
   assert.equal(result.status, 'Failed');
-  assert.match(result.reasons.join(' '), /WIP/);
+  assert.deepEqual(result.reasons, [
+    'A file has stayed in WIP longer than the configured maximum of 3 minutes.',
+    'No matching file arrived within the configured overdue interval of 2 minutes.'
+  ]);
   result = await inspectFileSignal({ ...signal, maxWip: 0 }, 1, created + 6 * 60000);
   assert.equal(result.status, 'Overdue');
   assert.doesNotMatch(result.reasons.join(' '), /Expected signal/);
@@ -96,6 +100,7 @@ test('File monitoring applies time, path, format and error rules without partial
   assert.equal(result.count, null);
   result = await inspectFileSignal({ ...signal, paths: [{ role: 'WIP / Active', path: archive, subfolders: false }] }, 1);
   assert.equal(result.status, 'Overdue');
+  assert.deepEqual(result.reasons, ['No matching file arrived within the configured overdue interval of 2 minutes.']);
   assert.doesNotMatch(result.reasons.join(' '), /Expected signal/);
 });
 
@@ -130,6 +135,9 @@ test('Each failure rule reports only selected conditions, including any-of', asy
   assert.equal(exact.status, 'OK');
   const exceeded = await inspectFileSignal({ ...signal, failedWhen: 'Stay in WIP too long' }, 24, created + 60001);
   assert.equal(exceeded.status, 'Failed');
+  assert.deepEqual(exceeded.reasons, ['A file has stayed in WIP longer than the configured maximum of 1 minute.']);
+  const overdue = await inspectFileSignal({ ...signal, maxWip: 0, overdue: 1, failedWhen: 'Stay in WIP too long' }, 24, created + 120000);
+  assert.deepEqual(overdue.reasons, ['No matching file arrived within the configured overdue interval of 1 minute.']);
 });
 
 test('File impersonation credentials apply to monitoring, content search and file viewing', async t => {
@@ -189,6 +197,7 @@ test('File impersonation credentials apply to monitoring, content search and fil
   const portable = await (await post('/api/admin/configuration/export', { ...visible, portable:true })).json();
   assert.equal(portable.configuration.fileImpersonations[0].requiresPassword, true);
   assert.doesNotMatch(JSON.stringify(portable), /private-password|protectedSecret/);
+  assert.equal((await post('/api/admin/configuration', { ...visible, fileSignals:[], fileImpersonations:[] })).status, 200);
   const imported = await post('/api/admin/configuration/import', portable);
   assert.equal(imported.status, 200);
   const staged = (await imported.json()).configuration;
