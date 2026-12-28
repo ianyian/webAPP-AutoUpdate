@@ -8,6 +8,7 @@ import { transformWithOxc } from 'vite';
 import { validateFileSignals, validateSftpSignals, validateSqlSignals, monitoringGroups, monitoringDirections, monitoringFormats, monitoringRoles, monitoringFailures, monitoringColours, sqlAuthentications, sftpAuthentications, newFileSignal, newSftpSignal } from '../monitoring-settings.mjs';
 import { defaultFlowTypeId, defaultFlowTypes } from '../flow-types.mjs';
 import { sampleFlowQuery } from '../flow-sample-query.mjs';
+import { describeChanges } from './admin-changes.js';
 
 const source = (await readFile(new URL('./main.jsx', import.meta.url), 'utf8'))
   .replace(/^import .*;$/gm, '');
@@ -18,9 +19,10 @@ const { code } = await transformWithOxc(source, 'main.jsx', {
 function renderPage(hash, adUser='') {
   const buttons = [];
   const openedTabs = [];
+  const location = { hash };
   let root;
   const context = vm.createContext({
-    validateFileSignals, validateSftpSignals, validateSqlSignals, defaultFlowTypeId, defaultFlowTypes, MonitoringSettings: () => null, AppUpdate: () => null, Settings: () => null, watchTheme: () => () => {}, VersionBadge: () => null, Monitoring: () => React.createElement('h1', null, 'Signals'),
+    validateFileSignals, validateSftpSignals, validateSqlSignals, defaultFlowTypeId, defaultFlowTypes, MonitoringSettings: () => null, AppUpdate: () => null, FileBrowser: () => null, Monitoring: () => null, describeChanges, Settings: () => null, watchTheme: () => () => {}, VersionBadge: () => null, Monitoring: () => React.createElement('h1', null, 'Signals'),
     React: {
       ...React,
       createElement(type, props, ...children) {
@@ -29,42 +31,35 @@ function renderPage(hash, adUser='') {
       }
     },
     useState: React.useState,
+    useRef: React.useRef,
     useEffect: React.useEffect,
     adUser,
     window: {
-      location: { hash },
+      location,
       open(url, target) { openedTabs.push({ url, target }); }
     },
     document: { getElementById() { return {}; } },
     createRoot() { return { render(element) { root = element; } }; }
   });
   vm.runInContext(code, context);
-  root = vm.runInContext(`getRoute()==='admin'?React.createElement(Admin,{canAdmin:true}):React.createElement(Landing,{canAdmin:true,adUser})`, context);
+  root = vm.runInContext(`getRoute()==='admin'?React.createElement(Landing,{canAdmin:true,adUser,page:'admin'}):React.createElement(Landing,{canAdmin:true,adUser})`, context);
   const html = renderToStaticMarkup(root);
-  return { html, buttons, openedTabs };
+  return { html, buttons, openedTabs, location };
 }
 
-for (const hash of ['', '#/flow-checking']) {
-  test(`Admin opens settings in a separate tab from ${hash || 'home'}`, () => {
-    const page = renderPage(hash);
-    const admin = page.buttons.find(button => button.props.className === 'admin-button');
-    assert.ok(admin, 'Admin button is present');
-    admin.props.onClick();
-    assert.equal(page.openedTabs.length, 1);
-    assert.equal(page.openedTabs[0].target, '_blank');
+test('Admin opens in the same tab', () => {
+  const page = renderPage('');
+  const admin = page.buttons.find(button => button.props.className?.includes('admin-button'));
+  assert.ok(admin, 'Admin button is present');
+  admin.props.onClick();
+  assert.equal(page.openedTabs.length, 0);
+  assert.equal(page.location.hash, '#/admin');
 
-    const settings = renderPage(page.openedTabs[0].url).html;
-    assert.match(settings, /<h1>Administration<\/h1>/);
-    assert.doesNotMatch(settings, /Flow check timeout/);
-    assert.match(settings, /SQL Server connections/);
-    assert.match(settings, /SQL Server connection/);
-    assert.match(settings, /Network file paths/);
-    assert.match(settings, /Export for another machine/);
-    assert.match(settings, /DISPLAY NAME/);
-    assert.match(settings, /NETWORK PATH/);
-    assert.doesNotMatch(settings, /CENTRAL COMMAND/);
-  });
-}
+  const settings = renderPage(page.location.hash).html;
+  assert.match(settings, /<h1>Administration<\/h1>/);
+  for (const section of ['Signals and connections', 'Flow checks', 'Network file paths', 'Who can open Admin', 'Application update', 'Files', 'Export and import']) assert.match(settings, new RegExp(`<h2>${section}</h2>`));
+  assert.match(settings, /Export without passwords/);
+});
 
 test('Existing slashless Admin links still display settings', () => {
   assert.match(renderPage('#admin').html, /<h1>Administration<\/h1>/);
@@ -118,6 +113,8 @@ test('Connection editors render portable credential prompts without affecting th
     inputs = [];
     return renderToStaticMarkup(React.createElement(component, props));
   };
+  render();
+  buttons.find(button => button.children.includes('Connections')).props.onClick();
   assert.match(render(), /File-based Impersonation/);
   buttons.find(button => button.children.includes('Edit / Test')).props.onClick();
   assert.match(render(), /Shared path to test/);
@@ -160,13 +157,13 @@ function componentControls(fetch, configuration = {
 }, component = 'Admin') {
   const state = [];
   let index = 0;
-  let effectDependencies;
-  let cleanup;
+  const effects = [];
+  let effectIndex = 0;
   const events = new Map();
   const confirmations = [];
   let confirmResult = true;
   const context = vm.createContext({
-    validateFileSignals, validateSftpSignals, validateSqlSignals, defaultFlowTypeId, defaultFlowTypes, sampleFlowQuery, MonitoringSettings: () => null, AppUpdate: () => null, VersionBadge: () => null,
+    validateFileSignals, validateSftpSignals, validateSqlSignals, defaultFlowTypeId, defaultFlowTypes, sampleFlowQuery, MonitoringSettings: () => null, AppUpdate: () => null, FileBrowser: () => null, Monitoring: () => null, describeChanges, VersionBadge: () => null,
     React,
     AbortController,
     useState(initial) {
@@ -174,11 +171,15 @@ function componentControls(fetch, configuration = {
       if (!(slot in state)) state[slot] = initial;
       return [state[slot], value => { state[slot] = typeof value === 'function' ? value(state[slot]) : value; }];
     },
+    useRef(initial) {
+      const slot = index++;
+      return state[slot] ??= { current: initial };
+    },
     useEffect(effect, dependencies) {
-      if (!effectDependencies || dependencies.some((value, index) => value !== effectDependencies[index])) {
-        cleanup?.();
-        effectDependencies = [...dependencies];
-        cleanup = effect();
+      const slot = effectIndex++, previous = effects[slot];
+      if (!previous || dependencies.some((value, position) => value !== previous.dependencies[position])) {
+        previous?.cleanup?.();
+        effects[slot] = { dependencies: [...dependencies], cleanup: effect() };
       }
     },
     fetch(url, options) {
@@ -203,6 +204,7 @@ function componentControls(fetch, configuration = {
   vm.runInContext(code, context);
   const render = () => {
     index = 0;
+    effectIndex = 0;
     const tree = vm.runInContext(`${component}()`, context);
     const nodes = [];
     function visit(node) {
@@ -294,6 +296,8 @@ test('Save sends network paths to the API before reporting success', async () =>
     return { ok: true, json: async () => ({ success: true, portalAdmins: [] }) };
   });
   await render.ready();
+  assert.equal(render().nodes.find(node => node.props?.className === 'save-button'), undefined, 'Nothing to save without a change');
+  render().nodes.find(node => node.props?.['aria-label'] === 'Display name 1').props.onChange({ target: { value: 'Archive Share 2' } });
   const save = render().nodes.find(node => node.props?.className === 'save-button');
   const saving = save.props.onClick();
   assert.ok(!render().html.includes('Configuration saved'), 'Do not report success before the API responds');
@@ -303,7 +307,7 @@ test('Save sends network paths to the API before reporting success', async () =>
   assert.equal(requests[0].options.method, 'POST');
   const body = JSON.parse(requests[0].options.body);
   assert.equal(body.paths.length, 2);
-  assert.equal(body.paths[0].name, 'Archive Share');
+  assert.equal(body.paths[0].name, 'Archive Share 2');
   assert.deepEqual(body.portalAdmins, []);
   assert.ok(render().html.includes('Configuration saved'));
 });
@@ -335,6 +339,7 @@ test('Failed save shows the API error and never claims configuration was saved',
     json: async () => ({ success: false, message: 'Configuration file is not writable.' })
   }));
   await render.ready();
+  render().nodes.find(node => node.props?.['aria-label'] === 'Display name 1').props.onChange({ target: { value: 'Archive Share 2' } });
   await render().nodes.find(node => node.props?.className === 'save-button').props.onClick();
   assert.ok(render().html.includes('Configuration file is not writable.'));
   assert.ok(!render().html.includes('Configuration saved'));
@@ -348,8 +353,9 @@ test('Admin reloads saved configuration and Cancel restores persisted values', a
   const render = componentControls(async () => { throw new Error('Unexpected request'); }, configuration);
   await render.ready();
   assert.ok(render().html.includes('Production'));
-  assert.doesNotMatch(render().html, /Flow check timeout/);
-  await render().nodes.find(node => node.type === 'button' && node.props.children === 'Cancel').props.onClick();
+  render().nodes.find(node => node.props?.['aria-label'] === 'Display name 1').props.onChange({ target: { value: 'Changed' } });
+  assert.match(render().html, /1 unsaved change/);
+  await render().nodes.find(node => node.type === 'button' && node.props.children === 'Discard').props.onClick();
   assert.ok(render().html.includes('Production'));
 });
 

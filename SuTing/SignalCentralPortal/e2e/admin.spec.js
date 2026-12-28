@@ -57,14 +57,14 @@ test('Monitoring navigation shows configured tiles, filters and searchable file 
   await page.route('**/api/monitoring/*/search?*', route => route.fulfill({ json: { matches: ['file1'] } }));
   await page.goto(`${url}/#/`);
   const nav = page.locator('.sidebar nav');
-  await expect(page.getByRole('heading', { name:'Signals', exact:true })).toBeVisible();
+  await expect(page.locator('.signals-monitoring h1')).toBeVisible();
   await expect(nav.getByRole('button', { name:'Monitoring', exact:true })).toHaveClass(/active/);
   await expect(nav.getByRole('button', { name:'Overview', exact:true })).toHaveCount(0);
   await expect(page.locator('.signal-tile-main')).toHaveCount(2);
   await expect(nav.getByRole('button', { name: 'Flow Checking' })).toBeVisible();
   await nav.getByRole('button', { name: 'Monitoring', exact: true }).click();
   await expect(page).toHaveURL(/#\/monitoring$/);
-  await expect(page.getByRole('heading', { name: 'Signals', exact: true })).toBeVisible();
+  await expect(page.locator('.signals-monitoring h1')).toBeVisible();
   await expect(page.locator('.signal-tile-main')).toHaveCount(2);
   await expect(page.locator('.signal-tile-main').first()).toContainText('FIRST');
   await expect(page.locator('.signal-tile-main').first()).toContainText('Failed');
@@ -242,14 +242,15 @@ test('Monitoring tile background follows status and updates on refresh', async (
   } }));
   await page.goto(`${url}/#/monitoring`);
   const tile = page.locator('.monitoring-tile');
+  const lamp = tile.locator('.tile-lamp');
   await expect(tile).toContainText('Failed');
-  await expect(tile).toHaveCSS('background-color', 'rgb(198, 40, 40)');
-  // Every status has its own colour so a wall screen reads at a glance (Overdue amber, Unknown grey).
-  for (const [next, colour] of [['OK', 'rgb(35, 122, 59)'], ['Overdue', 'rgb(178, 106, 0)'], ['Unknown', 'rgb(91, 102, 118)'], ['Failed', 'rgb(198, 40, 40)']]) {
+  await expect(tile).toHaveCSS('background-color', 'rgb(195, 18, 47)');
+  // A problem colours the whole tile; a healthy tile stays white with a green lamp.
+  for (const [next, colour, part] of [['OK', 'rgb(27, 122, 69)', lamp], ['Overdue', 'rgb(245, 168, 0)', tile], ['Unknown', 'rgb(89, 99, 110)', tile], ['Failed', 'rgb(195, 18, 47)', tile]]) {
     status = next;
     await page.getByRole('button', { name: 'Refresh STATUS' }).click();
     await expect(tile).toContainText(next);
-    await expect(tile).toHaveCSS('background-color', colour);
+    await expect(part).toHaveCSS('background-color', colour);
   }
 });
 
@@ -333,30 +334,28 @@ test('Monitoring displays SQL and file signals with the same code independently'
   await page.goto(`${url}/#/monitoring`);
   const file = page.getByRole('button', { name:'Open ITEM files' });
   const sql = page.locator('.monitoring-tile').filter({ hasText:'SQL signal' });
-  await expect(file).toContainText('1 OK');
-  await expect(sql).toContainText('SQL Â· OUT');
-  await expect(sql.locator('.tile-connection')).toContainText(`Server: ${server}`);
-  await expect(sql.locator('.tile-connection')).toContainText(`Database: ${database}`);
-  await expect(file.locator('.tile-connection')).toHaveCount(0);
+  await expect(file).toContainText('OK');
+  await expect(file).toContainText('In WIP, last 24 h1');
+  await expect(sql).toContainText('SQL out');
+  await expect(sql).toContainText(`${server} / ${database}`);
+  await expect(file).not.toContainText(server);
   const layout = await sql.evaluate(tile => {
-    const connection = tile.querySelector('.tile-connection').getBoundingClientRect();
-    const heading = tile.querySelector('.tile-heading').getBoundingClientRect();
-    const box = tile.getBoundingClientRect();
-    return { connectionBottom:connection.bottom, headingTop:heading.top, tileHeight:box.height, scrollWidth:tile.scrollWidth, clientWidth:tile.clientWidth, scrollHeight:tile.scrollHeight, clientHeight:tile.clientHeight };
+    return { scrollWidth:tile.scrollWidth, clientWidth:tile.clientWidth };
   });
-  expect(layout.connectionBottom).toBeLessThanOrEqual(layout.headingTop);
-  expect(layout.tileHeight).toBeGreaterThan(120);
   expect(layout.scrollWidth).toBeLessThanOrEqual(layout.clientWidth);
-  expect(layout.scrollHeight).toBeLessThanOrEqual(layout.clientHeight);
   await expect(sql).toContainText('Failed');
   await expect(sql).toContainText('SQL failed detail');
-  await expect(sql).toHaveCSS('background-color', 'rgb(198, 40, 40)');
+  await expect(sql).toHaveCSS('background-color', 'rgb(195, 18, 47)');
   await expect(sql.getByRole('button', { name:'Open ITEM files' })).toHaveCount(0);
   sqlStatus = 'OK';
   await sql.getByRole('button', { name:'Refresh ITEM SQL signal' }).click();
   await expect(sql).toContainText('OK');
   await expect(sql).not.toContainText('SQL failed detail');
-  await expect(sql).toHaveCSS('background-color', 'rgb(35, 122, 59)');
+  await expect(sql.locator('.tile-lamp')).toHaveCSS('background-color', 'rgb(27, 122, 69)');
+  // With one shared SQL source the heading names it, not every tile.
+  await page.getByLabel('Dashboard layout').selectOption('category');
+  await expect(page.locator('.signal-group-heading')).toContainText(`${server} / ${database}`);
+  await expect(sql.locator('.tile-connection')).toHaveCount(0);
   expect(sqlRequests).toBe(2);
   await file.click();
   await expect(page.getByRole('dialog', { name:'ITEM files' })).toBeVisible();
@@ -428,7 +427,7 @@ test('Monitoring reads configured files through the real API', async ({ page }) 
   try {
     await page.goto(`${url}/#/monitoring`);
     const tile = page.getByRole('button', { name: 'Open LIVE files' });
-    await expect(tile).toContainText('1 OK');
+    await expect(tile).toContainText('In WIP, last 24 h1');
     await tile.click();
     const dialog = page.getByRole('dialog', { name: 'LIVE files' });
     await dialog.getByLabel('Search files and contents').fill('actual file content');
@@ -466,7 +465,7 @@ test('Folder monitoring shows saved folders and refreshes counts', async ({ page
   const initial = requests;
   await section.getByRole('button', { name: 'Refresh' }).click();
   await expect(rows.first().locator('td').nth(2)).toHaveText('3');
-  await expect(rows.first().locator('td').nth(2)).toHaveCSS('color','rgb(198, 40, 40)');
+  await expect(rows.first().locator('td').nth(2)).toHaveCSS('color','rgb(169, 15, 40)');
   expect(requests).toBeGreaterThan(initial);
   const afterRefresh = requests;
   folders[1].fileCount = 10;
@@ -497,25 +496,22 @@ test('Folder monitoring shows empty configuration and reports API failures', asy
 test('Retired FAI routes fall back to Monitoring without sidebar entries', async ({ page }) => {
   for (const hash of ['#/sfccom', '#/packsn', '#/invmov']) {
     await page.goto(`${url}/${hash}`);
-    await expect(page.getByRole('heading', { name: 'Signals', exact: true })).toBeVisible();
+    await expect(page.locator('.signals-monitoring h1')).toBeVisible();
     await expect(page.locator('.sidebar nav').getByRole('button', { name: /SFCCOM|PACKSN|INVMOV/ })).toHaveCount(0);
     await expect(page.getByRole('heading', { name: 'Signal Overview' })).toHaveCount(0);
   }
 });
 
-async function expandAdminCards(page, ...labels) {
-  for (const label of labels) await page.getByRole('button', { name:`Expand ${label}`, exact:true }).click();
+async function openSection(page, label) {
+  await page.locator('.admin-nav').getByRole('button', { name:label, exact:true }).click();
+  await expect(page.locator('.admin-section:visible').getByRole('heading', { name:label, exact:true })).toBeVisible();
 }
 
 test('Monitoring settings add, edit, save, cancel and delete file signals', async ({page}) => {
   await page.goto(`${url}/#/admin`);
-  await expandAdminCards(page, 'Monitoring Settings');
-  const card=page.locator('.admin-panel').filter({has:page.getByRole('heading',{name:'Monitoring Settings'})});
+  await openSection(page, 'Signals and connections');
+  const card=page.locator('.admin-section').first();
   await expect(card).toBeVisible();
-  for (const tab of ['Display']) {
-    await card.getByRole('tab',{name:tab,exact:true}).click();
-    await expect(card.getByText(`${tab} settings are not available yet.`)).toBeVisible();
-  }
   await card.getByRole('tab',{name:'Connections',exact:true}).click();
   await expect(card.getByRole('heading',{name:'SQL Server connections'})).toBeVisible();
   await expect(card.getByRole('heading',{name:'SFTP servers'})).toBeVisible();
@@ -531,7 +527,7 @@ test('Monitoring settings add, edit, save, cancel and delete file signals', asyn
   await dialog.getByLabel('File name pattern').fill('ITM_*.xml');
   await dialog.getByLabel('Format').selectOption('JSON');
   await dialog.getByLabel('Tile auto-refresh (minutes)').fill('61');
-  await dialog.getByRole('button',{name:'Save',exact:true}).click();
+  await dialog.getByRole('button',{name:'Apply',exact:true}).click();
   await expect(dialog.getByRole('alert')).toContainText('allowed range');
   await dialog.getByLabel('Tile auto-refresh (minutes)').fill('0');
   await dialog.getByLabel('Expected frequency (minutes)').fill('60');
@@ -542,19 +538,19 @@ test('Monitoring settings add, edit, save, cancel and delete file signals', asyn
   await dialog.getByLabel('Role 1').selectOption('WIP / Active');
   await dialog.getByLabel('Signal path 1',{exact:true}).fill('\\\\server\\out');
   await dialog.getByLabel('Sub-folders 1').selectOption('Yes');
-  await dialog.getByRole('button',{name:'Save',exact:true}).click();
+  await dialog.getByRole('button',{name:'Apply',exact:true}).click();
   await expect(card.locator('tbody tr')).toContainText(['ITM_XML']);
   await card.getByRole('button',{name:'+ Add file Signal'}).click();
   dialog=page.getByRole('dialog',{name:'Add File-based Signal'});
   await dialog.getByLabel('Signal code').fill('itm_xml');
   await dialog.getByLabel('File name pattern').fill('*.xml');
-  await dialog.getByRole('button',{name:'Save',exact:true}).click();
+  await dialog.getByRole('button',{name:'Apply',exact:true}).click();
   await expect(dialog.getByRole('alert')).toContainText('unique');
   await dialog.getByRole('button',{name:'Cancel'}).click();
   await page.getByRole('button',{name:'Save configuration'}).click();
   await expect(page.getByText('Configuration saved',{exact:true})).toBeVisible();
   await page.reload();
-  await expandAdminCards(page, 'Monitoring Settings');
+  await openSection(page, 'Signals and connections');
   await expect(card.locator('tbody tr')).toContainText(['ITM_XML']);
   await card.getByRole('button',{name:'Edit'}).click();
   dialog=page.getByRole('dialog',{name:'Edit File-based Signal'});
@@ -564,22 +560,22 @@ test('Monitoring settings add, edit, save, cancel and delete file signals', asyn
   await dialog.getByRole('button',{name:'Cancel'}).click();
   await expect(card.locator('tbody tr')).toContainText(['ITM_XML']);
   await card.getByRole('checkbox',{name:'Enable ITM_XML'}).uncheck();
-  await page.getByRole('button',{name:'Cancel',exact:true}).click();
+  await page.getByRole('button', { name:'Discard', exact:true }).click();
   await expect(card.getByRole('checkbox',{name:'Enable ITM_XML'})).toBeChecked();
   await card.getByRole('checkbox',{name:'Enable ITM_XML'}).uncheck();
   await page.getByRole('button',{name:'Save configuration'}).click();
   await expect(page.getByText('Configuration saved',{exact:true})).toBeVisible();
   await page.reload();
-  await expandAdminCards(page, 'Monitoring Settings');
+  await openSection(page, 'Signals and connections');
   await expect(card.getByRole('checkbox',{name:'Enable ITM_XML'})).not.toBeChecked();
   await card.getByRole('button',{name:'Edit'}).click();
   dialog=page.getByRole('dialog',{name:'Edit File-based Signal'});
   await dialog.getByLabel('Signal code').fill('CHANGED');
-  await dialog.getByRole('button',{name:'Save',exact:true}).click();
+  await dialog.getByRole('button',{name:'Apply',exact:true}).click();
   await page.getByRole('button',{name:'Save configuration'}).click();
   await expect(page.getByText('Configuration saved',{exact:true})).toBeVisible();
   await page.reload();
-  await expandAdminCards(page, 'Monitoring Settings');
+  await openSection(page, 'Signals and connections');
   await expect(card.getByRole('checkbox',{name:'Enable CHANGED'})).not.toBeChecked();
   await card.getByRole('button',{name:'Edit'}).click();
   page.once('dialog',dialog=>dialog.accept());
@@ -588,7 +584,8 @@ test('Monitoring settings add, edit, save, cancel and delete file signals', asyn
   await page.getByRole('button',{name:'Save configuration'}).click();
   await expect(page.getByText('Configuration saved',{exact:true})).toBeVisible();
   await page.reload();
-  await expandAdminCards(page, 'Monitoring Settings');
+  await openSection(page, 'Signals and connections');
+  await card.getByRole('tab',{name:'File-based signals',exact:true}).click();
   await expect(card.getByText('No file-based signals configured.')).toBeVisible();
 });
 
@@ -603,14 +600,14 @@ test('SQL signal editor blocks physical writes but allows temporary table writes
   });
   await writeFile(configurationFile, JSON.stringify({ connection:{ timeout:30 }, paths:[], flowChecks:[], sqlConnections:[connection], sqlSignals:[signal] }));
   await page.goto(`${url}/#/admin`);
-  await expandAdminCards(page, 'Monitoring Settings');
-  const card = page.locator('.admin-panel').filter({ has:page.getByRole('heading', { name:'Monitoring Settings' }) });
+  await openSection(page, 'Signals and connections');
+  const card = page.locator('.admin-section').first();
   await card.getByRole('tab', { name:'SQL Server signals' }).click();
   await card.getByRole('button', { name:'Edit' }).click();
   const dialog = page.getByRole('dialog', { name:'Edit SQL Server Signal' });
   for (const query of ['INSERT INTO dbo.Orders VALUES (1)', 'UPDATE dbo.Orders SET id = 1', 'DELETE FROM dbo.Orders']) {
     await dialog.getByLabel('SQL Query').fill(query);
-    await dialog.getByRole('button', { name:'Save', exact:true }).click();
+    await dialog.getByRole('button', { name:'Apply', exact:true }).click();
     await expect(dialog.getByRole('alert')).toContainText('must not change physical tables');
     await dialog.getByRole('button', { name:'Run Query' }).click();
     const results = page.getByRole('dialog', { name:'Run Query - Results' });
@@ -626,7 +623,7 @@ test('SQL signal editor blocks physical writes but allows temporary table writes
   expect(runRequests).toHaveLength(1);
   expect(runRequests[0].query).toBe(allowed);
   await results.getByRole('button', { name:'Close' }).click();
-  await dialog.getByRole('button', { name:'Save', exact:true }).click();
+  await dialog.getByRole('button', { name:'Apply', exact:true }).click();
   await expect(dialog).toHaveCount(0);
   await card.getByRole('button', { name:'Edit' }).click();
   await expect(page.getByRole('dialog', { name:'Edit SQL Server Signal' }).getByLabel('SQL Query')).toHaveValue(allowed);
@@ -640,8 +637,8 @@ test('SQL Server signal settings stage, validate, persist and link to connection
   await writeFile(configurationFile, JSON.stringify({ connection:{ server:'SQL', database:'DB', timeout:30 }, paths:[], flowChecks:[], fileSignals:[], sqlConnections:[connection], sftpServers:[] }));
   try {
     await page.goto(`${url}/#/admin`);
-    await expandAdminCards(page, 'Monitoring Settings');
-    const card = page.locator('.admin-panel').filter({ has:page.getByRole('heading', { name:'Monitoring Settings' }) });
+    await openSection(page, 'Signals and connections');
+    const card = page.locator('.admin-section').first();
     await card.getByRole('tab', { name:'SQL Server signals' }).click();
     await expect(card.getByText('No SQL Server signals configured.')).toBeVisible();
     await card.getByRole('button', { name:'+ Add SQL Server Signal' }).click();
@@ -682,18 +679,18 @@ test('SQL Server signal settings stage, validate, persist and link to connection
     const query = sample;
     await expect(dialog.getByRole('button', { name:'Test procedure' })).toHaveCount(0);
     await dialog.getByLabel('Tile auto-refresh (minutes)').fill('61');
-    await dialog.getByRole('button', { name:'Save', exact:true }).click();
+    await dialog.getByRole('button', { name:'Apply', exact:true }).click();
     await expect(dialog.getByRole('alert')).toContainText('allowed range');
     await dialog.getByLabel('Tile auto-refresh (minutes)').fill('15');
     await dialog.getByLabel('Expected frequency (minutes)').fill('15');
     await dialog.getByLabel('Overdue when nothing within (minutes)').fill('60');
-    await dialog.getByRole('button', { name:'Save', exact:true }).click();
+    await dialog.getByRole('button', { name:'Apply', exact:true }).click();
     await expect(card.locator('tbody tr')).toContainText(['WO_REL']);
     await expect(card.locator('tbody tr')).toContainText(['BAAN_ERP']);
     await page.getByRole('button', { name:'Save configuration', exact:true }).click();
     await expect(page.getByText('Configuration saved', { exact:true })).toBeVisible();
     await page.reload();
-    await expandAdminCards(page, 'Monitoring Settings');
+    await openSection(page, 'Signals and connections');
     await card.getByRole('tab', { name:'SQL Server signals' }).click();
     await card.getByRole('button', { name:'Edit' }).click();
     dialog = page.getByRole('dialog', { name:'Edit SQL Server Signal' });
@@ -707,21 +704,21 @@ test('SQL Server signal settings stage, validate, persist and link to connection
     await expect(page.getByRole('dialog', { name:'Edit SQL Server Signal' }).getByLabel('SQL Query')).toHaveValue(query);
     await page.getByRole('dialog', { name:'Edit SQL Server Signal' }).getByRole('button', { name:'Cancel' }).click();
     await card.getByRole('checkbox', { name:'Enable WO_REL' }).uncheck();
-    await page.getByRole('button', { name:'Cancel', exact:true }).click();
+    await page.getByRole('button', { name:'Discard', exact:true }).click();
     await expect(card.getByRole('checkbox', { name:'Enable WO_REL' })).toBeChecked();
     await card.getByRole('tab', { name:'Connections', exact:true }).click();
-    await card.locator('.connection-settings-table').first().getByRole('button', { name:'Edit' }).click();
+    await card.locator('.connection-settings-table').nth(1).getByRole('button', { name:'Edit' }).click();
     const connectionDialog = page.getByRole('dialog', { name:'Edit SQL Server connection' });
     await connectionDialog.getByRole('button', { name:'Delete' }).click();
     await expect(connectionDialog.getByRole('alert')).toContainText('used by a SQL Server signal');
     await connectionDialog.getByLabel('Name').fill('ERP_RENAMED');
-    await connectionDialog.getByRole('button', { name:'Save', exact:true }).click();
+    await connectionDialog.getByRole('button', { name:'Apply', exact:true }).click();
     await card.getByRole('tab', { name:'SQL Server signals' }).click();
     await expect(card.locator('tbody tr')).toContainText(['ERP_RENAMED']);
     await page.getByRole('button', { name:'Save configuration', exact:true }).click();
     await expect(page.getByText('Configuration saved', { exact:true })).toBeVisible();
     await page.reload();
-    await expandAdminCards(page, 'Monitoring Settings');
+    await openSection(page, 'Signals and connections');
     await card.getByRole('tab', { name:'SQL Server signals' }).click();
     await expect(card.locator('tbody tr')).toContainText(['ERP_RENAMED']);
     await card.getByRole('button', { name:'Edit' }).click();
@@ -730,7 +727,7 @@ test('SQL Server signal settings stage, validate, persist and link to connection
     await page.getByRole('button', { name:'Save configuration', exact:true }).click();
     await expect(page.getByText('Configuration saved', { exact:true })).toBeVisible();
     await page.reload();
-    await expandAdminCards(page, 'Monitoring Settings');
+    await openSection(page, 'Signals and connections');
     await card.getByRole('tab', { name:'SQL Server signals' }).click();
     await expect(card.getByText('No SQL Server signals configured.')).toBeVisible();
   } finally {
@@ -750,8 +747,8 @@ test('SFTP signal settings select an SFTP server, persist and appear on Monitori
   await writeFile(configurationFile, JSON.stringify({ connection:{ timeout:30 }, paths:[], flowChecks:[], fileSignals:[], sqlConnections:[], sftpServers:servers }));
   try {
     await page.goto(`${url}/#/admin`);
-    await expandAdminCards(page, 'Monitoring Settings');
-    const card = page.locator('.admin-panel').filter({ has:page.getByRole('heading', { name:'Monitoring Settings' }) });
+    await openSection(page, 'Signals and connections');
+    const card = page.locator('.admin-section').first();
     await card.getByRole('tab', { name:'SFTP signals', exact:true }).click();
     await expect(card.getByText('No SFTP signals configured.')).toBeVisible();
     await card.getByRole('button', { name:'+ Add SFTP Signal' }).click();
@@ -763,17 +760,17 @@ test('SFTP signal settings select an SFTP server, persist and appear on Monitori
     await dialog.getByLabel('File name pattern').fill('*.csv');
     await dialog.getByRole('button', { name:'+ Add path' }).click();
     await dialog.getByLabel('Signal path 1', { exact:true }).fill('/outbound/wip');
-    await dialog.getByRole('button', { name:'Save', exact:true }).click();
+    await dialog.getByRole('button', { name:'Apply', exact:true }).click();
     await expect(dialog.getByRole('alert')).toContainText('Select an existing SFTP server');
     await dialog.getByLabel('SFTP server').selectOption({ label:'Bank (sftp.bank)' });
-    await dialog.getByRole('button', { name:'Save', exact:true }).click();
+    await dialog.getByRole('button', { name:'Apply', exact:true }).click();
     await expect(card.locator('tbody tr')).toContainText(['BANK_OUT']);
     await expect(card.locator('tbody tr')).toContainText(['Bank']);
     await page.getByRole('button', { name:'Save configuration', exact:true }).click();
     await expect(page.getByText('Configuration saved', { exact:true })).toBeVisible();
     expect(JSON.parse(await readFile(configurationFile, 'utf8')).sftpSignals.map(signal => [signal.code, signal.sftpServerId])).toEqual([['BANK_OUT', 'bank']]);
     await page.reload();
-    await expandAdminCards(page, 'Monitoring Settings');
+    await openSection(page, 'Signals and connections');
     await card.getByRole('tab', { name:'SFTP signals', exact:true }).click();
     await card.getByRole('button', { name:'Edit' }).click();
     dialog = page.getByRole('dialog', { name:'Edit SFTP Signal' });
@@ -786,7 +783,7 @@ test('SFTP signal settings select an SFTP server, persist and appear on Monitori
     await expect(card.getByRole('alert')).toContainText('used by an SFTP signal');
     await page.goto(`${url}/#/monitoring`);
     const tile = page.locator('.monitoring-tile').filter({ hasText:'BANK_OUT' });
-    await expect(tile).toContainText('SFTP · IN');
+    await expect(tile).toContainText('SFTP in');
     await expect(tile).toContainText('SFTP: Bank');
   } finally {
     if (original) await writeFile(configurationFile, original);
@@ -802,12 +799,12 @@ test('Connection Add actions work when randomUUID is unavailable on an HTTP orig
   await page.route('**/api/admin/configuration', async route => {
     if (route.request().method() === 'POST') {
       configuration = route.request().postDataJSON();
-      await route.fulfill({ json:{ success:true } });
+      await route.fulfill({ json:{ success:true, portalAdmins:configuration.portalAdmins } });
     } else await route.fulfill({ json:configuration });
   });
   await page.goto(`${url}/#/admin`);
-  await expandAdminCards(page, 'Monitoring Settings');
-  const card = page.locator('.admin-panel').filter({ has:page.getByRole('heading', { name:'Monitoring Settings' }) });
+  await openSection(page, 'Signals and connections');
+  const card = page.locator('.admin-section').first();
   await card.getByRole('tab', { name:'Connections', exact:true }).click();
   await card.getByRole('button', { name:'+ Add connection' }).click();
   const sql = page.getByRole('dialog', { name:'Add SQL Server connection' });
@@ -815,8 +812,8 @@ test('Connection Add actions work when randomUUID is unavailable on an HTTP orig
   await sql.getByLabel('Name').fill('HTTP SQL');
   await sql.getByLabel('Server').fill('sql-http');
   await sql.getByLabel('Database').fill('db-http');
-  await sql.getByRole('button', { name:'Save', exact:true }).click();
-  await expect(card.locator('.connection-settings-table').first()).toContainText('HTTP SQL');
+  await sql.getByRole('button', { name:'Apply', exact:true }).click();
+  await expect(card.locator('.connection-settings-table').nth(1)).toContainText('HTTP SQL');
   await card.getByRole('button', { name:'+ Add SFTP server' }).click();
   const sftp = page.getByRole('dialog', { name:'Add SFTP server' });
   await expect(sftp).toBeVisible();
@@ -825,8 +822,8 @@ test('Connection Add actions work when randomUUID is unavailable on an HTTP orig
   await sftp.getByLabel('User').fill('reader');
   await sftp.getByLabel('Authentication').selectOption('Private key file');
   await sftp.getByLabel('Private key file', { exact:true }).fill('C:\\keys\\reader.ppk');
-  await sftp.getByRole('button', { name:'Save', exact:true }).click();
-  await expect(card.locator('.connection-settings-table').nth(1)).toContainText('HTTP SFTP');
+  await sftp.getByRole('button', { name:'Apply', exact:true }).click();
+  await expect(card.locator('.connection-settings-table').nth(2)).toContainText('HTTP SFTP');
   await page.getByRole('button', { name:'Save configuration', exact:true }).click();
   await expect(page.getByText('Configuration saved', { exact:true })).toBeVisible();
   const sqlId = configuration.sqlConnections[0].id;
@@ -835,10 +832,10 @@ test('Connection Add actions work when randomUUID is unavailable on an HTTP orig
   expect(sftpId).toMatch(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
   expect(sqlId).not.toBe(sftpId);
   await page.reload();
-  await expandAdminCards(page, 'Monitoring Settings');
+  await openSection(page, 'Signals and connections');
   await card.getByRole('tab', { name:'Connections', exact:true }).click();
-  await expect(card.locator('.connection-settings-table').first()).toContainText('HTTP SQL');
-  await expect(card.locator('.connection-settings-table').nth(1)).toContainText('HTTP SFTP');
+  await expect(card.locator('.connection-settings-table').nth(1)).toContainText('HTTP SQL');
+  await expect(card.locator('.connection-settings-table').nth(2)).toContainText('HTTP SFTP');
 });
 
 test('Connection settings save credentials protected and never return them to the page', async ({ page }) => {
@@ -847,8 +844,8 @@ test('Connection settings save credentials protected and never return them to th
   try { originalConfiguration = await readFile(configurationFile); }
   catch (error) { if (error.code !== 'ENOENT') throw error; }
   await page.goto(`${url}/#/admin`);
-  await expandAdminCards(page, 'Monitoring Settings');
-  const card=page.locator('.admin-panel').filter({has:page.getByRole('heading',{name:'Monitoring Settings'})});
+  await openSection(page, 'Signals and connections');
+  const card=page.locator('.admin-section').first();
   await card.getByRole('tab',{name:'Connections',exact:true}).click();
   await card.getByRole('button',{name:'+ Add connection'}).click();
   let dialog=page.getByRole('dialog',{name:'Add SQL Server connection'});
@@ -858,8 +855,8 @@ test('Connection settings save credentials protected and never return them to th
   await dialog.getByLabel('Authentication').selectOption('SQL account');
   await dialog.getByLabel('SQL login user').fill('baan_reader');
   await dialog.getByLabel('Password').fill('sql-secret');
-  await dialog.getByRole('button',{name:'Save',exact:true}).click();
-  await expect(card.locator('.connection-settings-table').first()).toContainText('BAAN_ERP');
+  await dialog.getByRole('button',{name:'Apply',exact:true}).click();
+  await expect(card.locator('.connection-settings-table').nth(1)).toContainText('BAAN_ERP');
   await card.getByRole('button',{name:'+ Add SFTP server'}).click();
   dialog=page.getByRole('dialog',{name:'Add SFTP server'});
   await dialog.getByLabel('Name').fill('CUST_B_SFTP');
@@ -867,8 +864,8 @@ test('Connection settings save credentials protected and never return them to th
   await dialog.getByLabel('Port').fill('2222');
   await dialog.getByLabel('User').fill('jb_plant');
   await dialog.getByLabel('Password / key passphrase').fill('sftp-secret');
-  await dialog.getByRole('button',{name:'Save',exact:true}).click();
-  await expect(card.locator('.connection-settings-table').nth(1)).toContainText('CUST_B_SFTP');
+  await dialog.getByRole('button',{name:'Apply',exact:true}).click();
+  await expect(card.locator('.connection-settings-table').nth(2)).toContainText('CUST_B_SFTP');
   await page.getByRole('button',{name:'Save configuration',exact:true}).click();
   await expect(page.getByText('Configuration saved',{exact:true})).toBeVisible();
   const saved=JSON.parse(await readFile(configurationFile,'utf8'));
@@ -877,10 +874,10 @@ test('Connection settings save credentials protected and never return them to th
   expect(saved.sqlConnections[0]._secret).toBeTruthy();
   expect(saved.sftpServers[0]._secret).toBeTruthy();
   await page.reload();
-  await expandAdminCards(page, 'Monitoring Settings');
-  const reloadedCard=page.locator('.admin-panel').filter({has:page.getByRole('heading',{name:'Monitoring Settings'})});
+  await openSection(page, 'Signals and connections');
+  const reloadedCard=page.locator('.admin-section').first();
   await reloadedCard.getByRole('tab',{name:'Connections',exact:true}).click();
-  await reloadedCard.getByRole('button',{name:'Edit'}).first().click();
+  await reloadedCard.locator('.connection-settings-table').nth(1).getByRole('button',{name:'Edit'}).first().click();
   dialog=page.getByRole('dialog',{name:'Edit SQL Server connection'});
   await expect(dialog.getByLabel('Password')).toHaveValue('');
   await expect(dialog.getByLabel('Password')).toHaveAttribute('placeholder','Saved in server secret store');
@@ -893,41 +890,43 @@ test('Admin exports current settings and stages validated imports until Save con
   try { original = await readFile(configurationFile); }
   catch (error) { if (error.code !== 'ENOENT') throw error; }
   const config = {
-    connection:{ server:'ORIGINAL', database:'DB', timeout:30 }, paths:[], flowChecks:[], fileSignals:[], sqlSignals:[], sqlConnections:[], sftpServers:[]
+    connection:{ server:'ORIGINAL', database:'DB', timeout:30 }, paths:[{ name:'Archive', value:'\\\\server\\archive', monitoring:true, signalType:'SFCCOM', threshold:30 }], flowChecks:[], fileSignals:[], sqlSignals:[], sqlConnections:[], sftpServers:[]
   };
   await writeFile(configurationFile, JSON.stringify(config));
   try {
     await page.goto(`${url}/#/admin`);
-    await expandAdminCards(page, 'Flow Checking');
-    await page.getByLabel('Flow check timeout', { exact:true }).fill('45');
+    await openSection(page, 'Network file paths');
+    await page.getByLabel('Threshold 1', { exact:true }).fill('45');
+    await openSection(page, 'Export and import');
     const downloading = page.waitForEvent('download');
     await page.getByRole('button', { name:'Export settings', exact:true }).click();
     const download = await downloading;
     expect(download.suggestedFilename()).toBe('signal-central-configuration.json');
     const content = await readFile(await download.path());
     const backup = JSON.parse(content.toString());
-    expect(backup.configuration.connection.timeout).toBe(45);
-    expect(JSON.parse(await readFile(configurationFile, 'utf8')).connection.timeout).toBe(30);
-    await page.getByLabel('Flow check timeout', { exact:true }).fill('60');
+    expect(backup.configuration.paths[0].threshold).toBe(45);
+    expect(JSON.parse(await readFile(configurationFile, 'utf8')).paths[0].threshold).toBe(30);
+    await openSection(page, 'Network file paths');
+    await page.getByLabel('Threshold 1', { exact:true }).fill('60');
     page.once('dialog', dialog => dialog.accept());
     await page.getByLabel('Import settings file').setInputFiles({ name:'backup.json', mimeType:'application/json', buffer:content });
     await expect(page.getByRole('status')).toContainText('Settings imported.');
-    await expect(page.getByLabel('Flow check timeout', { exact:true })).toHaveValue('45');
-    expect(JSON.parse(await readFile(configurationFile, 'utf8')).connection.timeout).toBe(30);
-    await page.getByRole('button', { name:'Cancel', exact:true }).click();
-    await expect(page.getByLabel('Flow check timeout', { exact:true })).toHaveValue('30');
+    await expect(page.getByLabel('Threshold 1', { exact:true })).toHaveValue('45');
+    expect(JSON.parse(await readFile(configurationFile, 'utf8')).paths[0].threshold).toBe(30);
+    await page.getByRole('button', { name:'Discard', exact:true }).click();
+    await expect(page.getByLabel('Threshold 1', { exact:true })).toHaveValue('30');
     page.once('dialog', dialog => dialog.accept());
     await page.getByLabel('Import settings file').setInputFiles({ name:'broken.json', mimeType:'application/json', buffer:Buffer.from('not json') });
     await expect(page.getByRole('alert')).toContainText('Unable to read configuration JSON');
-    await expect(page.getByLabel('Flow check timeout', { exact:true })).toHaveValue('30');
+    await expect(page.getByLabel('Threshold 1', { exact:true })).toHaveValue('30');
     page.once('dialog', dialog => dialog.accept());
     await page.getByLabel('Import settings file').setInputFiles({ name:'backup.json', mimeType:'application/json', buffer:content });
-    await expect(page.getByLabel('Flow check timeout', { exact:true })).toHaveValue('45');
+    await expect(page.getByLabel('Threshold 1', { exact:true })).toHaveValue('45');
     await page.getByRole('button', { name:'Save configuration', exact:true }).click();
     await expect(page.getByText('Configuration saved', { exact:true })).toBeVisible();
     await page.reload();
-    await expandAdminCards(page, 'Flow Checking');
-    await expect(page.getByLabel('Flow check timeout', { exact:true })).toHaveValue('45');
+    await openSection(page, 'Network file paths');
+    await expect(page.getByLabel('Threshold 1', { exact:true })).toHaveValue('45');
   } finally {
     if (original) await writeFile(configurationFile, original);
     else await rm(configurationFile, { force:true });
@@ -938,18 +937,16 @@ test('Admin save restores all settings on reload, reopen, and API restart', asyn
   const configuration = {
     fileSignals: [],
     sqlSignals: [],
-    sqlConnections: [],
+    sqlConnections: [{ id: 'flow', name: 'FLOW', server: 'SQL-FLOW', database: 'FlowDB', authentication: 'Windows (service account)', username: '', timeout: 15 }],
     sftpServers: [],
     flowTypes: defaultFlowTypes(),
-    flowChecks: [{ flowTypeId: defaultFlowTypeId, name: 'SFCCOM flow', server: 'SQL-FLOW', database: 'FlowDB', query: 'SELECT N\'ä¸–ç•Œ\' AS message;\nSELECT 1;', enabled: false, checkFileExists: true, filePath: '\\\\signal-test\\flow' }],
+    flowChecks: [{ flowTypeId: defaultFlowTypeId, name: 'SFCCOM flow', connectionId: 'flow', query: 'SELECT N\'ä¸–ç•Œ\' AS message;\nSELECT 1;', enabled: false, checkFileExists: true, filePath: '\\\\signal-test\\flow' }],
     connection: { timeout: 15 },
     paths: [{ name: 'Browser archive', value: '\\\\signal-test\\archive', monitoring: false, signalType: 'PackMan', threshold: 25 }]
   };
   await writeFile(configurationFile, JSON.stringify({ ...configuration, flowChecks: [], paths: [] }));
   await page.goto(`${url}/#/admin`);
-  await expandAdminCards(page, 'Network file paths', 'Flow Checking');
-  const timeoutInput = page.locator('input[name="timeout"]');
-  await timeoutInput.fill(String(configuration.connection.timeout));
+  await openSection(page, 'Network file paths');
   await page.getByRole('button', { name: '+ Add path', exact: true }).click();
   await page.getByPlaceholder('Enter display name').fill(configuration.paths[0].name);
   await page.locator('.path-row input').nth(1).fill(configuration.paths[0].value);
@@ -957,13 +954,15 @@ test('Admin save restores all settings on reload, reopen, and API restart', asyn
   await page.getByLabel('SignalType 1', { exact: true }).fill('PackMan');
   await expect(page.getByLabel('Threshold 1', { exact: true })).toHaveValue('100');
   await page.getByLabel('Threshold 1', { exact: true }).fill('25');
+  await openSection(page, 'Flow checks');
   await page.getByRole('button', { name: '+ Add flow check', exact: true }).click();
   const enabled=page.getByRole('checkbox',{name:'Enable flow check 1'});
   await expect(enabled).toBeChecked();
   await enabled.uncheck();
-  for(const [label,field] of [['Flow Checking Name','name'],['Server Name','server'],['DB Name','database'],['SQL Query','query']]){
+  for(const [label,field] of [['Flow Checking Name','name'],['SQL Query','query']]){
     await page.getByLabel(`${label} 1`,{exact:true}).fill(configuration.flowChecks[0][field]);
   }
+  await page.getByLabel('SQL Server connection 1', { exact: true }).selectOption({ label: 'FLOW' });
   const fileCheck = page.getByRole('checkbox', { name: 'check file exists in path', exact: true });
   const filePath = page.getByLabel('File network path 1', { exact: true });
   await expect(fileCheck).not.toBeChecked();
@@ -981,16 +980,19 @@ test('Admin save restores all settings on reload, reopen, and API restart', asyn
   await page.getByRole('button', { name: 'Save configuration', exact: true }).click();
   expect((await saved).status()).toBe(200);
   await expect(page.getByText('Configuration saved', { exact: true })).toBeVisible();
-  expect(JSON.parse(await readFile(configurationFile, 'utf8'))).toEqual(configuration);
+  const stored = JSON.parse(await readFile(configurationFile, 'utf8'));
+  expect(stored.paths).toEqual(configuration.paths);
+  expect(stored.flowChecks).toMatchObject(configuration.flowChecks);
+  expect(stored.flowTypes).toEqual(configuration.flowTypes);
 
   await page.reload();
-  await expandAdminCards(page, 'Network file paths', 'Flow Checking');
-  await expect(timeoutInput).toHaveValue(String(configuration.connection.timeout));
+  await openSection(page, 'Network file paths');
   await expect(page.getByPlaceholder('Enter display name')).toHaveValue(configuration.paths[0].name);
   await expect(page.locator('.path-row input').nth(1)).toHaveValue(configuration.paths[0].value);
   await expect(page.getByRole('checkbox', { name: 'Monitoring 1', exact: true })).not.toBeChecked();
   await expect(page.getByLabel('SignalType 1', { exact: true })).toHaveValue('PackMan');
   await expect(page.getByLabel('Threshold 1', { exact: true })).toHaveValue('25');
+  await openSection(page, 'Flow checks');
   await expect(page.getByLabel('SQL Query 1', { exact: true })).toHaveValue(configuration.flowChecks[0].query);
   await expect(page.getByRole('checkbox',{name:'Enable flow check 1'})).not.toBeChecked();
 
@@ -999,32 +1001,32 @@ test('Admin save restores all settings on reload, reopen, and API restart', asyn
   api = createApp({ configurationFile }).listen(port, '127.0.0.1');
   await once(api, 'listening');
   await page.goto(url);
-  const popup = page.waitForEvent('popup');
   await page.getByRole('button', { name: 'Admin', exact: true }).click();
-  const reopened = await popup;
-  await expandAdminCards(reopened, 'Network file paths', 'Flow Checking');
-  await expect(reopened.locator('input[name="timeout"]')).toHaveValue(String(configuration.connection.timeout));
-  await expect(reopened.getByPlaceholder('Enter display name')).toHaveValue(configuration.paths[0].name);
-  await expect(reopened.getByRole('checkbox', { name: 'Monitoring 1', exact: true })).not.toBeChecked();
-  await expect(reopened.getByLabel('SignalType 1', { exact: true })).toHaveValue('PackMan');
-  await expect(reopened.getByLabel('Threshold 1', { exact: true })).toHaveValue('25');
-  await expect(reopened.getByLabel('Flow Checking Name 1', { exact: true })).toHaveValue('SFCCOM flow');
-  await expect(reopened.getByLabel('SQL Query 1', { exact: true })).toHaveValue(configuration.flowChecks[0].query);
-  await expect(reopened.getByRole('checkbox',{name:'Enable flow check 1'})).not.toBeChecked();
-  await expect(reopened.getByRole('checkbox', { name: 'check file exists in path', exact: true })).toBeChecked();
-  await expect(reopened.getByLabel('File network path 1', { exact: true })).toHaveValue(configuration.flowChecks[0].filePath);
+  // Administration opens in the same tab.
+  await expect(page).toHaveURL(/#\/admin$/);
+  await openSection(page, 'Network file paths');
+  await expect(page.getByPlaceholder('Enter display name')).toHaveValue(configuration.paths[0].name);
+  await expect(page.getByRole('checkbox', { name: 'Monitoring 1', exact: true })).not.toBeChecked();
+  await expect(page.getByLabel('SignalType 1', { exact: true })).toHaveValue('PackMan');
+  await expect(page.getByLabel('Threshold 1', { exact: true })).toHaveValue('25');
+  await openSection(page, 'Flow checks');
+  await expect(page.getByLabel('Flow Checking Name 1', { exact: true })).toHaveValue('SFCCOM flow');
+  await expect(page.getByLabel('SQL Query 1', { exact: true })).toHaveValue(configuration.flowChecks[0].query);
+  await expect(page.getByRole('checkbox',{name:'Enable flow check 1'})).not.toBeChecked();
+  await expect(page.getByRole('checkbox', { name: 'check file exists in path', exact: true })).toBeChecked();
+  await expect(page.getByLabel('File network path 1', { exact: true })).toHaveValue(configuration.flowChecks[0].filePath);
 });
 
 test('Admin remains hidden if the access API explicitly denies access', async ({ page }) => {
   await page.route('**/api/access', route => route.fulfill({ json: { canAdmin: false } }));
   await page.goto(url);
-  await expect(page.getByRole('heading', { name: 'Signals', exact: true })).toBeVisible();
+  await expect(page.locator('.signals-monitoring h1')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Admin', exact: true })).toHaveCount(0);
   await page.goto(`${url}/#/folder-monitoring`);
   await expect(page.getByRole('heading', { name: 'Folder monitoring', exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Admin', exact: true })).toHaveCount(0);
   await page.goto(`${url}/#/admin`);
-  await expect(page.getByRole('alert')).toHaveText('Administration is available only from a browser on the hosting server.');
+  await expect(page.getByRole('alert')).toHaveText('You are not authorized to access the administration page.');
   await expect(page.getByRole('button', { name: 'Save configuration' })).toHaveCount(0);
 });
 
@@ -1051,7 +1053,7 @@ test('Admin is available on workspace pages with temporary open access', async (
   }
   await page.goto(`${url}/#/admin`);
   await expect(page.getByRole('heading', { name: 'Administration' })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Save configuration' })).toBeVisible();
+  await expect(page.locator('.admin-nav button')).toHaveCount(7);
 });
 
 test('Flow types group Admin checks and select workspace execution', async ({ page }) => {
@@ -1059,13 +1061,14 @@ test('Flow types group Admin checks and select workspace execution', async ({ pa
   try { original=await readFile(configurationFile); }
   catch(error){if(error.code!=='ENOENT')throw error}
   await writeFile(configurationFile,JSON.stringify({
-    connection:{server:'SQL',database:'DB',timeout:30},paths:[],flowChecks:[
-      {name:'Legacy check',server:'SQL',database:'DB',query:'SELECT 1',enabled:true,checkFileExists:false,filePath:''}
+    connection:{server:'SQL',database:'DB',timeout:30},paths:[],
+    sqlConnections:[{id:'flow',name:'FLOW',server:'SQL',database:'DB',authentication:'Windows (service account)',username:'',timeout:30}],flowChecks:[
+      {name:'Legacy check',connectionId:'flow',query:'SELECT 1',enabled:true,checkFileExists:false,filePath:''}
     ]
   }));
   try{
     await page.goto(`${url}/#/admin`);
-    await expandAdminCards(page,'Flow Checking');
+    await openSection(page, 'Flow checks');
     const types=page.locator('.flow-type');
     await expect(types).toHaveCount(1);
     await expect(page.getByLabel('Flow type 1',{exact:true})).toHaveValue('unit flow type');
@@ -1075,8 +1078,7 @@ test('Flow types group Admin checks and select workspace execution', async ({ pa
     await page.getByLabel('Flow type description 2',{exact:true}).fill('Package checks');
     await types.nth(1).getByRole('button',{name:'+ Add flow check',exact:true}).click();
     await types.nth(1).getByLabel('Flow Checking Name 2',{exact:true}).fill('Package check');
-    await types.nth(1).getByLabel('Server Name 2',{exact:true}).fill('SQL');
-    await types.nth(1).getByLabel('DB Name 2',{exact:true}).fill('DB');
+    await types.nth(1).getByLabel('SQL Server connection 2',{exact:true}).selectOption({label:'FLOW'});
     await types.nth(1).getByLabel('SQL Query 2',{exact:true}).fill('SELECT 2');
     await types.first().getByRole('button',{name:'Collapse flow type unit flow type',exact:true}).click();
     await expect(types.first().getByLabel('Flow Checking Name 1',{exact:true})).toBeHidden();
@@ -1091,7 +1093,7 @@ test('Flow types group Admin checks and select workspace execution', async ({ pa
     await page.getByRole('button',{name:'Save configuration',exact:true}).click();
     await expect(page.getByText('Configuration saved',{exact:true})).toBeVisible();
     await page.reload();
-    await expandAdminCards(page,'Flow Checking');
+    await openSection(page, 'Flow checks');
     await expect(types.nth(1).getByLabel('Flow Checking Name 2',{exact:true})).toHaveValue('Package check');
     const saved=JSON.parse(await readFile(configurationFile,'utf8'));
     let selected;
@@ -1116,7 +1118,7 @@ test('Flow types group Admin checks and select workspace execution', async ({ pa
 
 test('Flow Checking adds removes and cancels unsaved entries', async ({ page }) => {
   await page.goto(`${url}/#/admin`);
-  await expandAdminCards(page, 'Flow Checking');
+  await openSection(page, 'Flow checks');
   await expect(page.getByRole('button', { name: '+ Add flow check', exact: true })).toBeEnabled();
   const original = await page.locator('.flow-check-entry').count();
   await page.getByRole('button', { name: '+ Add flow check', exact: true }).click();
@@ -1125,7 +1127,7 @@ test('Flow Checking adds removes and cancels unsaved entries', async ({ page }) 
   await page.getByRole('button', { name: `Remove flow check ${original+1}`, exact: true }).click();
   await expect(page.locator('.flow-check-entry')).toHaveCount(original);
   await page.getByRole('button', { name: '+ Add flow check', exact: true }).click();
-  await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await page.getByRole('button', { name:'Discard', exact:true }).click();
   await expect(page.locator('.flow-check-entry')).toHaveCount(original);
 });
 
@@ -1133,39 +1135,77 @@ test('Admin configuration fills the available workspace at wide viewports', asyn
   for (const width of [1440, 1920]) {
     await page.setViewportSize({ width, height:900 });
     await page.goto(`${url}/#/admin`);
-    const main = await page.locator('.admin-main').boundingBox();
-    const panel = await page.locator('.admin-panel').first().boundingBox();
+    const main = await page.locator('.main').boundingBox();
+    const panel = await page.locator('.admin-page').boundingBox();
     expect(panel.x - main.x).toBeLessThanOrEqual(40);
     expect(main.x + main.width - panel.x - panel.width).toBeLessThanOrEqual(40);
     expect(panel.width).toBeGreaterThan(main.width - 81);
   }
 });
 
-test('Admin cards collapse independently and preserve edits',async({page})=>{
+test('Admin shows one section at a time and keeps edits when switching',async({page})=>{
   await page.goto(`${url}/#/admin`);
-  const cards=[['Network file paths','paths'],['Flow Checking','flows'],['Monitoring Settings','monitoring']];
-  for(const [label,id] of cards){
-    await expect(page.locator(`#admin-${id}`)).toBeHidden();
-    await expect(page.getByRole('button',{name:`Expand ${label}`,exact:true})).toHaveAttribute('aria-expanded','false');
+  await expect(page.locator('.admin-section:visible')).toHaveCount(1);
+  await expect(page.locator('.save-bar')).toHaveCount(0);
+  await openSection(page,'Network file paths');
+  const rows=page.locator('.path-row');
+  const before=await rows.count();
+  await page.getByRole('button',{name:'+ Add path',exact:true}).click();
+  await page.getByLabel(`Display name ${before+1}`,{exact:true}).fill('Kept');
+  for(const label of ['Flow checks','Who can open Admin','Application update','Files','Export and import','Signals and connections'])await openSection(page,label);
+  await openSection(page,'Network file paths');
+  await expect(page.getByLabel(`Display name ${before+1}`,{exact:true})).toHaveValue('Kept');
+  await expect(page.locator('.save-bar')).toContainText('1 unsaved change');
+  await expect(page.locator('.save-bar')).toContainText('Added network path Kept');
+  await page.getByRole('button',{name:'Discard',exact:true}).click();
+  await expect(rows).toHaveCount(before);
+  await expect(page.locator('.save-bar')).toHaveCount(0);
+});
+
+test('Leaving Admin with unsaved changes asks first and can save on the way out',async({page})=>{
+  let original;
+  try{original=await readFile(configurationFile)}catch(error){if(error.code!=='ENOENT')throw error}
+  const signal={...newSqlSignal(),code:'GUARD',connectionId:'c',query:'SELECT 1'};
+  await writeFile(configurationFile,JSON.stringify({connection:{timeout:30},paths:[],flowChecks:[],sqlSignals:[signal],
+    sqlConnections:[{id:'c',name:'C',server:'s',database:'d',authentication:'Windows (service account)',username:'',timeout:30}]}));
+  try{
+    await page.goto(`${url}/#/monitoring`);
+    await expect(page.locator('.monitoring-tile')).toHaveCount(1);
+    await page.getByRole('button',{name:'Admin',exact:true}).click();
+    await expect(page.locator('.live-status')).toBeVisible();
+    const toggle=page.getByRole('checkbox',{name:'Enable GUARD'});
+    const monitoring=page.locator('.sidebar').getByRole('button',{name:'Monitoring',exact:true});
+    const ask=page.getByRole('dialog',{name:'Save your changes first?'});
+    await toggle.uncheck();
+    await monitoring.click();
+    await expect(ask).toContainText('Disabled GUARD');
+    await ask.getByRole('button',{name:'Keep editing'}).click();
+    await expect(page).toHaveURL(/#\/admin$/);
+    await expect(toggle).not.toBeChecked();
+    await monitoring.click();
+    await ask.getByRole('button',{name:'Discard'}).click();
+    await expect(page).toHaveURL(/#\/monitoring$/);
+    expect(JSON.parse(await readFile(configurationFile,'utf8')).sqlSignals[0].enabled).toBe(true);
+    await page.getByRole('button',{name:'Admin',exact:true}).click();
+    await toggle.uncheck();
+    await monitoring.click();
+    await ask.getByRole('button',{name:'Save configuration'}).click();
+    await expect(page).toHaveURL(/#\/monitoring$/);
+    expect(JSON.parse(await readFile(configurationFile,'utf8')).sqlSignals[0].enabled).toBe(false);
+    // Monitoring picks up the saved configuration without a reload.
+    await expect(page.locator('.monitoring-tile')).toHaveCount(0);
+  }finally{
+    if(original)await writeFile(configurationFile,original);else await rm(configurationFile,{force:true});
   }
-  await expandAdminCards(page, ...cards.map(([label])=>label));
-  const timeout=page.getByLabel('Flow check timeout',{exact:true});
-  await expect(timeout).toBeEnabled();
-  await timeout.fill('47');
-  for(const [label,id] of cards){
-    await page.getByRole('button',{name:`Collapse ${label}`,exact:true}).click();
-    await expect(page.locator(`#admin-${id}`)).toBeHidden();
-    const expand=page.getByRole('button',{name:`Expand ${label}`,exact:true});
-    await expect(expand).toHaveAttribute('aria-expanded','false');
-    await expand.click();
-    await expect(page.locator(`#admin-${id}`)).toBeVisible();
-  }
-  await expect(timeout).toHaveValue('47');
-  await page.reload();
-  for(const [label,id] of cards){
-    await expect(page.locator(`#admin-${id}`)).toBeHidden();
-    await expect(page.getByRole('button',{name:`Expand ${label}`,exact:true})).toHaveAttribute('aria-expanded','false');
-  }
+});
+
+test('A configuration that failed to load cannot be overwritten',async({page})=>{
+  await page.route('**/api/admin/configuration',route=>route.fulfill({status:500,json:{message:'Unable to load saved configuration.'}}));
+  await page.goto(`${url}/#/admin`);
+  await expect(page.getByRole('alert')).toHaveText('Unable to load saved configuration.');
+  await openSection(page,'Network file paths');
+  await page.getByRole('button',{name:'+ Add path',exact:true}).click();
+  await expect(page.getByRole('button',{name:'Save configuration'})).toHaveCount(0);
 });
 
 test('Flow checks drag to reorder and persist their enable settings',async({page})=>{
@@ -1174,7 +1214,7 @@ test('Flow checks drag to reorder and persist their enable settings',async({page
   const saved=await page.request.post(`${url}/api/admin/configuration`,{data:configuration});
   expect(saved.status()).toBe(200);
   await page.goto(`${url}/#/admin`);
-  await expandAdminCards(page, 'Flow Checking');
+  await openSection(page, 'Flow checks');
   await expect(page.getByLabel('Flow Checking Name 1',{exact:true})).toHaveValue('First');
   await expect(page.getByRole('button',{name:'Reorder flow check 1',exact:true})).toBeEnabled();
   await page.getByRole('button',{name:'Reorder flow check 1',exact:true}).dragTo(page.getByRole('button',{name:'Reorder flow check 3',exact:true}));
@@ -1187,13 +1227,13 @@ test('Flow checks drag to reorder and persist their enable settings',async({page
   await expect(page.getByText('Configuration saved',{exact:true})).toBeVisible();
   expect(JSON.parse(await readFile(configurationFile,'utf8')).flowChecks.map(check=>check.name)).toEqual(['Second','Third','First']);
   await page.reload();
-  await expandAdminCards(page, 'Flow Checking');
+  await openSection(page, 'Flow checks');
   await expect(page.getByLabel('Flow Checking Name 1',{exact:true})).toHaveValue('Second');
   await expect(page.getByRole('checkbox',{name:'Enable flow check 1'})).not.toBeChecked();
   await page.getByRole('checkbox',{name:'Enable flow check 1'}).check();
   await page.getByRole('button',{name:'Reorder flow check 2',exact:true}).press('ArrowUp');
   await expect(page.getByLabel('Flow Checking Name 1',{exact:true})).toHaveValue('Third');
-  await page.getByRole('button',{name:'Cancel',exact:true}).click();
+  await page.getByRole('button', { name:'Discard', exact:true }).click();
   await expect(page.getByLabel('Flow Checking Name 1',{exact:true})).toHaveValue('Second');
   await expect(page.getByRole('checkbox',{name:'Enable flow check 1'})).not.toBeChecked();
 });
@@ -1353,9 +1393,9 @@ test('Workspace Flow Checking searches serial numbers and shows coloured result 
     ]}});
   });
   await page.goto(url);
-  await page.getByRole('button',{name:'Flow Checking',exact:true}).click();
+  await page.getByRole('button',{name:'Flow checking',exact:true}).click();
   await expect(page).toHaveURL(`${url}/#/flow-checking`);
-  await expect(page.getByRole('heading',{name:'Flow Checking',exact:true})).toBeVisible();
+  await expect(page.getByRole('heading',{name:'Flow checking',exact:true})).toBeVisible();
   await expect(page.locator('.flow-search input')).toHaveCount(1);
   await page.getByRole('button',{name:'Search',exact:true}).click();
   await expect(page.getByRole('alert')).toHaveText('Enter a Serial Number.');
@@ -1363,12 +1403,12 @@ test('Workspace Flow Checking searches serial numbers and shows coloured result 
   await page.getByLabel('Serial Number',{exact:true}).fill("Unit'ä¸–ç•Œ");
   await page.getByLabel('Serial Number',{exact:true}).press('Enter');
   await expect(page.locator('.flow-result')).toHaveCount(4);
-  await expect(page.locator('.flow-result.matched').first()).toHaveCSS('background-color','rgb(35, 122, 59)');
+  await expect(page.locator('.flow-result.matched').first()).toHaveCSS('background-color','rgb(27, 122, 69)');
   await expect(page.locator('.flow-result.matched').first()).toHaveCSS('color','rgb(255, 255, 255)');
   await expect(page.locator('.flow-result.matched').first()).toContainText('Records found in dbo.Units');
   await expect(page.locator('.flow-result.no-records')).toHaveCSS('background-color','rgb(255, 255, 255)');
   await expect(page.locator('.flow-result.no-records')).toContainText('No records found in dbo.Units');
-  await expect(page.locator('.flow-result.failed')).toHaveCSS('background-color','rgb(198, 40, 40)');
+  await expect(page.locator('.flow-result.failed')).toHaveCSS('background-color','rgb(195, 18, 47)');
   await expect(page.locator('.flow-result.failed')).toHaveCSS('color','rgb(255, 255, 255)');
   await expect(page.locator('.flow-result.failed [role=alert]')).toHaveCSS('color','rgb(255, 255, 255)');
   await expect(page.getByRole('alert')).toHaveText('Database unavailable.');

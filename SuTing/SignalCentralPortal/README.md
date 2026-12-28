@@ -11,9 +11,9 @@ The API and the React page run in **one Node.js process on one port (3002)**. On
 Run `npm install` once first. Set `PORT` to use another port. Under the launcher (auto-update, IIS) the
 launcher starts `server.mjs` itself; see [AUTO-UPDATE.md](AUTO-UPDATE.md).
 
-- The **Admin** button opens `#/admin` in a separate browser tab with a Flow Checking SQL timeout and editable network path name/value pairs.
-- **Monitoring** is the workspace landing page. **Flow Checking** and **Folder monitoring** remain available in the sidebar.
-**Portal Admin access:** The **Portal Admin** card maintains a list of allowed
+- **Admin** in the menu opens `#/admin` in the same tab. A visited Monitoring page stays loaded behind it and keeps refreshing; its status is shown at the top of Administration. One section shows at a time: Signals and connections, Flow checks, Network file paths, Who can open Admin, Application update, Files, and Export and import.
+- **Monitoring** is the workspace landing page. **Flow checking** and **Folders** are in the menu.
+**Portal Admin access:** **Who can open Admin** maintains a list of allowed
 Active Directory users. Leave the list empty to allow everyone; when entries are
 present, only matching users can open the Administration page or use protected
 Admin APIs. Prefer `DOMAIN\\Username` entries. `Username` entries also match the
@@ -34,13 +34,13 @@ configuration.
 Admin access depends on IIS authentication and is not a SQL impersonation setting.
 The launcher binds Node to `127.0.0.1` by default so remote clients must pass
 through IIS; set `HOST=0.0.0.0` only when intentionally exposing Node directly.
-The landing page displays the browser identity forwarded by IIS.
-The Administration sidebar separately shows the API process account.
+The foot of the menu shows the browser identity forwarded by IIS and the running version.
+Administration separately shows the API process account.
 
-The **Flow Checking** card configures the timeout (default 30 seconds) for Flow Checking queries and drill-downs. Each flow check supplies its own server and database. SQL Server signals use their own named connections and timeouts in **Monitoring Settings → Connections**. Existing configurations and imports containing the former server and database fields remain compatible; those fields are discarded when saved or exported.
+**Flow checks** holds the queries used by Flow checking. Each flow check uses a named SQL Server connection. SQL Server signals use their own named connections and timeouts in **Signals and connections → Connections**. Existing configurations and imports containing the former server and database fields remain compatible; those fields are discarded when saved or exported.
 
 For a named SQL Server connection using Windows authentication, leave the username and password blank to use the API service account, or enter Windows credentials to impersonate that account for SQL operations. Impersonation uses an interactive Windows logon, so the account must be permitted to log on to the API host and must have access to the SQL Server and database. The password is protected with Windows DPAPI under the API service account. Remote browser users are not automatically impersonated.
-The Admin sidebar displays the operating-system account running the API process. For remote visitors this is the host or service account, not the browser user's identity, and it does not indicate an authenticated Administrator role.
+Administration displays the operating-system account running the API process. For remote visitors this is the host or service account, not the browser user's identity, and it does not indicate an authenticated Administrator role.
 
 ## SQL Server certificate trust
 
@@ -52,7 +52,7 @@ For production, restore `TrustServerCertificate=false` in `sql-server.ps1` and c
 2. On the computer running the API, open `certlm.msc` with administrator privileges. Import the root CA into **Trusted Root Certification Authorities > Certificates** and intermediate CAs into **Intermediate Certification Authorities > Certificates**. Do not import an arbitrary SQL Server leaf certificate as a trusted root.
 3. Have the DBA confirm SQL Server presents a valid, unexpired server certificate and the required intermediate chain. If it uses a self-signed certificate, replace it with an organization-approved CA-issued certificate.
 4. Enter the server hostname matching the certificate's DNS names in the relevant flow check or named SQL connection; use its fully qualified domain name if necessary.
-5. Test named SQL connections in **Monitoring Settings → Connections**. If authentication fails, confirm the connection account has access to the selected database.
+5. Test named SQL connections in **Signals and connections → Connections**. If authentication fails, confirm the connection account has access to the selected database.
 
 Certificate installation is an API-host configuration step, not a browser setting. No certificates are imported by the application.
 
@@ -62,7 +62,7 @@ Certificate installation is an API-host configuration step, not a browser settin
 
 Existing invalid connection credentials can block a full configuration save. For example, a Windows-authenticated SQL connection with a username but no saved password must either have its password re-entered or have its username cleared to use the API service account. Portal Admin access entries can still be saved independently.
 
-Administration loads saved settings when opened or refreshed. **Cancel** discards edits by reloading the saved configuration.
+Administration loads saved settings when opened or refreshed. Edits are listed in a bar at the bottom with **Discard** (reloads the saved configuration) and **Save configuration**; the bar only appears when something changed. Editors for a signal or connection stage their changes with **Apply**. Leaving Administration with unsaved changes asks first. If the saved configuration cannot be loaded, saving is not offered, so it cannot be overwritten.
 
 **Export settings** downloads a versioned JSON backup of all current on-screen
 configuration, including staged edits, SQL/SFTP connections, file impersonations, signals, network
@@ -104,7 +104,7 @@ Each network path has **Display Name**, **Network Path**, **Monitoring**, and **
 
 Settings survive API restarts. The API account must have write access to the configuration folder. Set `SIGNAL_CONFIG_PATH` to an absolute file path to use another location. Runtime configuration is excluded from version control. Save does not implicitly test connections.
 
-## Monitoring Settings
+## Signals and connections
 
 In **Connections**, add a **File-based Impersonation** with a name, Windows user
 (for example `DOMAIN\user` or `user@domain`), password and description. Enter a
@@ -124,7 +124,7 @@ Impersonated access starts a Windows helper for each directory listing and file
 read; checks that parse or search many files can therefore take significantly
 longer than checks using the service account.
 
-The **Monitoring Settings** card lets administrators add, edit, enable, and delete
+**Signals and connections** lets administrators add, edit, enable, and delete
 file-based signal definitions. Each definition includes a unique signal code,
 tile settings, file pattern and format, paths and their roles, and monitoring
 rules. The code and file name pattern are required. Tile group options are ERP,
@@ -202,31 +202,42 @@ their configured interval; zero disables automatic refresh. Refresh all also
 reloads the saved signal configuration. The time selector filters the WIP file
 count by file creation time and supplies the SQL query's `{LastUTCTimeStamp}`
 placeholder; it does not change file health rules or the file list.
-Failed tiles are red and OK tiles are green. Overdue, Unknown and Not loaded
-tiles retain the configured tile colour. SQL tiles show the server and database
-from their configured connection.
+Red, amber and grey tiles are Failed, Overdue and Unknown. OK tiles are white with a green
+lamp, so problems stand out; every status also has its own symbol. The saved tile colour is
+kept in the configuration but no longer shown.
 
-### Dashboard layouts
+A SQL message made only of name and number pairs, such as `NACK: 1 Completed: 54`, is shown as
+rows on the tile. When a message ends with an age in hours (`... since 621 hours ago`), the age
+is shown in large type as days. Other messages are shown as written. When all SQL signals of a
+group use one server and database, the group heading names it instead of every tile.
 
-The **Layout** selector on the Signals page switches between three views. The
-choice is remembered in this browser, so each wall screen keeps its own.
+### Monitoring layouts and pages
 
-- **By category** (default): tiles grouped under ERP, Customer and Internal.
-- **Ticker + alerts**: healthy signals scroll slowly to the right in a strip, like
-  a stock ticker (it pauses while the mouse is over it). Failed, Overdue and Unknown
-  signals are pulled out into large cards below, worst first: Failed, then Overdue,
-  then Unknown, and within each the one with the oldest last file first. When nothing
-  needs attention the area shows "All signals OK".
-- **Compact tiles**: the grouped tiles, smaller and denser, for many signals on one screen.
+**Problems first** (default), **By category** and **Compact tiles**. The choice is remembered in
+this browser. Lists that do not fit are split into pages that turn by themselves, with a progress
+bar: problems stay longer than OK signals. On a wide window a page always fits without scrolling
+and holds at most the number of signals chosen in Settings (30), fewer when the text would become
+too small. Pages pause while someone points at a signal, types, or has a signal open.
 
-Display mode still hides the navigation in any layout.
+### TV mode
+
+**TV mode** hides the menu and fills the screen. It stays on after a reload, so a TV returns to it
+by itself. Move the mouse for the controls; Esc leaves. The arrow keys turn pages. Designs:
+
+- **Auto-flip pages** (default): problems on the left, OK signals on the right, each on its own timer.
+- **Problems first**: large problem cards on top, OK signals below.
+- **Ticker**: problems page by page, OK signals running along the bottom.
+- **By category**: every signal; one category at a time when they do not all fit.
+
+The design, the seconds per page, the most signals per page and the ticker speed are chosen under
+**Settings** and stored per browser, so each TV keeps its own.
 
 ### Theme
 
-Light, dark or "Follow Windows" is chosen under **Settings** in the sidebar and applies to
-every page, Admin included. It is stored per browser. The dark colours are generated from
-`src/styles.css` into `src/theme-dark.css`; after changing colours in `styles.css`, run
-`npm run theme:dark` and commit both files.
+Light, dark or "Follow Windows" is chosen under **Settings** and applies to every page. It is
+stored per browser. The current look, light and dark, is in `src/design.css`, which is loaded last;
+change colours there. `src/theme-dark.css` is generated from the older rules in `src/styles.css`;
+after changing colours in `styles.css`, run `npm run theme:dark` and commit both files.
 
 Each enabled SQL Server tile executes its configured SQL query using the saved
 SQL Server connection when it loads or refreshes. Every exact occurrence of
@@ -320,18 +331,18 @@ is green, not found (or no records returned) is white, and an empty/invalid file
 name or inaccessible path is red with the error message. File access uses the
 API service account unless **use file-based impersonation to access the path**
 is ticked. That checkbox appears with the network path; ticking it shows a
-**File-based impersonation** list taken from **Monitoring Settings → Connections →
+**File-based impersonation** list taken from **Signals and connections → Connections →
 File-based Impersonation**, and the file check then runs as the selected Windows
 account. Save requires an existing impersonation to be selected, and an
 impersonation used by a flow check cannot be deleted. The selection is saved only
 while **check file exists in path** is ticked.
 
-**Save configuration** persists flow checks with the other settings; **Cancel**
+**Save configuration** persists flow checks with the other settings; **Discard**
 restores saved entries. Existing configurations start with no flow checks.
 
 Drag a flow check's `::` handle onto another entry to change its sequence.
 Alternatively, focus the handle and use the Up/Down arrow keys. Save to persist
-the new order; Cancel restores it. Workspace result boxes follow this saved
+the new order; Discard restores it. Workspace result boxes follow this saved
 sequence.
 
 Select **Flow Checking** in the workspace sidebar and enter a Unit / Package

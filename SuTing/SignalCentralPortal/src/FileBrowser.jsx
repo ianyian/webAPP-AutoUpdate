@@ -13,7 +13,7 @@ const put = (url, body) => api(url, { method: 'PUT', headers: { 'Content-Type': 
 
 // Admin card body: browse the data folder and the running version's folder, edit text files,
 // and mark application files as protected so a new release package does not replace them.
-export default function FileBrowser() {
+export default function FileBrowser({ onChange } = {}) {
   const [roots, setRoots] = useState([]);
   const [root, setRoot] = useState('data');
   const [folder, setFolder] = useState(null);
@@ -39,6 +39,7 @@ export default function FileBrowser() {
   }, [openFolder]);
 
   const dirty = file && file.text !== file.original;
+  useEffect(() => { onChange?.(!!dirty); }, [!!dirty]);
   const confirmDiscard = () => !dirty || window.confirm('Discard your unsaved changes?');
 
   async function openFile(path, rootId = root) {

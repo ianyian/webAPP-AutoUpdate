@@ -1,9 +1,11 @@
 import React, { useState } from 'react';
 import SqlSignalSettings from './SqlSignalSettings.jsx';
-import { monitoringGroups, monitoringDirections, monitoringFormats, monitoringRoles, monitoringFailures, monitoringColours, sqlAuthentications, sftpAuthentications, newFileSignal, newSftpSignal, validateFileSignals, validateSftpSignals } from '../monitoring-settings.mjs';
+import { monitoringGroups, monitoringDirections, monitoringFormats, monitoringRoles, monitoringFailures, sqlAuthentications, sftpAuthentications, newFileSignal, newSftpSignal, validateFileSignals, validateSftpSignals } from '../monitoring-settings.mjs';
 
 export default function MonitoringSettings({signals, onChange, sqlSignals, onSqlSignalsChange, sftpSignals = [], onSftpSignalsChange = () => {}, busy, sqlConnections, sftpServers, fileImpersonations = [], flowChecks = [], onConnectionsChange}) {
-  const [tab,setTab]=useState('Connections');
+  const [chosenTab,setTab]=useState('');
+  // A new installation starts with its connections; afterwards the signals are what people look for.
+  const tab=chosenTab||(sqlSignals?.length?'SQL Server signals':signals.length?'File-based signals':sftpSignals.length?'SFTP signals':'Connections');
   const [editing,setEditing]=useState(null);
   const [error,setError]=useState('');
   const [sqlEditing,setSqlEditing]=useState(null);
@@ -30,7 +32,7 @@ export default function MonitoringSettings({signals, onChange, sqlSignals, onSql
   const remove=()=>{
     const {list,change,noun}=signalKinds[editing.kind];
     if(window.confirm(`Delete this ${noun}?`)){
-      change(list.filter((_,index)=>index!==editing.index));setEditing(null);
+      setTab(tab);change(list.filter((_,index)=>index!==editing.index));setEditing(null);
     }
   };
   const newId=()=>{
@@ -123,24 +125,24 @@ export default function MonitoringSettings({signals, onChange, sqlSignals, onSql
       setConnectionTests(current=>({...current,[draft.id]:{state:'error',message:testError.message}}));
     }
   };
-  const tabs=['Connections','File-based signals','SQL Server signals','SFTP signals','Display'];
+  const tabs=[['SQL Server signals',sqlSignals?.length||0],['File-based signals',signals.length],['SFTP signals',sftpSignals.length],['Connections']];
   const signalTable=kind=>{
     const {list,change,noun}=signalKinds[kind];
     const sftp=kind==='sftp';
     const serverName=id=>sftpServers.find(server=>server.id===id)?.name||'—';
     return <div className="monitoring-list">
       <div className="monitoring-list-heading"><strong>Template: {sftp?'SFTP signal':'File-based signal'}</strong><button className="add-button" disabled={busy} onClick={()=>open(null,kind)}>{sftp?'+ Add SFTP Signal':'+ Add file Signal'}</button></div>
-      <div className="monitoring-table"><table><thead><tr>{['','Signal','Description','Group','Dir','Format',...(sftp?['SFTP server']:[]),'File pattern','WIP / Active path','Paths','Frequency','Enabled',''].map((name,index)=><th key={index}>{name}</th>)}</tr></thead>
-      <tbody>{list.map((signal,index)=><tr key={index}><td><span className="monitoring-swatch" style={{background:signal.colour}}/></td><td>{signal.code}</td><td>{signal.description}</td><td>{signal.group}</td><td>{signal.direction}</td><td>{signal.format}</td>{sftp&&<td>{serverName(signal.sftpServerId)}</td>}<td>{signal.pattern}</td><td>{signal.paths.find(path=>path.role==='WIP / Active')?.path||'—'}</td><td>{signal.paths.map((path,i)=><span className="monitoring-role" key={i}>{path.role}</span>)}</td><td>{signal.frequency} min</td><td><input type="checkbox" aria-label={`Enable ${signal.code}`} checked={signal.enabled} disabled={busy} onChange={event=>change(list.map((item,i)=>i===index?{...item,enabled:event.target.checked}:item))}/></td><td><button className="refresh-button" disabled={busy} onClick={()=>open(index,kind)}>Edit</button></td></tr>)}</tbody></table>
+      <div className="monitoring-table"><table><thead><tr>{['Signal','Description','Group','Direction','Format',...(sftp?['SFTP server']:[]),'File pattern','WIP / Active path','Paths','Frequency','Enabled',''].map((name,index)=><th key={index}>{name}</th>)}</tr></thead>
+      <tbody>{list.map((signal,index)=><tr key={index}><td><strong>{signal.code}</strong></td><td>{signal.description}</td><td>{signal.group}</td><td>{signal.direction}</td><td>{signal.format}</td>{sftp&&<td>{serverName(signal.sftpServerId)}</td>}<td>{signal.pattern}</td><td>{signal.paths.find(path=>path.role==='WIP / Active')?.path||'—'}</td><td>{signal.paths.map((path,i)=><span className="monitoring-role" key={i}>{path.role}</span>)}</td><td>{signal.frequency} min</td><td><input type="checkbox" className="switch" aria-label={`Enable ${signal.code}`} checked={signal.enabled} disabled={busy} onChange={event=>change(list.map((item,i)=>i===index?{...item,enabled:event.target.checked}:item))}/></td><td><button className="refresh-button" disabled={busy} onClick={()=>open(index,kind)}>Edit</button></td></tr>)}</tbody></table>
       {list.length===0&&<p>No {noun}s configured.</p>}</div>
       {sftp&&sftpServers.length===0&&<p className="monitoring-hint">Add an SFTP server on the Connections tab first.</p>}
     </div>;
   };
   return <div className="monitoring-settings">
     <div className="monitoring-tabs" role="tablist" aria-label="Monitoring settings">
-      {tabs.map(name=><button type="button" role="tab" aria-selected={tab===name} key={name} onClick={()=>setTab(name)}>{name}</button>)}
+      {tabs.map(([name,count])=><button type="button" role="tab" aria-label={name} aria-selected={tab===name} key={name} onClick={()=>setTab(name)}>{name}{count!==undefined&&<span> ({count})</span>}</button>)}
     </div>
-    {tab==='File-based signals'?signalTable('file'):tab==='SFTP signals'?signalTable('sftp'):tab==='SQL Server signals'?<SqlSignalSettings signals={sqlSignals} connections={sqlConnections} onChange={onSqlSignalsChange} busy={busy}/>:tab==='Connections'?<div className="connection-settings">
+    {tab==='File-based signals'?signalTable('file'):tab==='SFTP signals'?signalTable('sftp'):tab==='SQL Server signals'?<SqlSignalSettings signals={sqlSignals} connections={sqlConnections} onChange={next=>{setTab(tab);onSqlSignalsChange(next)}} busy={busy}/>:<div className="connection-settings">
       {connectionError&&<p className="connection-result error" role="alert">{connectionError}</p>}
       <section className="connection-settings-card">
         <h2>File-based Impersonation</h2>
@@ -164,12 +166,12 @@ export default function MonitoringSettings({signals, onChange, sqlSignals, onSql
         <button className="refresh-button" disabled={busy} onClick={()=>openSftp(null)}>+ Add SFTP server</button>
         <p className="monitoring-hint">Credentials are protected with Windows DPAPI under the API service account and are never returned to the page. SFTP tests verify host reachability only; SSH authentication is not verified.</p>
       </section>
-    </div>:<p className="monitoring-placeholder">{tab} settings are not available yet.</p>}
+    </div>}
     {fileEditing&&<dialog className="content-dialog monitoring-dialog connection-dialog" ref={element=>{if(element&&!element.open)element.showModal()}} onCancel={()=>setFileEditing(null)} onClose={()=>setFileEditing(null)} aria-labelledby="file-impersonation-heading">
       <div className="content-dialog-heading"><h2 id="file-impersonation-heading">{fileEditing.index===null?'Add':'Edit'} File-based Impersonation</h2><div className="monitoring-actions">
         <button type="button" className="test-button" onClick={()=>testConnection('file',fileEditing.draft)}>Test</button>
         {fileEditing.index!==null&&<button type="button" className="delete-button" onClick={deleteFile}>Delete</button>}
-        <button type="button" className="cancel-button" onClick={()=>setFileEditing(null)}>Cancel</button><button type="button" className="save-button" onClick={saveFile}>Save</button>
+        <button type="button" className="cancel-button" onClick={()=>setFileEditing(null)}>Cancel</button><button type="button" className="save-button" onClick={saveFile}>Apply</button>
       </div></div>
       {connectionError&&<p className="connection-result error" role="alert">{connectionError}</p>}
       <div className="monitoring-grid connection-form">
@@ -177,11 +179,11 @@ export default function MonitoringSettings({signals, onChange, sqlSignals, onSql
         <label>Impersonate password<input type="password" maxLength="1000" placeholder={fileEditing.draft.hasSecret?'Saved in server secret store':''} value={fileEditing.draft.password} onChange={event=>setFileEditing(current=>({...current,draft:{...current.draft,password:event.target.value}}))}/></label>
         <label>Shared path to test<input maxLength="500" value={fileTestPath} onChange={event=>setFileTestPath(event.target.value)}/></label>
       </div>
-      <p className="monitoring-hint">The test path is not saved. Passwords are protected under the API service account; save the Administration configuration to persist changes.</p>
+      <p className="monitoring-hint">The test path is not saved. Passwords are protected under the API service account; they are stored when you save the configuration.</p>
       {connectionTests[fileEditing.draft.id]&&<p className={`connection-result ${connectionTests[fileEditing.draft.id].state}`} role="status">{connectionTests[fileEditing.draft.id].message}</p>}
     </dialog>}
     {sqlEditing&&<dialog className="content-dialog monitoring-dialog connection-dialog" ref={element=>{if(element&&!element.open)element.showModal()}} onCancel={()=>setSqlEditing(null)} onClose={()=>setSqlEditing(null)} aria-labelledby="sql-connection-heading">
-      <div className="content-dialog-heading"><h2 id="sql-connection-heading">{sqlEditing.index===null?'Add':'Edit'} SQL Server connection</h2><div className="monitoring-actions"><button type="button" className="test-button" onClick={()=>testConnection('sql',sqlEditing.draft)}>Test</button>{sqlEditing.index!==null&&<button type="button" className="delete-button" onClick={()=>{if(removeConnection('sql',sqlEditing.index))setSqlEditing(null)}}>Delete</button>}<button type="button" className="cancel-button" onClick={()=>setSqlEditing(null)}>Cancel</button><button type="button" className="save-button" onClick={saveSql}>Save</button></div></div>
+      <div className="content-dialog-heading"><h2 id="sql-connection-heading">{sqlEditing.index===null?'Add':'Edit'} SQL Server connection</h2><div className="monitoring-actions"><button type="button" className="test-button" onClick={()=>testConnection('sql',sqlEditing.draft)}>Test</button>{sqlEditing.index!==null&&<button type="button" className="delete-button" onClick={()=>{if(removeConnection('sql',sqlEditing.index))setSqlEditing(null)}}>Delete</button>}<button type="button" className="cancel-button" onClick={()=>setSqlEditing(null)}>Cancel</button><button type="button" className="save-button" onClick={saveSql}>Apply</button></div></div>
       {connectionError&&<p className="connection-result error" role="alert">{connectionError}</p>}
       {sqlEditing.draft.requiresPassword&&<p className="monitoring-hint">Enter the password omitted from the portable export.</p>}
       <div className="monitoring-grid connection-form">
@@ -196,7 +198,7 @@ export default function MonitoringSettings({signals, onChange, sqlSignals, onSql
       {connectionTests[sqlEditing.draft.id]&&<p className={`connection-result ${connectionTests[sqlEditing.draft.id].state}`} role="status">{connectionTests[sqlEditing.draft.id].message}</p>}
     </dialog>}
     {sftpEditing&&<dialog className="content-dialog monitoring-dialog connection-dialog" ref={element=>{if(element&&!element.open)element.showModal()}} onCancel={()=>setSftpEditing(null)} onClose={()=>setSftpEditing(null)} aria-labelledby="sftp-connection-heading">
-      <div className="content-dialog-heading"><h2 id="sftp-connection-heading">{sftpEditing.index===null?'Add':'Edit'} SFTP server</h2><div className="monitoring-actions"><button type="button" className="test-button" onClick={()=>testConnection('sftp',sftpEditing.draft)}>Test</button>{sftpEditing.index!==null&&<button type="button" className="delete-button" onClick={()=>{setSftpEditing(null);removeConnection('sftp',sftpEditing.index)}}>Delete</button>}<button type="button" className="cancel-button" onClick={()=>setSftpEditing(null)}>Cancel</button><button type="button" className="save-button" onClick={saveSftp}>Save</button></div></div>
+      <div className="content-dialog-heading"><h2 id="sftp-connection-heading">{sftpEditing.index===null?'Add':'Edit'} SFTP server</h2><div className="monitoring-actions"><button type="button" className="test-button" onClick={()=>testConnection('sftp',sftpEditing.draft)}>Test</button>{sftpEditing.index!==null&&<button type="button" className="delete-button" onClick={()=>{setSftpEditing(null);removeConnection('sftp',sftpEditing.index)}}>Delete</button>}<button type="button" className="cancel-button" onClick={()=>setSftpEditing(null)}>Cancel</button><button type="button" className="save-button" onClick={saveSftp}>Apply</button></div></div>
       {connectionError&&<p className="connection-result error" role="alert">{connectionError}</p>}
       {sftpEditing.draft.requiresPassword&&<p className="monitoring-hint">Enter the password or key passphrase omitted from the portable export.</p>}
       <div className="monitoring-grid connection-form">
@@ -212,15 +214,15 @@ export default function MonitoringSettings({signals, onChange, sqlSignals, onSql
       {connectionTests[sftpEditing.draft.id]&&<p className={`connection-result ${connectionTests[sftpEditing.draft.id].state}`} role="status">{connectionTests[sftpEditing.draft.id].message}</p>}
     </dialog>}
     {editing&&<dialog className="content-dialog monitoring-dialog" ref={element=>{if(element&&!element.open)element.showModal()}} onCancel={()=>setEditing(null)} onClose={()=>setEditing(null)} aria-labelledby="file-signal-heading">
-      <div className="content-dialog-heading"><h2 id="file-signal-heading">{editing.index===null?'Add':'Edit'} {signalKinds[editing.kind].title}</h2><div className="monitoring-actions">{editing.index!==null&&<button type="button" className="cancel-button" onClick={remove}>Delete</button>}<button type="button" className="cancel-button" onClick={()=>setEditing(null)}>Cancel</button><button type="button" className="save-button" onClick={save}>Save</button></div></div>
-      <p className="monitoring-hint">Changes are applied to this configuration. Use Save configuration on the Administration page to persist them.</p>
+      <div className="content-dialog-heading"><h2 id="file-signal-heading">{editing.index===null?'Add':'Edit'} {signalKinds[editing.kind].title}</h2><div className="monitoring-actions">{editing.index!==null&&<button type="button" className="cancel-button" onClick={remove}>Delete</button>}<button type="button" className="cancel-button" onClick={()=>setEditing(null)}>Cancel</button><button type="button" className="save-button" onClick={save}>Apply</button></div></div>
+      <p className="monitoring-hint">Changes are applied to this configuration. They go live when you save the configuration.</p>
       {error&&<p className="connection-result error" role="alert">{error}</p>}
       <div className="monitoring-form">
         <h3>General</h3><div className="monitoring-grid">
           {[['code','Signal code'],['description','Description (shown on tile)']].map(([key,label])=><label key={key}>{label}<input maxLength={500} value={editing.draft[key]} onChange={event=>set(key,event.target.value)}/></label>)}
           {[['group','Tile group',monitoringGroups],['direction','Direction',monitoringDirections]].map(([key,label,options])=><label key={key}>{label}<select value={editing.draft[key]} onChange={event=>set(key,event.target.value)}>{options.map(option=><option key={option}>{option}</option>)}</select></label>)}
           <label>Tile order<input type="number" min="0" step="1" value={editing.draft.tileOrder} onChange={event=>set('tileOrder',event.target.value===''?'':Number(event.target.value))}/></label>
-        </div><fieldset className="monitoring-colours"><legend>Tile colour</legend>{monitoringColours.map(colour=><label key={colour} title={colour}><input type="radio" name="monitoring-colour" value={colour} checked={editing.draft.colour===colour} onChange={()=>set('colour',colour)}/><span style={{background:colour}}/></label>)}</fieldset>
+        </div>
         <h3>File definition</h3><div className="monitoring-grid">
           <label>File name pattern<input maxLength={500} value={editing.draft.pattern} onChange={event=>set('pattern',event.target.value)}/></label>
           <label>Format<select value={editing.draft.format} onChange={event=>set('format',event.target.value)}>{monitoringFormats.map(option=><option key={option}>{option}</option>)}</select></label>

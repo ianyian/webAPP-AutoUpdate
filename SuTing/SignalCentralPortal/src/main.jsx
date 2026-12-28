@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import MonitoringSettings from './MonitoringSettings.jsx';
 import Monitoring from './Monitoring.jsx';
@@ -9,13 +9,17 @@ import { defaultFlowTypeId, defaultFlowTypes } from '../flow-types.mjs';
 import { sampleFlowQuery } from '../flow-sample-query.mjs';
 import { validateFileSignals, validateSftpSignals, validateSqlSignals } from '../monitoring-settings.mjs';
 import Settings from './Settings.jsx';
+import { describeChanges } from './admin-changes.js';
 import { watchTheme } from './theme.js';
 import './styles.css';
 import './theme-dark.css';
+import './design.css';
 
 const Icon = ({ name, size = 20 }) => {
   const paths = {
     grid: 'M3 3h7v7H3zm11 0h7v7h-7zM3 14h7v7H3zm11 0h7v7h-7z',
+    flow: 'M5 8a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19 22a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM5 8v6a5 5 0 0 0 5 5h6',
+    back: 'M19 12H5m6-6-6 6 6 6',
     signal: 'M5 16.5a10 10 0 0 1 14 0M8.5 13a5.5 5.5 0 0 1 7 0M12 9h.01M12 16a2 2 0 1 0 0-4 2 2 0 0 0 0 4',
     database: 'M12 3c4.4 0 8 1.3 8 3s-3.6 3-8 3-8-1.3-8-3 3.6-3 8-3zm-8 3v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3',
     folder: 'M3 7h7l2 2h9v10H3z',
@@ -77,25 +81,40 @@ async function getConfiguration() {
   return configuration;
 }
 
-function Landing({canAdmin=false,adUser='',flowChecking=false,folderMonitoring=false,settings=false} = {}) {
+// The frame around every page: a narrow menu on the left, the page on the right.
+// Administration opens here too, so a visited Monitoring page stays loaded behind it and keeps refreshing.
+function Landing({canAdmin=false,adUser='',page='monitoring',adminApi,onAdminChanges} = {}) {
+  const [summary,setSummary]=useState(null);
+  const [reload,setReload]=useState(0);
+  const visited=useRef(false);
+  const monitoring=page==='monitoring';
+  if(monitoring)visited.current=true;
+  else if(page!=='admin')visited.current=false;
+  const go=name=>{window.location.hash=`#/${name}`};
+  const item=(name,label,icon,extra='')=><button className={`nav-item ${extra}${page===name?' active':''}`} aria-current={page===name?'page':undefined} onClick={()=>go(name)}><Icon name={icon} size={25}/>{label}</button>;
   return (
     <div className="app-shell">
       <aside className="sidebar">
-        <div className="brand"><div className="brand-mark"><Icon name="signal" size={24}/></div><span>Signal<span>Central</span></span></div>
-        <nav>
-          <button className={`nav-item ${!flowChecking&&!folderMonitoring&&!settings?'active':''}`} onClick={()=>{window.location.hash='#/monitoring'}}><Icon name="signal"/>Monitoring</button>
-          <button className={`nav-item ${flowChecking?'active':''}`} onClick={()=>{window.location.hash='#/flow-checking'}}><Icon name="check"/>Flow Checking</button>
-          <button className={`nav-item ${folderMonitoring?'active':''}`} onClick={()=>{window.location.hash='#/folder-monitoring'}}><Icon name="folder"/>Folder monitoring</button>
-          <button className={`nav-item ${settings?'active':''}`} onClick={()=>{window.location.hash='#/settings'}}><Icon name="sliders"/>Settings</button>
+        <nav aria-label="Main">
+          {item('monitoring','Monitoring','grid')}
+          {item('flow-checking','Flow checking','flow')}
+          {item('folder-monitoring','Folders','folder')}
+          {item('settings','Settings','sliders')}
+          {canAdmin&&<><hr/>{item('admin','Admin','settings','admin-button')}</>}
         </nav>
+        <div className="sidebar-foot">
+          <div className="connected-user" title={adUser||'The authenticated user was not provided by the web server.'}><small>Connected as</small><strong>{adUser||'Identity unavailable'}</strong></div>
+          <div className="brand"><Icon name="signal" size={24}/><span>Signal Central</span></div>
+          <VersionBadge/>
+        </div>
       </aside>
       <main className="main">
-        <header className="topbar">
-          <div className="breadcrumbs">Workspace <Icon name="chevron" size={14}/> <strong>{flowChecking?'Flow Checking':folderMonitoring?'Folder monitoring':settings?'Settings':'Monitoring'}</strong></div>
-          <div className="top-actions"><VersionBadge/><button className="icon-button"><Icon name="search"/></button>{canAdmin&&<button className="admin-button" onClick={() => window.open('#/admin', '_blank')}><Icon name="settings" size={17}/> Admin</button>}<div className="connected-user" title={adUser||'The authenticated user was not provided by the web server.'}><div className="avatar" aria-hidden="true">{adUser?Array.from(adUser.trim())[0].toLocaleUpperCase():'?'}</div><span><small>Connected as</small><strong>{adUser||'Identity unavailable'}</strong></span></div></div>
-        </header>
-        <div className="content landing-content">
-          {flowChecking?<FlowChecking/>:folderMonitoring?<FolderMonitoring/>:settings?<Settings/>:<Monitoring/>}
+        <div className="content">
+          {(monitoring||(page==='admin'&&visited.current))&&<Monitoring active={monitoring} reload={reload} onSummary={setSummary}/>}
+          {page==='flow-checking'&&<FlowChecking/>}
+          {page==='folder-monitoring'&&<FolderMonitoring/>}
+          {page==='settings'&&<Settings/>}
+          {page==='admin'&&<Admin adUser={adUser} summary={visited.current?summary:null} api={adminApi} onChanges={onAdminChanges} onSaved={()=>setReload(value=>value+1)} onClose={()=>go('monitoring')}/>}
         </div>
       </main>
     </div>
@@ -150,7 +169,7 @@ function FlowChecking() {
     finally{setLoading(false)}
   };
   return <>
-    <div className="page-heading"><div><p className="eyebrow">WORKSPACE / FLOW CHECKING</p><h1>Flow Checking</h1></div></div>
+    <div className="page-heading"><div><h1>Flow checking</h1><p>Enter a serial number to see how far a unit has travelled.</p></div></div>
     <form className="panel flow-search" onSubmit={search}><label>Flow type<select aria-label="Flow type" value={flowTypeId} disabled={loading||typesLoading} onChange={event=>{setFlowTypeId(event.target.value);setResult(null);setError('')}}>{flowTypes.length===0&&<option value="">No flow types configured</option>}{flowTypes.map(type=><option key={type.id} value={type.id}>{type.name}</option>)}</select></label><label>Serial Number<input value={serialNumber} disabled={loading} onChange={event=>{setSerialNumber(event.target.value);setResult(null);setError('')}} placeholder="Enter Unit / Package SN"/></label><button className="refresh-button" disabled={loading||typesLoading||!flowTypeId} type="submit">{loading?'Checking...':'Search'}</button></form>
     {flowTypes.find(type=>type.id===flowTypeId)?.description&&<p>{flowTypes.find(type=>type.id===flowTypeId).description}</p>}
     {error&&<p className="connection-result error" role="alert">{error}</p>}
@@ -279,9 +298,9 @@ function FolderMonitoring() {
     return()=>{controller.abort();clearTimeout(timer);window.removeEventListener('focus',onFocus)};
   },[refresh]);
   return <section className="folder-monitoring" aria-labelledby="folder-monitoring-heading">
-    <div className="section-heading"><div><h2 id="folder-monitoring-heading">Folder monitoring</h2><p>Direct files and earliest creation time</p></div><button className="refresh-button" disabled={loading} onClick={()=>setRefresh(value=>value+1)}><Icon name="refresh" size={16}/> {loading?'Refreshing...':'Refresh'}</button></div>
+    <div className="page-heading"><div><h1 id="folder-monitoring-heading">Folder monitoring</h1><p>Files waiting in each folder and when the oldest one was created.</p></div><button className="refresh-button" disabled={loading} onClick={()=>setRefresh(value=>value+1)}><Icon name="refresh" size={16}/> {loading?'Refreshing...':'Refresh'}</button></div>
     {error&&<p className="connection-result error" role="alert">{error}</p>}
-    <div className="panel table-panel folder-monitoring-table"><table><thead><tr><th>FOLDER</th><th>NETWORK PATH</th><th>FILES</th><th>EARLIEST CREATION TIME</th></tr></thead><tbody>
+    <div className="panel table-panel folder-monitoring-table"><table><thead><tr><th>Folder</th><th>Network path</th><th>Files</th><th>Oldest file created</th></tr></thead><tbody>
       {loading&&<tr><td colSpan="4">Loading folder monitoring...</td></tr>}
       {!loading&&!error&&folders.length===0&&<tr><td colSpan="4">No network paths configured.</td></tr>}
       {!loading&&folders.map(folder=><tr key={folder.name}><td>{folder.name}</td><td className="folder-path">{folder.path}</td><td className={!folder.error&&folder.fileCount>folder.threshold?'file-count-over-threshold':undefined} title={`Threshold: ${folder.threshold}`}>{folder.error?'Unavailable':folder.fileCount.toLocaleString()}</td><td>{folder.error?<span className="folder-error" role="alert">{folder.error}</span>:folder.earliestCreated===null?'No files':new Date(folder.earliestCreated).toLocaleString()}</td></tr>)}
@@ -289,30 +308,24 @@ function FolderMonitoring() {
   </section>;
 }
 
-function Admin({adUser='' } = {}) {
+const adminSections=[
+  ['Configuration',[['signals','Signals and connections'],['flows','Flow checks'],['paths','Network file paths'],['access','Who can open Admin']]],
+  ['System',[['update','Application update'],['files','Files'],['transfer','Export and import']]]
+];
+
+function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {}) {
   const [draggedFlow,setDraggedFlow]=useState(null);
   const [collapsedFlowTypes,setCollapsedFlowTypes]=useState({});
-  const [collapsed,setCollapsed]=useState({portal:true,update:false,files:true,paths:true,flows:true,monitoring:true});
-  const [activeCard,setActiveCard]=useState('update');
-  const adminCards=[
-    {key:'portal',label:'Portal Admin',icon:'shield'},
-    {key:'update',label:'Application update',icon:'settings'},
-    {key:'files',label:'Files',icon:'folder'},
-    {key:'monitoring',label:'Monitoring Settings',icon:'signal'},
-    {key:'flows',label:'Flow Checking',icon:'check'},
-    {key:'paths',label:'Network file paths',icon:'folder'}
-  ];
-  const focusCard=(key)=>{
-    setActiveCard(key);
-    setCollapsed(current=>({...current,[key]:false}));
-    requestAnimationFrame(()=>{
-      const card=document.getElementById(`card-${key}`);
-      if(!card)return;
-      card.scrollIntoView({behavior:'smooth',block:'start'});
-      card.focus({preventScroll:true});
-    });
+  const [section,setSection]=useState('signals');
+  const [filesOpened,setFilesOpened]=useState(false);
+  const [fileChanged,setFileChanged]=useState(false);
+  // The configuration as last loaded or saved; null until it has loaded, so an unread configuration cannot be overwritten.
+  const [baseline,setBaseline]=useState(null);
+  const openSection=key=>{
+    setSection(key);
+    if(key==='files')setFilesOpened(true);
+    window.scrollTo?.(0,0);
   };
-  const toggleCard=(key,label)=><button type="button" className="card-toggle" aria-label={`${collapsed[key]?'Expand':'Collapse'} ${label}`} aria-expanded={!collapsed[key]} aria-controls={`admin-${key}`} onClick={()=>setCollapsed(current=>({...current,[key]:!current[key]}))}><Icon name="chevron" size={18}/></button>;
   const [saved,setSaved]=useState(false);
   const [connection,setConnection]=useState({timeout:'30'});
   const [paths,setPaths]=useState([]);
@@ -335,6 +348,13 @@ function Admin({adUser='' } = {}) {
   const [savedPortalAdmins,setSavedPortalAdmins]=useState([]);
   const [portalAdminDraft,setPortalAdminDraft]=useState('');
   const busy=loading||saveState==='saving'||transferState!=='';
+  // The parts of a configuration that Administration edits, in the shape kept on screen.
+  const onScreen=configuration=>({
+    connection:{timeout:String(configuration.connection.timeout)},paths:configuration.paths,flowChecks:configuration.flowChecks,
+    flowTypes:configuration.flowTypes||defaultFlowTypes(),fileSignals:configuration.fileSignals,sqlSignals:configuration.sqlSignals,
+    sftpSignals:configuration.sftpSignals||[],sqlConnections:configuration.sqlConnections,sftpServers:configuration.sftpServers,
+    fileImpersonations:configuration.fileImpersonations||[],portalAdmins:Array.isArray(configuration.portalAdmins)?configuration.portalAdmins:[]
+  });
   const applyConfiguration=configuration=>{
     setConnection({timeout:String(configuration.connection.timeout)});
     setPaths(configuration.paths);
@@ -358,6 +378,7 @@ function Admin({adUser='' } = {}) {
     try{
       const configuration=await getConfiguration();
       applyConfiguration(configuration);
+      setBaseline(onScreen(configuration));
       setSavedPortalAdmins(Array.isArray(configuration.portalAdmins)?configuration.portalAdmins:[]);
     }catch(error){
       setSaveMessage(error.message);
@@ -380,11 +401,6 @@ function Admin({adUser='' } = {}) {
     loadRuntimeUser();
     return()=>controller.abort();
   },[]);
-  const updateConnection=(name,value)=>{
-    setConnection({...connection,[name]:value});
-    setSaved(false);
-    setSaveMessage('');
-  };
   const updatePaths=next=>{
     setPaths(next);
     setSaved(false);
@@ -426,7 +442,7 @@ function Admin({adUser='' } = {}) {
     updateFlowTypes([...flowTypes,{id,name:'',description:''}]);
   };
   const saveConfiguration=async()=>{
-    if(saveState==='saving')return;
+    if(saveState==='saving'||!baseline)return false;
     setSaved(false);
     setSaveMessage('');
     setTransferMessage('');
@@ -460,10 +476,16 @@ function Admin({adUser='' } = {}) {
       }
       setPortalAdmins(result.portalAdmins);
       setSavedPortalAdmins(result.portalAdmins);
-      setSqlConnections(sqlConnections.map(({password,protectedSecret,requiresPassword,...item})=>({...item,hasSecret:item.authentication==='SQL account'||(item.authentication==='Windows (service account)'&&Boolean(item.username.trim())&&(Boolean(password)||item.hasSecret))})));
-      setSftpServers(sftpServers.map(({password,protectedSecret,requiresPassword,...item})=>({...item,hasSecret:item.authentication==='Password'||Boolean(password)||item.hasSecret})));
-      setFileImpersonations(fileImpersonations.map(({password,protectedSecret,requiresPassword,...item})=>({...item,hasSecret:true})));
+      const savedSql=sqlConnections.map(({password,protectedSecret,requiresPassword,...item})=>({...item,hasSecret:item.authentication==='SQL account'||(item.authentication==='Windows (service account)'&&Boolean((item.username||'').trim())&&(Boolean(password)||item.hasSecret))}));
+      const savedSftp=sftpServers.map(({password,protectedSecret,requiresPassword,...item})=>({...item,hasSecret:item.authentication==='Password'||Boolean(password)||item.hasSecret}));
+      const savedImpersonations=fileImpersonations.map(({password,protectedSecret,requiresPassword,...item})=>({...item,hasSecret:true}));
+      setSqlConnections(savedSql);
+      setSftpServers(savedSftp);
+      setFileImpersonations(savedImpersonations);
+      setBaseline({connection,paths,flowChecks,flowTypes,fileSignals,sqlSignals,sftpSignals,sqlConnections:savedSql,sftpServers:savedSftp,fileImpersonations:savedImpersonations,portalAdmins:result.portalAdmins});
       setSaved(true);
+      onSaved?.();
+      return true;
     }catch(error){
       const saveError=error.message;
       const requestedAdmins=[...new Map(portalAdmins.map(user=>[user.trim().toLowerCase(),user.trim()])).values()];
@@ -482,6 +504,7 @@ function Admin({adUser='' } = {}) {
           }
           setPortalAdmins(result.portalAdmins);
           setSavedPortalAdmins(result.portalAdmins);
+          setBaseline(current=>({...current,portalAdmins:result.portalAdmins}));
           setSaveMessage(`Portal Admin users were saved. The other configuration was not saved: ${saveError}`);
           return;
         }catch(portalAdminError){
@@ -531,64 +554,42 @@ function Admin({adUser='' } = {}) {
       applyConfiguration(result.configuration);
       const missing=[...result.configuration.sqlConnections,...result.configuration.sftpServers,...(result.configuration.fileImpersonations||[])].filter(item=>item.requiresPassword).map(item=>item.name);
       const added=Array.isArray(result.addedConnections)?result.addedConnections:[];
-      setTransferMessage(`Settings imported. This machine's connections and Portal Admin list were kept. ${added.length?`Added connections not found on this machine: ${added.join(', ')}. `:''}${missing.length?`Re-enter passwords or key passphrases in Monitoring Settings → Connections for: ${missing.join(', ')}. `:''}Review them, then Save configuration to apply, or Cancel to restore saved settings.`);
+      setTransferMessage(`Settings imported. This machine's connections and Portal Admin list were kept. ${added.length?`Added connections not found on this machine: ${added.join(', ')}. `:''}${missing.length?`Re-enter passwords or key passphrases under Signals and connections → Connections for: ${missing.join(', ')}. `:''}Review them, then Save configuration to apply, or Discard to restore saved settings.`);
     }catch(error){setSaveMessage(error.message)}
     finally{setTransferState('')}
   };
-  return <div className="admin-layout">
-    <aside className="admin-sidebar">
-      <div className="brand"><div className="brand-mark"><Icon name="signal" size={24}/></div><span>Signal<span>Central</span></span></div>
-      <div className="admin-profile"><div className="avatar" aria-hidden="true">{runtimeUser?Array.from(runtimeUser.trim())[0].toLocaleUpperCase():'?'}</div><div><strong>{runtimeUser||(runtimeUserError?'User unavailable':'Loading user...')}</strong><span>API process account</span>{runtimeUserError&&<span role="alert">{runtimeUserError}</span>}</div></div>
-      <nav aria-label="Configuration sections">{adminCards.map(card=><button type="button" key={card.key} className={`nav-item ${activeCard===card.key?'active':''}`} aria-current={activeCard===card.key?'location':undefined} onClick={()=>focusCard(card.key)}><Icon name={card.icon}/>{card.label}</button>)}</nav>
-    </aside>
-    <main className="admin-main">
-      <header className="topbar"><div className="breadcrumbs">Administration <Icon name="chevron" size={14}/> <strong>Configuration</strong></div><div className="top-actions"><VersionBadge/><button className="close-button" onClick={()=>window.close()}>×</button></div></header>
-      <div className="content admin-content">
-        <div className="page-heading"><div><p className="eyebrow">SYSTEM CONFIGURATION</p><h1>Administration</h1></div>{saved&&<span className="saved-toast"><Icon name="check" size={16}/> Configuration saved</span>}</div>
+  const changes=describeChanges(baseline,{connection,paths,flowChecks,flowTypes,fileSignals,sqlSignals,sftpSignals,sqlConnections,sftpServers,fileImpersonations,portalAdmins});
+  const unsaved=[...changes,...(fileChanged?['Edited a server file (Files)']:[])];
+  if(api)api.current={save:saveConfiguration};
+  useEffect(()=>{
+    onChanges?.({list:unsaved,configuration:changes.length>0});
+    if(!unsaved.length)return;
+    const warn=event=>{event.preventDefault();event.returnValue=''};
+    window.addEventListener('beforeunload',warn);
+    return()=>window.removeEventListener('beforeunload',warn);
+  },[unsaved.join('|')]);
+  useEffect(()=>()=>onChanges?.({list:[],configuration:false}),[]);
+  const heading=(title,text,action)=><div className="section-head"><div><h2>{title}</h2><p>{text}</p></div>{action}</div>;
+  return <div className="admin-page">
+    <div className="page-heading"><div><h1>Administration</h1><p className="admin-profile">{summary&&'Monitoring keeps running while you are here. '}<span>API process account</span> <strong>{runtimeUser||(runtimeUserError?'User unavailable':'Loading user...')}</strong>{runtimeUserError&&<span role="alert">{runtimeUserError}</span>}</p></div>
+      {summary&&<button type="button" className={`live-status ${summary.problems?'problem':''}`} onClick={onClose}>{summary.text}</button>}
+      <button type="button" className="cancel-button" onClick={onClose}><Icon name="back" size={19}/>Back to monitoring</button>
+    </div>
+    {saved&&<span className="saved-toast" role="status"><Icon name="check" size={18}/> Configuration saved</span>}
+    <div className="admin-columns">
+      <nav className="admin-nav" aria-label="Administration sections">{adminSections.map(([group,items])=><React.Fragment key={group}><p>{group}</p>{items.map(([key,label])=><button type="button" key={key} aria-current={section===key?'true':undefined} onClick={()=>openSection(key)}>{label}</button>)}</React.Fragment>)}</nav>
+      <div className="admin-main">
         {loading&&<p className="connection-result" role="status">Loading saved configuration...</p>}
-        {saveMessage&&<p className="connection-result error" role="alert">{saveMessage}</p>}
+        {saveMessage&&!changes.length&&<p className="connection-result error" role="alert">{saveMessage}</p>}
         {transferMessage&&<p className="connection-result" role="status">{transferMessage}</p>}
-        
-        
-        
-        
-        
-
-        <article id="card-portal" tabIndex="-1" className="panel admin-panel">
-          <div className="panel-heading"><div className="panel-title-icon"><Icon name="shield"/></div><div><h2>Portal Admin</h2><p>Allow only selected Active Directory users to open the Administration page</p></div>{toggleCard('portal','Portal Admin')}</div>
-          <div id="admin-portal" hidden={collapsed.portal}>
-            <div className="portal-admin-summary">
-              <span className={`portal-access-badge ${portalAdmins.length?'restricted':'open'}`}>{portalAdmins.length?'Restricted':'Open access'}</span>
-              <p>{portalAdmins.length?`${portalAdmins.length} Active Directory user${portalAdmins.length===1?'':'s'} may open Administration.`:'No allowlist configured. Every authenticated or network-accessible user may open Administration.'}</p>
-            </div>
-            {adUser&&<div className="portal-current-user"><span>Detected account</span><strong>{adUser}</strong></div>}
-            <div className="portal-admin-form">
-              <label>Active Directory account<input aria-label="Active Directory account" value={portalAdminDraft} disabled={busy} maxLength={200} onChange={event=>setPortalAdminDraft(event.target.value)} onKeyDown={event=>{if(event.key==='Enter'){event.preventDefault();addPortalAdmin()}}} placeholder="DOMAIN\Username"/></label>
-              <button type="button" className="add-button" disabled={busy||!portalAdminDraft.trim()} onClick={addPortalAdmin}>+ Add user</button>
-            </div>
-            {portalAdmins.length>0?<div className="portal-admin-table" role="table" aria-label="Allowed Portal Admin users">
-              <div className="portal-admin-table-head" role="row"><span role="columnheader">AD account</span><span role="columnheader">Action</span></div>
-              {portalAdmins.map((user,index)=><div className="portal-admin-row" role="row" key={user.toLowerCase()}><strong role="cell">{user}</strong><button type="button" className="text-button portal-remove-button" disabled={busy} aria-label={`Remove ${user}`} onClick={()=>{setPortalAdmins(portalAdmins.filter((_,itemIndex)=>itemIndex!==index));setSaved(false);setSaveMessage('')}}>Remove</button></div>)}
-            </div>:<div className="portal-admin-empty">No users are maintained.</div>}
-            <p className="portal-admin-hint">Use <strong>DOMAIN\Username</strong> for a precise domain match. Saving updates the server configuration and access check immediately.</p>
-          </div>
-        </article>
-        <article id="card-update" tabIndex="-1" className="panel admin-panel">
-          <div className="panel-heading"><div className="panel-title-icon"><Icon name="settings"/></div><div><h2>Application update</h2><p>Install a release package from the release share, roll back to a previous version, or restart to apply configuration changes</p></div>{toggleCard('update','Application update')}</div>
-          <div id="admin-update" hidden={collapsed.update}><AppUpdate/></div>
-        </article>
-        <article id="card-files" tabIndex="-1" className="panel admin-panel">
-          <div className="panel-heading"><div className="panel-title-icon purple"><Icon name="folder"/></div><div><h2>Files</h2><p>Open and edit any file in the data folder, the running version or the launcher settings; tick Keep on update so a new release package does not replace a file</p></div>{toggleCard('files','Files')}</div>
-          <div id="admin-files" hidden={collapsed.files}>{!collapsed.files&&<FileBrowser/>}</div>
-        </article>
-        <article id="card-monitoring" tabIndex="-1" className="panel admin-panel">
-          <div className="panel-heading"><div className="panel-title-icon"><Icon name="signal"/></div><div><h2>Monitoring Settings</h2><p>Configure SQL Server connections, file-based signals, SFTP servers and SQL Server signals</p></div>{toggleCard('monitoring','Monitoring Settings')}</div>
-          <div id="admin-monitoring" hidden={collapsed.monitoring}><MonitoringSettings signals={fileSignals} busy={busy} onChange={next=>{setFileSignals(next);setSaved(false);setSaveMessage('')}} sqlSignals={sqlSignals} onSqlSignalsChange={next=>{setSqlSignals(next);setSaved(false);setSaveMessage('')}} sftpSignals={sftpSignals} onSftpSignalsChange={next=>{setSftpSignals(next);setSaved(false);setSaveMessage('')}} sqlConnections={sqlConnections} sftpServers={sftpServers} fileImpersonations={fileImpersonations} flowChecks={flowChecks} onConnectionsChange={next=>{if(next.sqlConnections)setSqlConnections(next.sqlConnections);if(next.sftpServers)setSftpServers(next.sftpServers);if(next.fileImpersonations)setFileImpersonations(next.fileImpersonations);setSaved(false);setSaveMessage('')}}/></div>
-        </article>
-        <article id="card-flows" tabIndex="-1" className="panel admin-panel flow-checking-panel">
-          <div className="panel-heading"><div className="panel-title-icon"><Icon name="check"/></div><div><h2>Flow Checking</h2><p>Manage flow types and their query checks</p></div><button className="add-button" hidden={collapsed.flows} disabled={busy} onClick={addFlowType}>+ Add flow type</button>{toggleCard('flows','Flow Checking')}</div>
-          <div id="admin-flows" hidden={collapsed.flows}>
-          <p className="flow-note">SQL Server connections are managed in Monitoring Settings. Each flow check uses the selected connection's server, database, authentication and timeout.</p>
+        <section className="admin-section" hidden={section!=='signals'}>
+          {heading('Signals and connections','What the dashboard watches, and the servers and accounts it uses.')}
+          <MonitoringSettings signals={fileSignals} busy={busy} onChange={next=>{setFileSignals(next);setSaved(false);setSaveMessage('')}} sqlSignals={sqlSignals} onSqlSignalsChange={next=>{setSqlSignals(next);setSaved(false);setSaveMessage('')}} sftpSignals={sftpSignals} onSftpSignalsChange={next=>{setSftpSignals(next);setSaved(false);setSaveMessage('')}} sqlConnections={sqlConnections} sftpServers={sftpServers} fileImpersonations={fileImpersonations} flowChecks={flowChecks} onConnectionsChange={next=>{if(next.sqlConnections)setSqlConnections(next.sqlConnections);if(next.sftpServers)setSftpServers(next.sftpServers);if(next.fileImpersonations)setFileImpersonations(next.fileImpersonations);setSaved(false);setSaveMessage('')}}/>
+        </section>
+        <section className="admin-section flow-checking-panel" hidden={section!=='flows'}>
+          {heading('Flow checks','Queries that run, in this order, when someone checks a serial number.',<button className="add-button" disabled={busy} onClick={addFlowType}>+ Add flow type</button>)}
+          <div id="admin-flows">
+          <p className="flow-note">SQL Server connections are managed under Signals and connections. Each flow check uses the selected connection's server, database, authentication and timeout.</p>
           {flowTypes.length===0&&<p className="flow-check-empty">No flow types configured.</p>}
           {flowTypes.map((type,typeIndex)=><section className="flow-type" key={type.id}>
           <div className="flow-check-heading flow-type-heading"><h3>{type.name||'New flow type'}</h3><span className="flow-count">{flowChecks.filter(check=>(check.flowTypeId??defaultFlowTypeId)===type.id).length} checks</span><button className="add-button" disabled={busy} onClick={()=>{setCollapsedFlowTypes(current=>({...current,[type.id]:false}));updateFlowChecks([...flowChecks,{flowTypeId:type.id,name:'',connectionId:'',query:'',enabled:true,checkFileExists:false,filePath:'',impersonationId:''}])}}>+ Add flow check</button><button className="text-button" disabled={busy} onClick={()=>{
@@ -611,23 +612,66 @@ function Admin({adUser='' } = {}) {
             {check.checkFileExists&&<label className="flow-file-toggle"><input type="checkbox" aria-label={`Use file-based impersonation ${index+1}`} checked={Boolean(check.impersonationId)} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,impersonationId:event.target.checked?(fileImpersonations[0]?.id||'__select__'):''}:item))}/>use file-based impersonation to access the path</label>}
             {check.checkFileExists&&!check.impersonationId&&<p className="flow-impersonation-hint">The network path is accessed with the API service account.</p>}
             {check.checkFileExists&&check.impersonationId&&<label className="flow-query-label">File-based impersonation<select aria-label={`File-based impersonation ${index+1}`} value={check.impersonationId} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,impersonationId:event.target.value}:item))}><option value="__select__">Select a file-based impersonation</option>{fileImpersonations.map(account=><option key={account.id} value={account.id}>{account.name}</option>)}</select></label>}
-            {check.checkFileExists&&check.impersonationId&&fileImpersonations.length===0&&<p className="flow-impersonation-hint">No file-based impersonations configured. Add one in Monitoring Settings → Connections first.</p>}
+            {check.checkFileExists&&check.impersonationId&&fileImpersonations.length===0&&<p className="flow-impersonation-hint">No file-based impersonations configured. Add one under Signals and connections → Connections first.</p>}
           </div>)}
           </div>
           </section>)}
           </div>
-        </article>
-        <article id="card-paths" tabIndex="-1" className="panel admin-panel">
-          <div className="panel-heading"><div className="panel-title-icon purple"><Icon name="folder"/></div><div><h2>Network file paths</h2><p>Monitoring controls folder monitoring visibility; SignalType selects the signal's file-search locations</p></div><button className="add-button" hidden={collapsed.paths} disabled={busy} onClick={addPath}>+ Add path</button>{toggleCard('paths','Network file paths')}</div>
-          <div className="path-table" id="admin-paths" hidden={collapsed.paths}>
-            <div className="path-head"><span>DISPLAY NAME</span><span>NETWORK PATH</span><span>MONITORING</span><span>SIGNALTYPE</span><span>THRESHOLD</span><span></span></div>
+        </section>
+        <section className="admin-section" hidden={section!=='paths'}>
+          {heading('Network file paths','Folders shown on the Folders page. The file count turns red above the limit.',<button className="add-button" disabled={busy} onClick={addPath}>+ Add path</button>)}
+          <div className="path-table panel">
+            <div className="path-head"><span>Display name</span><span>Network path</span><span>Show on Folders page</span><span>Signal type</span><span>File limit</span><span></span></div>
             {paths.map((p,i)=><div className="path-row" key={i}><input aria-label={`Display name ${i+1}`} maxLength={200} value={p.name} disabled={busy} placeholder="Enter display name" onChange={e=>updatePaths(paths.map((x,j)=>j===i?{...x,name:e.target.value}:x))}/><input aria-label={`Network path ${i+1}`} maxLength={200} value={p.value} disabled={busy} placeholder="\\\\server\\share" onChange={e=>updatePaths(paths.map((x,j)=>j===i?{...x,value:e.target.value}:x))}/><input type="checkbox" aria-label={`Monitoring ${i+1}`} checked={p.monitoring} disabled={busy} onChange={e=>updatePaths(paths.map((x,j)=>j===i?{...x,monitoring:e.target.checked}:x))}/><input aria-label={`SignalType ${i+1}`} maxLength={200} value={p.signalType} disabled={busy} placeholder="SFCCOM" onChange={e=>updatePaths(paths.map((x,j)=>j===i?{...x,signalType:e.target.value}:x))}/><input type="number" min="0" max={Number.MAX_SAFE_INTEGER} step="1" aria-label={`Threshold ${i+1}`} value={p.threshold} disabled={busy} onChange={e=>updatePaths(paths.map((x,j)=>j===i?{...x,threshold:e.target.value}:x))}/><button aria-label={`Remove path ${i+1}`} disabled={busy} onClick={()=>updatePaths(paths.filter((_,j)=>j!==i))}>×</button></div>)}
+            {!loading&&paths.length===0&&<p className="empty-note">No network paths configured.</p>}
           </div>
-        </article>
-        <div className="admin-actions"><button className="cancel-button" disabled={busy} onClick={()=>exportSettings(false)}>{transferState==='exporting'?'Exporting...':'Export settings'}</button><button className="cancel-button" disabled={busy} onClick={()=>exportSettings(true)}>Export for another machine</button><button className="cancel-button" disabled={busy} onClick={()=>document.getElementById('admin-import-settings').click()}>{transferState==='importing'?'Importing...':'Import settings'}</button><input id="admin-import-settings" type="file" accept=".json,application/json" aria-label="Import settings file" hidden disabled={busy} onChange={importSettings}/><button className="cancel-button" disabled={busy} onClick={loadConfiguration}>Cancel</button><button className="save-button" disabled={busy} onClick={saveConfiguration}>{saveState==='saving'?'Saving...':'Save configuration'}</button></div>
+        </section>
+        <section className="admin-section" hidden={section!=='access'}>
+          {heading('Who can open Admin','Only the Windows accounts listed here see the Admin button.')}
+          <div className="panel portal-panel"><div className="portal-admin-summary">
+              <span className={`portal-access-badge ${portalAdmins.length?'restricted':'open'}`}>{portalAdmins.length?'Restricted':'Open access'}</span>
+              <p>{portalAdmins.length?`${portalAdmins.length} Active Directory user${portalAdmins.length===1?'':'s'} may open Administration.`:'No allowlist configured. Every authenticated or network-accessible user may open Administration.'}</p>
+            </div>
+            {adUser&&<div className="portal-current-user"><span>Detected account</span><strong>{adUser}</strong></div>}
+            <div className="portal-admin-form">
+              <label>Active Directory account<input aria-label="Active Directory account" value={portalAdminDraft} disabled={busy} maxLength={200} onChange={event=>setPortalAdminDraft(event.target.value)} onKeyDown={event=>{if(event.key==='Enter'){event.preventDefault();addPortalAdmin()}}} placeholder="DOMAIN\Username"/></label>
+              <button type="button" className="add-button" disabled={busy||!portalAdminDraft.trim()} onClick={addPortalAdmin}>+ Add user</button>
+            </div>
+            {portalAdmins.length>0?<div className="portal-admin-table" role="table" aria-label="Allowed Portal Admin users">
+              <div className="portal-admin-table-head" role="row"><span role="columnheader">AD account</span><span role="columnheader">Action</span></div>
+              {portalAdmins.map((user,index)=><div className="portal-admin-row" role="row" key={user.toLowerCase()}><strong role="cell">{user}</strong><button type="button" className="text-button portal-remove-button" disabled={busy} aria-label={`Remove ${user}`} onClick={()=>{setPortalAdmins(portalAdmins.filter((_,itemIndex)=>itemIndex!==index));setSaved(false);setSaveMessage('')}}>Remove</button></div>)}
+            </div>:<div className="portal-admin-empty">No users are maintained.</div>}
+            <p className="portal-admin-hint">Use <strong>DOMAIN\Username</strong> for a precise domain match. Saving updates the server configuration and access check immediately.</p></div>
+        </section>
+        <section className="admin-section" hidden={section!=='update'}>
+          {heading('Application update','Install a release, roll back or restart. These act at once and disconnect everyone, TVs included, for a few seconds.')}
+          <div className="panel"><AppUpdate/></div>
+        </section>
+        <section className="admin-section" hidden={section!=='files'}>
+          {heading('Files','Open and edit server files. Each file saves on its own, straight to the server. Tick Keep on update so a new release does not replace a file.')}
+          <div className="panel">{filesOpened&&<FileBrowser onChange={setFileChanged}/>}</div>
+        </section>
+        <section className="admin-section" hidden={section!=='transfer'}>
+          {heading('Export and import','Copy the configuration to a file, or load one from another machine.')}
+          <div className="panel transfer-row"><div><h3>Export for this machine</h3><p>Includes encrypted passwords. Only the same Windows account on this server can read them.</p></div><button className="cancel-button" disabled={busy} onClick={()=>exportSettings(false)}>{transferState==='exporting'?'Exporting...':'Export settings'}</button></div>
+          <div className="panel transfer-row"><div><h3>Export for another machine</h3><p>Leaves out all passwords. You enter them again after importing.</p></div><button className="cancel-button" disabled={busy} onClick={()=>exportSettings(true)}>Export without passwords</button></div>
+          <div className="panel transfer-row"><div><h3>Import settings</h3><p>Replaces the settings on screen. Connections and Admin accounts on this machine are kept. Nothing is live until you save.</p></div><button className="cancel-button" disabled={busy} onClick={()=>document.getElementById('admin-import-settings').click()}>{transferState==='importing'?'Importing...':'Import settings'}</button><input id="admin-import-settings" type="file" accept=".json,application/json" aria-label="Import settings file" hidden disabled={busy} onChange={importSettings}/></div>
+        </section>
       </div>
-    </main>
+    </div>
+    {changes.length>0&&<div className="save-bar" role="region" aria-label="Unsaved changes"><div><strong>{changes.length} unsaved {changes.length===1?'change':'changes'}</strong><span>{changes.slice(-3).join('. ')}{changes.length>3?` and ${changes.length-3} more`:''}</span>{saveMessage&&<span className="save-error" role="alert">{saveMessage}</span>}</div>
+      <button className="cancel-button" disabled={busy} onClick={loadConfiguration}>Discard</button><button className="save-button" disabled={busy} onClick={saveConfiguration}>{saveState==='saving'?'Saving...':'Save configuration'}</button></div>}
   </div>;
+}
+
+// Asked when someone leaves Administration with unsaved changes.
+function LeaveAdmin({changes,busy,onStay,onDiscard,onSave}) {
+  return <dialog className="content-dialog leave-dialog" ref={element=>{if(element&&!element.open)element.showModal()}} onCancel={event=>{event.preventDefault();onStay()}} aria-labelledby="leave-heading">
+    <h2 id="leave-heading">{changes.configuration?'Save your changes first?':'Leave without saving the file?'}</h2>
+    <p>{changes.list.join('. ')}.</p>
+    <div className="monitoring-actions"><button className="cancel-button" disabled={busy} onClick={onStay}>Keep editing</button><button className="cancel-button danger" disabled={busy} onClick={onDiscard}>Discard</button>
+      {changes.configuration&&changes.list.length>0&&<button className="save-button" disabled={busy} onClick={onSave}>{busy?'Saving...':'Save configuration'}</button>}</div>
+  </dialog>;
 }
 
 function App(){
@@ -649,14 +693,42 @@ function App(){
    return()=>controller.abort();
  },[]);
  useEffect(()=>watchTheme(),[]);
- useEffect(()=>{const h=()=>setRoute(getRoute());window.addEventListener('hashchange',h);return()=>window.removeEventListener('hashchange',h)},[]);
+ const adminApi=useRef(null);
+ const adminChanges=useRef({list:[],configuration:false});
+ const current=useRef(route);
+ const [leaving,setLeaving]=useState(null);
+ const [savingFirst,setSavingFirst]=useState(false);
+ const show=next=>{current.current=next;setRoute(next)};
+ useEffect(()=>{
+   const h=()=>{
+     const next=getRoute();
+     if(current.current==='admin'&&next!=='admin'&&adminChanges.current.list.length){
+       // Stay on Administration until the unsaved changes are dealt with.
+       window.history.replaceState(null,'','#/admin');
+       setLeaving({next,changes:adminChanges.current});
+     }else show(next);
+   };
+   window.addEventListener('hashchange',h);
+   return()=>window.removeEventListener('hashchange',h);
+ },[]);
+ const leave=()=>{
+   const {next}=leaving;
+   adminChanges.current={list:[],configuration:false};
+   setLeaving(null);
+   window.location.hash=`#/${next==='home'?'monitoring':next}`;
+ };
+ const saveAndLeave=async()=>{
+   setSavingFirst(true);
+   const done=await adminApi.current?.save();
+   setSavingFirst(false);
+   if(done)leave();else setLeaving(null);
+ };
  if(accessError)return <p className="connection-result error" role="alert">{accessError}</p>;
  if(!access)return <p role="status">Checking access...</p>;
- if(route==='admin')return access.canAdmin?<Admin adUser={access.adUser||''}/>:<p className="connection-result error" role="alert">You are not authorized to access the administration page.</p>;
- if(route==='flow-checking')return <Landing canAdmin={access.canAdmin} adUser={access.adUser||''} flowChecking/>;
- if(route==='folder-monitoring')return <Landing canAdmin={access.canAdmin} adUser={access.adUser||''} folderMonitoring/>;
- if(route==='settings')return <Landing canAdmin={access.canAdmin} adUser={access.adUser||''} settings/>;
- return <Landing canAdmin={access.canAdmin} adUser={access.adUser||''}/>;
+ if(route==='admin'&&!access.canAdmin)return <p className="connection-result error" role="alert">You are not authorized to access the administration page.</p>;
+ const page=['flow-checking','folder-monitoring','settings','admin'].includes(route)?route:'monitoring';
+ return <><Landing canAdmin={access.canAdmin} adUser={access.adUser||''} page={page} adminApi={adminApi} onAdminChanges={changes=>{adminChanges.current=changes}}/>
+   {leaving&&<LeaveAdmin changes={leaving.changes} busy={savingFirst} onStay={()=>setLeaving(null)} onDiscard={leave} onSave={saveAndLeave}/>}</>;
 }
 
 createRoot(document.getElementById('root')).render(<App />);
