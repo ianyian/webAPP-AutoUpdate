@@ -97,13 +97,13 @@ test('Monitoring says so when every signal is OK', async ({ page }) => {
 });
 
 // 100 signals, 25 of them failed.
-async function mockHundred(page) {
+async function mockHundred(page, { autoRefresh = 0, failed = index => index < 25 } = {}) {
   const list = Array.from({ length: 100 }, (_, index) => ({ code: `SIG${String(index).padStart(3, '0')}`, group: ['ERP', 'Customer', 'Internal'][index % 3], type: 'sql',
-    direction: 'Inbound', description: `Signal ${index}`, tileOrder: index, colour: '#315d88', autoRefresh: 0, server: 'SQL01', database: 'MES' }));
+    direction: 'Inbound', description: `Signal ${index}`, tileOrder: index, colour: '#315d88', autoRefresh, server: 'SQL01', database: 'MES' }));
   await page.route('**/api/monitoring', route => route.fulfill({ json: list }));
   await page.route('**/api/monitoring-sql/*?hours=*', route => {
     const index = Number(new URL(route.request().url()).pathname.slice(-3));
-    return route.fulfill({ json: { status: index < 25 ? 'Failed' : 'OK', errorMessage: index < 25 ? `No new data generated since ${100 + index} hours ago` : 'NACK: 1 Completed: 54', checkedAt: minutesAgo(1), resultSets: [] } });
+    return route.fulfill({ json: { status: failed(index) ? 'Failed' : 'OK', errorMessage: failed(index) ? `No new data generated since ${100 + index} hours ago` : 'NACK: 1 Completed: 54', checkedAt: minutesAgo(1), resultSets: [] } });
   });
 }
 const barNames = page => page.locator('.page-bar-name');
@@ -137,6 +137,45 @@ test('Pages turn by themselves, problems slower than OK signals, and pause while
   await page.getByLabel('Dashboard layout').selectOption('category');
   expect(await page.locator('.monitoring-tile').count()).toBeLessThanOrEqual(30);
   expect(await page.evaluate(() => document.documentElement.scrollHeight - window.innerHeight)).toBeLessThanOrEqual(0);
+});
+
+test('A new failure is shown at once, labelled New for a while, and waits while pages are paused', async ({ page }) => {
+  await page.clock.install();
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  await page.addInitScript(() => { Element.prototype.requestFullscreen = () => Promise.resolve(); });
+  const broken = new Set(Array.from({ length: 25 }, (_, index) => index));
+  await mockHundred(page, { autoRefresh: 1, failed: index => broken.has(index) });
+  await page.goto(`${url}/#/monitoring`);
+  await page.getByRole('button', { name: 'TV mode' }).click();
+  await expect(barNames(page).first()).toHaveText('Problems, page 1 of 5');
+  await expect(page.locator('.new-badge')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Next' }).click();
+  await page.getByRole('button', { name: 'Next' }).click();
+  await expect(barNames(page).first()).toHaveText('Problems, page 3 of 5');
+  // Paused: nothing moves until someone resumes.
+  await page.getByRole('button', { name: 'Pause' }).click();
+  broken.add(70);
+  await page.clock.runFor(61000);
+  await expect(page.locator('.tv h1')).toHaveText('26 signals need attention');
+  await expect(barNames(page).first()).toHaveText('Problems, page 3 of 6');
+  await page.getByRole('button', { name: 'Resume' }).click();
+  await page.clock.runFor(1000);
+  await expect(barNames(page).first()).toHaveText('Problems, page 1 of 6');
+  const first = page.locator('.problem-card').first();
+  await expect(first).toContainText('SIG070');
+  await expect(first.locator('.new-badge')).toHaveText('New');
+  await expect(page.locator('.new-badge')).toHaveCount(1);
+  // By category it jumps to the page that holds the signal.
+  await page.getByLabel('TV design').selectOption('category', { force: true });
+  broken.add(95);
+  await page.clock.runFor(61000);
+  await expect(page.locator('.tv h1')).toHaveText('27 signals need attention');
+  await page.clock.runFor(500);
+  await expect(page.locator('.monitoring-tile', { hasText: 'SIG095' }).locator('.new-badge')).toBeVisible();
+  // The label goes away after five minutes; the failure stays.
+  await page.clock.runFor(6 * 60000);
+  await expect(page.locator('.new-badge')).toHaveCount(0);
+  await expect(page.locator('.tv h1')).toHaveText('27 signals need attention');
 });
 
 test('TV mode fills the screen in every design without cutting text off', async ({ page }) => {

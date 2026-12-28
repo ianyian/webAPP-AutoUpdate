@@ -167,6 +167,8 @@
     &.status-unknown{background:var(--unknown)}
     & :is(.tile-heading span,.tile-description,.tile-connection,.tile-footer,.tile-refresh){color:inherit}
     & .tile-lamp.tile-lamp{background:#0003;color:inherit}}
+  & .new-badge{display:inline-block;margin-right:.5em;padding:.05em .5em;border-radius:3px;background:#fff;color:#14191e;font-style:normal;font-weight:700}
+  & .is-new::after{content:"";position:absolute;inset:0;border:.35em solid #fff;border-radius:8px;pointer-events:none;opacity:0;animation:new-flash 1s ease-in-out 5}
   & .problem-card{
     & .signal-tile-main{grid-template-columns:4.4em minmax(0,1fr)}
     & .tile-lamp svg{width:2.9em;height:2.9em}
@@ -287,6 +289,7 @@
 @keyframes page-fill{from{transform:scaleX(0)}}
 @keyframes page-turn{from{opacity:0;transform:translateX(3%)}}
 @keyframes tape-run{to{transform:translateX(-50%)}}
+@keyframes new-flash{50%{opacity:1}}
 @keyframes refresh-spin{to{transform:rotate(1turn)}}
 @keyframes toast-away{to{opacity:0;visibility:hidden}}
 @media (max-width:900px){:root[data-theme]{
@@ -307,7 +310,7 @@
   & .monitoring-grid,& .form-grid,& .monitoring-path{grid-template-columns:minmax(0,1fr)!important}
 }}
 @media (prefers-reduced-motion:reduce){:root[data-theme]{
-  & .page-turn,& .tile-refresh:disabled svg{animation:none}
+  & .page-turn,& .is-new::after,& .tile-refresh:disabled svg{animation:none}
   & .tape{animation:none!important}
   & .tapes{overflow-x:auto}
 }}

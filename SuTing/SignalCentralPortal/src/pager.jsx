@@ -6,10 +6,12 @@ const move = (list, step) => { list.page += step; list.start = true; list.until 
 // Pages that turn by themselves, for screens nobody can click. Every list has its own page, timer and bar.
 // `isPaused` is asked four times a second; while it is true every deadline moves along with the clock,
 // so a bar carries on from where it stopped.
-export function usePager(isPaused) {
+// `identify` names an item, so jump() can bring it on screen.
+export function usePager(isPaused, identify) {
   const lists = useRef({});
   const shown = useRef({});
   const paused = useRef(isPaused);
+  const wanted = useRef(new Set());
   const [stopped, setStopped] = useState(false);
   const [, render] = useState(0);
   paused.current = isPaused;
@@ -25,6 +27,15 @@ export function usePager(isPaused) {
       const stop = !!paused.current();
       setStopped(stop);
       if (stop) { turning.forEach(list => { list.until += elapsed; }); return; }
+      if (wanted.current.size) {
+        turning.forEach(list => {
+          const index = list.items.findIndex(item => item && wanted.current.has(identify(item)));
+          if (index >= 0) move(list, Math.floor(index / list.size) - list.page);
+        });
+        wanted.current.clear();
+        render(value => value + 1);
+        return;
+      }
       const due = turning.filter(list => now >= list.until);
       if (!due.length) return;
       due.forEach(list => move(list, 1));
@@ -44,7 +55,7 @@ export function usePager(isPaused) {
       list.until = Date.now() + list.seconds * 1000;
       list.turn++;
     }
-    list.pages = pages;
+    Object.assign(list, { pages, items, size });
     drawn[key] = pages;
     shown.current = drawn;
     return { key, items: visible, number: list.page + 1, pages, turn: list.turn, seconds: list.seconds };
@@ -55,8 +66,10 @@ export function usePager(isPaused) {
     }
     render(value => value + 1);
   };
+  // Waits while the pages are paused, so nothing moves under someone's hand.
+  const jump = names => names.forEach(name => wanted.current.add(name));
   const restart = () => { lists.current = {}; render(value => value + 1); };
-  return { page, turn, restart, stopped, several: () => Object.values(drawn).some(pages => pages > 1) };
+  return { page, turn, jump, restart, stopped, several: () => Object.values(drawn).some(pages => pages > 1) };
 }
 
 export function PageBar({ page, name, stopped, problem, children }) {

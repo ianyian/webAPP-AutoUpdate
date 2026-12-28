@@ -39,11 +39,11 @@ function Tile({ signal, view, showSource, showGroup }) {
   const reasons = view.reasons(signal);
   const age = problem ? silence(signal, result, reasons[0], view.now) : null;
   const { rows, note } = problem || !result ? { rows:[], note:"" } : metrics(signal, result, view.hours, view.now);
-  return <article className={`monitoring-tile ${statusClass(status)}${problem ? ' solid' : ''}${view.refreshing(signal) ? ' refreshing' : ''}`}>
-    <button className="signal-tile-main" onClick={() => view.open(signal)} aria-label={`${openLabel(signal)}, ${status}`}>
+  return <article className={`monitoring-tile ${statusClass(status)}${problem ? ' solid' : ''}${view.isNew(signal) ? ' is-new' : ''}${view.refreshing(signal) ? ' refreshing' : ''}`}>
+    <button className="signal-tile-main" onClick={() => view.open(signal)} aria-label={`${openLabel(signal)}, ${view.isNew(signal) ? 'new, ' : ''}${status}`}>
       <span className={`tile-lamp ${statusClass(status)}`}><BoardIcon name={status}/><span className="visually-hidden">{status}</span></span>
       <span className="tile-body">
-        <span className="tile-heading"><strong title={signal.code}>{signal.code}</strong><span>{typeLabel(signal)}</span></span>
+        <span className="tile-heading"><strong title={signal.code}>{signal.code}</strong><span>{view.isNew(signal) && <em className="new-badge">New</em>}{typeLabel(signal)}</span></span>
         <span className="tile-description">{signal.description}{showGroup ? `, ${signal.group}` : ''}</span>
         {showSource && source(signal) && <span className="tile-connection">{source(signal)}</span>}
         <span className="tile-values">
@@ -64,11 +64,11 @@ function Tile({ signal, view, showSource, showGroup }) {
 function ProblemCard({ signal, view, showSource }) {
   const result = view.result(signal), status = view.status(signal), reasons = view.reasons(signal);
   const age = silence(signal, result, reasons[0], view.now);
-  return <article className={`monitoring-tile problem-card solid ${statusClass(status)}${view.refreshing(signal) ? ' refreshing' : ''}`}>
-    <button className="signal-tile-main" onClick={() => view.open(signal)} aria-label={`${openLabel(signal)}, ${status}`}>
+  return <article className={`monitoring-tile problem-card solid ${statusClass(status)}${view.isNew(signal) ? ' is-new' : ''}${view.refreshing(signal) ? ' refreshing' : ''}`}>
+    <button className="signal-tile-main" onClick={() => view.open(signal)} aria-label={`${openLabel(signal)}, ${view.isNew(signal) ? 'new, ' : ''}${status}`}>
       <span className={`tile-lamp ${statusClass(status)}`}><BoardIcon name={status}/></span>
       <span className="tile-body">
-        <span className="tile-heading"><strong title={signal.code}>{signal.code}</strong><span>{status}, {typeLabel(signal)}</span></span>
+        <span className="tile-heading"><strong title={signal.code}>{signal.code}</strong><span>{view.isNew(signal) && <em className="new-badge">New</em>}{status}, {typeLabel(signal)}</span></span>
         <span className="tile-description">{[signal.description, showSource && source(signal)].filter(Boolean).join('. ')}</span>
         <span className="problem-facts">
           <span className="tile-reason" title={reasons.join(' ')}>{headline(reasons[0]) || status}</span>
@@ -82,12 +82,12 @@ function ProblemCard({ signal, view, showSource }) {
   </article>;
 }
 
-// Longest-lasting first within each status; signals without a known age come last.
+// New problems first. Then worst status, longest-lasting first; signals without a known age come last.
 export function sortProblems(signals, view) {
   const severity = signal => ({ Failed:0, Overdue:1, Unknown:2 })[view.status(signal)];
   const age = signal => silence(signal, view.result(signal), view.reasons(signal)[0], view.now)?.ms ?? -1;
   return signals.filter(signal => isProblem(view.status(signal)))
-    .sort((a, b) => severity(a) - severity(b) || age(b) - age(a) || a.code.localeCompare(b.code));
+    .sort((a, b) => view.isNew(b) - view.isNew(a) || severity(a) - severity(b) || age(b) - age(a) || a.code.localeCompare(b.code));
 }
 const keyOf = signal => `${signal.type || 'file'}:${signal.code}`;
 const countProblems = (signals, view) => signals.filter(signal => isProblem(view.status(signal))).length;

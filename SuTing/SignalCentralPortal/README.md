@@ -219,6 +219,11 @@ bar: problems stay longer than OK signals. On a wide window a page always fits w
 and holds at most the number of signals chosen in Settings (30), fewer when the text would become
 too small. Pages pause while someone points at a signal, types, or has a signal open.
 
+When a signal becomes a problem while the page is open, the pages jump to it, here and in TV mode.
+It comes first and is labelled **New** for 5 minutes. Problems that already existed when the page
+was opened are not labelled, nor is a known failure that was only briefly unreachable. A jump
+waits while the pages are paused.
+
 ### TV mode
 
 **TV mode** hides the menu and fills the screen. It stays on after a reload, so a TV returns to it

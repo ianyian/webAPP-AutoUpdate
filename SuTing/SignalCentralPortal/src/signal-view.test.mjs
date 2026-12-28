@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { describeChanges } from './admin-changes.js';
-import { bestFit, headline, metrics, silence, span, verdict } from './signal-view.js';
+import { bestFit, headline, isNewProblem, metrics, remember, silence, span, verdict } from './signal-view.js';
 
 const now = Date.parse('2026-12-28T14:00:00Z');
 const sql = { type: 'sql', code: 'A' }, file = { type: 'file', code: 'A' };
@@ -38,6 +38,17 @@ test('The headline counts problems and never claims OK while signals are still l
   assert.equal(verdict(['OK', 'Failed']), '1 signal needs attention');
   assert.equal(verdict(['OK', 'Not loaded']), '1 of 2 signals OK');
   assert.equal(verdict(['OK', 'OK']), 'All 2 signals OK');
+});
+
+test('Only a signal that has just become a problem is new', () => {
+  const run = statuses => { let history; return statuses.map(status => { const fresh = isNewProblem(history, status); history = remember(history, status); return fresh; }); };
+  assert.deepEqual(run(['Failed', 'Failed']), [false, false], 'already failed when the page opened');
+  assert.deepEqual(run(['OK', 'Failed', 'Failed']), [false, true, false]);
+  assert.deepEqual(run(['OK', 'Failed', 'OK', 'Failed']), [false, true, false, true]);
+  assert.deepEqual(run(['Failed', 'Unknown', 'Failed']), [false, false, false], 'server briefly unreachable');
+  assert.deepEqual(run(['OK', 'Unknown', 'Unknown', 'Failed']), [false, true, false, true]);
+  assert.deepEqual(run(['OK', 'Overdue', 'Failed', 'Overdue']), [false, true, true, false]);
+  assert.deepEqual(run(['Unknown', 'Failed']), [false, false]);
 });
 
 test('Tiles that are fitted stay inside the space', () => {

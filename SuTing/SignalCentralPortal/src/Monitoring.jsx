@@ -3,11 +3,13 @@ import ResultTables from './ResultTables.jsx';
 import { usePager } from './pager.jsx';
 import { BoardIcon, MonitorBoard, StatusDot, TvBoard } from './SignalBoard.jsx';
 import { DISPLAY_MODE_KEY, LAYOUT_KEY, layouts, readDisplay, readLayout, saveDisplay, tvDesigns } from './display-settings.js';
-import { groups, signalKey, verdict } from './signal-view.js';
+import { groups, isNewProblem, isProblem, remember, signalKey, verdict } from './signal-view.js';
 
 const filters = ['All signals', 'Failed', 'Overdue', 'OK', 'Unknown', 'Not loaded'];
 // Pointing at a signal pauses the pages; after this long without moving they turn again.
 const REST = 15000;
+// A signal that has just become a problem comes first and is labelled "New" for this long.
+const NEW_FOR = 5 * 60000;
 
 // File and SFTP signals share the file-browser API shape under different prefixes.
 const filesApi = signal => signal.type === 'sftp' ? '/api/monitoring-sftp' : '/api/monitoring';
@@ -146,8 +148,18 @@ export default function Monitoring({ active = true, reload = 0, onSummary } = {}
   const [display, setDisplay] = useState(readDisplay);
   const [held, setHeld] = useState(false);
   const pointing = useRef(0);
+  const history = useRef({ hours, statuses: {} });
+  const [newSince, setNewSince] = useState({});
   const tv = active && displayMode;
-  const pager = usePager(() => !active || held || selected !== null || (!tv && Date.now() - pointing.current < REST));
+  const pager = usePager(() => !active || held || selected !== null || (!tv && Date.now() - pointing.current < REST), signalKey);
+  // Jump once per new problem: to the latest one, not back to an earlier one that is still labelled.
+  const jumped = useRef(0);
+  useEffect(() => {
+    const latest = Object.entries(newSince).filter(([, since]) => since > jumped.current);
+    if (!latest.length) return;
+    jumped.current = Math.max(...latest.map(([, since]) => since));
+    pager.jump(latest.map(([key]) => key));
+  }, [newSince]);
   const restartPages = pager.restart;
   useEffect(() => { if (active) setDisplay(readDisplay()); }, [active]);
   useEffect(() => { restartPages(); }, [layout, displayMode, display.tvDesign, filter, query]);
@@ -194,6 +206,13 @@ export default function Monitoring({ active = true, reload = 0, onSummary } = {}
     const timers = new Map();
     const busy = new Set();
     setResults({});
+    // Another time window can change a status by itself; that is not a new problem.
+    if (history.current.hours !== hours) { history.current = { hours, statuses: {} }; setNewSince({}); }
+    const track = (key, status) => {
+      const { statuses } = history.current;
+      if (isNewProblem(statuses[key], status)) setNewSince(current => ({ [key]: Date.now(), ...Object.fromEntries(Object.entries(current).filter(([other, since]) => other !== key && Date.now() - since < NEW_FOR)) }));
+      statuses[key] = remember(statuses[key], status);
+    };
     setRefreshing({});
     const load = async signal => {
       const key = signalKey(signal);
@@ -204,9 +223,9 @@ export default function Monitoring({ active = true, reload = 0, onSummary } = {}
       try {
         const url = signal.type === 'sql' ? `/api/monitoring-sql/${encodeURIComponent(signal.code)}?hours=${hours}` : `${filesApi(signal)}/${encodeURIComponent(signal.code)}?hours=${hours}`;
         const data = await fetch(url, { cache: 'no-store', signal: controller.signal }).then(jsonResponse);
-        if (!controller.signal.aborted) setResults(current => ({ ...current, [key]: data }));
+        if (!controller.signal.aborted) { setResults(current => ({ ...current, [key]: data })); track(key, data.status); }
       } catch (error) {
-        if (!controller.signal.aborted) setResults(current => ({ ...current, [key]: { status: 'Unknown', reasons: [error.message], count: null, paths: null, resultSets: error.resultSets, checkedAt: error.checkedAt } }));
+        if (!controller.signal.aborted) { setResults(current => ({ ...current, [key]: { status: 'Unknown', reasons: [error.message], count: null, paths: null, resultSets: error.resultSets, checkedAt: error.checkedAt } })); track(key, 'Unknown'); }
       } finally {
         busy.delete(key);
         if (!controller.signal.aborted) {
@@ -230,6 +249,7 @@ export default function Monitoring({ active = true, reload = 0, onSummary } = {}
   const reasonsOf = signal => { const result = results[signalKey(signal)]; return [...(signal.type === 'sql' && result?.errorMessage ? [result.errorMessage] : []), ...(result?.reasons || [])]; };
   const view = {
     now, hours, status: statusOf, reasons: reasonsOf,
+    isNew: signal => isProblem(statusOf(signal)) && now - (newSince[signalKey(signal)] ?? -Infinity) < NEW_FOR,
     result: signal => results[signalKey(signal)],
     refreshing: signal => !!refreshing[signalKey(signal)],
     open: signal => setSelected(signalKey(signal)),

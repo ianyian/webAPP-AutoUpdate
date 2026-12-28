@@ -57,6 +57,16 @@ export function metrics(signal, result, hours, now) {
   return rows.length && !rest ? { rows, note: '' } : { rows: [], note: text };
 }
 
+// Has a signal just become a problem? `history` holds its last status and its last certain one (not Unknown).
+// The first result after opening the page is never new, and a known failure that was briefly
+// unreachable (Failed, Unknown, Failed) does not count again.
+export function isNewProblem(history, status) {
+  if (!history || !isProblem(status) || status === history.last) return false;
+  if (status === 'Unknown') return history.last === 'OK';
+  return history.certain === 'OK' || (history.certain === 'Overdue' && status === 'Failed');
+}
+export const remember = (history, status) => ({ last: status, certain: status === 'Unknown' ? history?.certain : status });
+
 export function verdict(statuses) {
   const problems = statuses.filter(isProblem).length;
   const ok = statuses.filter(status => status === 'OK').length;
