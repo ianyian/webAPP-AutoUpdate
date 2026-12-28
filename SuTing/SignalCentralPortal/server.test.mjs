@@ -853,6 +853,72 @@ test('Flow file checks can use a file-based impersonation to access the network 
   assert.equal(used.status,400,'An impersonation used by a flow check cannot be removed');
 });
 
+test('SFTP signals persist with their SFTP server and are monitored through an SFTP session', async t => {
+  const directory=await mkdtemp(join(tmpdir(),'signal-sftp-signals-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const now=Date.now();
+  const sessions=[];
+  const tree={
+    '/out/wip':[{name:'a.json',file:true,directory:false,size:2,birthtimeMs:now-60000,modifiedMs:now-60000},{name:'sub',file:false,directory:true}],
+    '/out/wip/sub':[{name:'b.json',file:true,directory:false,size:8,birthtimeMs:now-30000,modifiedMs:now-30000}]
+  };
+  const api=await serveConfiguration(t,join(directory,'configuration.json'),{
+    sftpAccess:async (server,secret)=>{
+      const session={server,secret,closed:false,reads:[]};
+      sessions.push(session);
+      return {
+        posix:true,
+        list:async path=>{ if(!tree[path])throw new Error('No such file'); return tree[path]; },
+        read:async path=>{ session.reads.push(path); return path.endsWith('b.json')?'{"needle":1}':'{}'; },
+        close:()=>{ session.closed=true; }
+      };
+    }
+  });
+  const server={id:'partner',name:'Partner',host:'sftp.example',port:2222,username:'svc',authentication:'Private key file',privateKeyFile:'C:\\keys\\id_ed25519',password:''};
+  const signal={...newFileSignal(),code:'PARTNER_OUT',pattern:'*.json',format:'JSON',failedWhen:'Parse error',sftpServerId:'partner',
+    paths:[{role:'WIP / Active',path:'/out/wip',subfolders:true}]};
+  const base={connection:{timeout:30},paths:[],flowChecks:[],fileSignals:[],sqlSignals:[],sqlConnections:[],sftpServers:[server]};
+  for(const sftpServerId of ['missing','']){
+    const rejected=await api.save({...base,sftpSignals:[{...signal,sftpServerId}]});
+    assert.equal(rejected.status,400);
+    assert.match((await rejected.json()).message,/Select an existing SFTP server for signal "PARTNER_OUT"/);
+  }
+  assert.equal((await api.save({...base,sftpSignals:[signal,{...signal,code:'partner_out'}]})).status,400,'SFTP signal codes are unique');
+  assert.equal((await api.save({...base,sftpSignals:[signal]})).status,200);
+  assert.equal((await (await api.get()).json()).sftpSignals[0].sftpServerId,'partner');
+  const used=await api.save({...base,sftpServers:[],sftpSignals:[signal]});
+  assert.equal(used.status,400,'An SFTP server used by a signal cannot be removed');
+
+  const root=`http://127.0.0.1:${api.server.address().port}`;
+  const list=await (await fetch(`${root}/api/monitoring`)).json();
+  assert.deepEqual(list.find(item=>item.code==='PARTNER_OUT'),{code:'PARTNER_OUT',description:'',group:'ERP',direction:'Inbound',tileOrder:0,
+    colour:signal.colour,autoRefresh:60,type:'sftp',server:'Partner',host:'sftp.example'});
+  assert.equal((await fetch(`${root}/api/monitoring/PARTNER_OUT?hours=24`)).status,404,'SFTP signals are not served as local file signals');
+
+  const result=await (await fetch(`${root}/api/monitoring-sftp/PARTNER_OUT?hours=24`)).json();
+  assert.equal(result.status,'OK');
+  assert.equal(result.count,2);
+  assert.deepEqual(result.paths[0].files.map(file=>file.name),['a.json','sub/b.json']);
+  assert.equal(sessions.length,1);
+  assert.equal(sessions[0].server.host,'sftp.example');
+  assert.equal(sessions[0].server._secret,undefined,'The encrypted secret is not handed to the SFTP client');
+  assert.equal(sessions[0].secret,'');
+  assert.deepEqual(sessions[0].reads.sort(),['/out/wip/a.json','/out/wip/sub/b.json']);
+  assert.ok(sessions.every(session=>session.closed));
+
+  const fileId=result.paths[0].files.find(file=>file.name==='sub/b.json').id;
+  const content=await fetch(`${root}/api/monitoring-sftp/PARTNER_OUT/files/${fileId}`);
+  assert.equal(await content.text(),'{"needle":1}');
+  const search=await (await fetch(`${root}/api/monitoring-sftp/PARTNER_OUT/search?q=needle`)).json();
+  assert.deepEqual(search.matches,[fileId]);
+  assert.ok(sessions.every(session=>session.closed),'Every SFTP session is closed after use');
+
+  tree['/out/wip']=undefined;
+  const unreadable=await (await fetch(`${root}/api/monitoring-sftp/PARTNER_OUT?hours=24`)).json();
+  assert.equal(unreadable.status,'Unknown');
+  assert.equal(unreadable.paths[0].error,'Unable to read this path or its file details.');
+});
+
 test('Empty flow results report the query table or configured file path', async t => {
   const directory=await mkdtemp(join(tmpdir(),'signal-flow-source-'));
   t.after(()=>rm(directory,{recursive:true,force:true}));

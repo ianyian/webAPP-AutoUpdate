@@ -5,7 +5,7 @@ import vm from 'node:vm';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { transformWithOxc } from 'vite';
-import { validateFileSignals, validateSqlSignals, monitoringGroups, monitoringDirections, monitoringFormats, monitoringRoles, monitoringFailures, monitoringColours, sqlAuthentications, sftpAuthentications, newFileSignal } from '../monitoring-settings.mjs';
+import { validateFileSignals, validateSftpSignals, validateSqlSignals, monitoringGroups, monitoringDirections, monitoringFormats, monitoringRoles, monitoringFailures, monitoringColours, sqlAuthentications, sftpAuthentications, newFileSignal, newSftpSignal } from '../monitoring-settings.mjs';
 import { defaultFlowTypeId, defaultFlowTypes } from '../flow-types.mjs';
 import { sampleFlowQuery } from '../flow-sample-query.mjs';
 
@@ -20,7 +20,7 @@ function renderPage(hash, adUser='') {
   const openedTabs = [];
   let root;
   const context = vm.createContext({
-    validateFileSignals, validateSqlSignals, defaultFlowTypeId, defaultFlowTypes, MonitoringSettings: () => null, AppUpdate: () => null, Settings: () => null, watchTheme: () => () => {}, VersionBadge: () => null, Monitoring: () => React.createElement('h1', null, 'Signals'),
+    validateFileSignals, validateSftpSignals, validateSqlSignals, defaultFlowTypeId, defaultFlowTypes, MonitoringSettings: () => null, AppUpdate: () => null, Settings: () => null, watchTheme: () => () => {}, VersionBadge: () => null, Monitoring: () => React.createElement('h1', null, 'Signals'),
     React: {
       ...React,
       createElement(type, props, ...children) {
@@ -101,7 +101,7 @@ test('Connection editors render portable credential prompts without affecting th
       return [state[slot], value => { state[slot] = typeof value === 'function' ? value(state[slot]) : value; }];
     },
     structuredClone, monitoringGroups, monitoringDirections, monitoringFormats, monitoringRoles, monitoringFailures, monitoringColours,
-    sqlAuthentications, sftpAuthentications, newFileSignal, validateFileSignals,
+    sqlAuthentications, sftpAuthentications, newFileSignal, newSftpSignal, validateFileSignals, validateSftpSignals,
     SqlSignalSettings: () => null
   });
   vm.runInContext(compiled.code, context);
@@ -143,6 +143,15 @@ test('Connection editors render portable credential prompts without affecting th
   assert.equal(toggle().props.checked, false);
   toggle().props.onChange({ target:{ checked:true } });
   assert.match(render(), /<option value="imp"/);
+  buttons.find(button => button.children.includes('Cancel')).props.onClick();
+  render();
+  buttons.find(button => button.children.includes('SFTP signals')).props.onClick();
+  assert.match(render(), /No SFTP signals configured/);
+  buttons.find(button => button.children.includes('+ Add SFTP Signal')).props.onClick();
+  const sftpDialog = render();
+  assert.match(sftpDialog, /Add SFTP Signal/);
+  assert.match(sftpDialog, /<option value="sftp" selected="">SFTP \(files\)<\/option>/);
+  assert.doesNotMatch(sftpDialog, /Use file-based impersonation/);
 });
 
 function componentControls(fetch, configuration = {
@@ -157,7 +166,7 @@ function componentControls(fetch, configuration = {
   const confirmations = [];
   let confirmResult = true;
   const context = vm.createContext({
-    validateFileSignals, validateSqlSignals, defaultFlowTypeId, defaultFlowTypes, sampleFlowQuery, MonitoringSettings: () => null, AppUpdate: () => null, VersionBadge: () => null,
+    validateFileSignals, validateSftpSignals, validateSqlSignals, defaultFlowTypeId, defaultFlowTypes, sampleFlowQuery, MonitoringSettings: () => null, AppUpdate: () => null, VersionBadge: () => null,
     React,
     AbortController,
     useState(initial) {

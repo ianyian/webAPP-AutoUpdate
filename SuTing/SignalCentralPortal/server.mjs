@@ -9,8 +9,9 @@ import { mkdir, opendir, readFile, rename, rm, stat, writeFile } from 'node:fs/p
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createLocalAdminBoundary } from './local-access.mjs';
 import { defaultFlowTypeId, defaultFlowTypes, validateFlowTypes } from './flow-types.mjs';
-import { validateConnectionSettings, validateFileImpersonations, validateFileSignals, validateSqlSignals } from './monitoring-settings.mjs';
+import { validateConnectionSettings, validateFileImpersonations, validateFileSignals, validateSftpSignals, validateSqlSignals } from './monitoring-settings.mjs';
 import { inspectFileSignal, publicMonitoringResult, scanSignalPaths } from './file-monitoring.mjs';
+import { openSftpAccess } from './sftp-access.mjs';
 import { registerAppUpdate, serveClient } from './app-update.mjs';
 import { registerFileAdmin } from './file-admin.mjs';
 
@@ -45,6 +46,8 @@ function createSingleFlight() {
 const monitoringFileAccess = createLimiter(4);
 // SQL checks each start powershell.exe; many tiles on many screens must not start dozens at once.
 const sqlProcesses = createLimiter(4);
+// Each SFTP signal check opens its own SSH session; cap how many are open at once.
+const sftpSessions = createLimiter(4);
 
 function validateConnection(connection) {
   if (!connection || typeof connection.server !== 'string' || !connection.server.trim() ||
@@ -168,7 +171,8 @@ function keepLocalConnections(imported, local) {
         };
       }),
       sqlSignals: configuration.sqlSignals.map(signal => signal?.connectionId ? { ...signal, connectionId: remap(sql.ids, signal.connectionId) } : signal),
-      fileSignals: configuration.fileSignals.map(signal => signal?.impersonationId ? { ...signal, impersonationId: remap(files.ids, signal.impersonationId) } : signal)
+      fileSignals: configuration.fileSignals.map(signal => signal?.impersonationId ? { ...signal, impersonationId: remap(files.ids, signal.impersonationId) } : signal),
+      sftpSignals: configuration.sftpSignals.map(signal => signal?.sftpServerId ? { ...signal, sftpServerId: remap(sftp.ids, signal.sftpServerId) } : signal)
     }
   };
 }
@@ -313,6 +317,7 @@ export function createApp({
     fileURLToPath(new URL('./data/configuration.json', import.meta.url)),
   sqlOperation = runSqlOperation,
   fileOperation = runImpersonatedFileOperation,
+  sftpAccess = openSftpAccess,
   platform = process.platform,
   // false: API only (dev mode mounts Vite instead of the built dist folder).
   client = true
@@ -744,9 +749,43 @@ async function monitoringSqlConfiguration() {
   return { signals: signals.filter(signal => signal.enabled), connections };
 }
 
+async function monitoringSftpConfiguration() {
+  const { sftpSignals = [], sftpServers = [] } = await readConfiguration();
+  const error = validateSftpSignals(sftpSignals, sftpServers);
+  if (error) throw new Error(error);
+  return { signals: sftpSignals.filter(signal => signal.enabled), servers: sftpServers };
+}
+
+// A signal source describes where a file-style signal's paths are read from. run(task) calls
+// task(access, guard): access is null for the API account, guard limits each file operation.
+async function prepareFileSignal(signal) {
+  const access = await fileAccessForSignal(signal);
+  return { key: access?.cacheKey || 'service', run: task => task(access, monitoringFileAccess) };
+}
+
+async function prepareSftpSignal(signal) {
+  const { servers } = await monitoringSftpConfiguration();
+  const server = servers.find(item => item.id === signal.sftpServerId);
+  if (!server) throw new Error('The selected SFTP server no longer exists.');
+  const { _secret, ...settings } = server;
+  if (server.authentication === 'Password' && !_secret) throw new Error(`The SFTP server "${server.name}" has no saved password.`);
+  return {
+    key: JSON.stringify(['sftp', settings, _secret || '']),
+    // One SSH session per check: the session itself is the limited resource, so operations inside it run unguarded.
+    run: task => sftpSessions(async () => {
+      const secret = _secret ? await unprotectSecret(_secret, platform) : '';
+      const access = await sftpAccess(settings, secret);
+      try { return await task(access, operation => operation()); }
+      finally { access.close(); }
+    })
+  };
+}
+
+const readSignalFile = (access, path) => access ? access.read(path) : readFile(path, 'utf8');
+
 app.get('/api/monitoring', async (_req, res) => {
   try {
-    const [signals, sql] = await Promise.all([monitoringSignals(), monitoringSqlConfiguration()]);
+    const [signals, sql, sftp] = await Promise.all([monitoringSignals(), monitoringSqlConfiguration(), monitoringSftpConfiguration()]);
     const publicSignal = ({ code, description, group, direction, tileOrder, colour, autoRefresh }) =>
       ({ code, description, group, direction, tileOrder, colour, autoRefresh });
     res.set('Cache-Control', 'no-store').json([
@@ -754,6 +793,10 @@ app.get('/api/monitoring', async (_req, res) => {
       ...sql.signals.map(signal => {
         const { server, database } = sql.connections.find(connection => connection.id === signal.connectionId);
         return { ...publicSignal(signal), type: 'sql', server, database };
+      }),
+      ...sftp.signals.map(signal => {
+        const { name, host } = sftp.servers.find(server => server.id === signal.sftpServerId);
+        return { ...publicSignal(signal), type: 'sftp', server: name, host };
       })
     ]);
   } catch (error) {
@@ -808,70 +851,82 @@ app.get('/api/monitoring-sql/:code', async (req, res) => {
   }
 });
 
-app.get('/api/monitoring/:code/files/:id', async (req, res) => {
-  try {
-    const signal = (await monitoringSignals()).find(item => item.code === req.params.code);
-    if (!signal) return res.status(404).json({ message: 'Signal not found.' });
-    const access = await fileAccessForSignal(signal);
-    const paths = await monitoringFileAccess(() => scanSignalPaths(signal, access));
-    const publicPaths = publicMonitoringResult({ paths }).paths;
-    for (let index = 0; index < paths.length; index++) {
-      const fileIndex = publicPaths[index].files.findIndex(file => file.id === req.params.id);
-      if (fileIndex !== -1) {
-        const content = await monitoringFileAccess(() => access ? access.read(paths[index].files[fileIndex].absolutePath) : readFile(paths[index].files[fileIndex].absolutePath, 'utf8'));
-        return res.set('Cache-Control', 'no-store').type('text/plain').send(content);
-      }
-    }
-    if (paths.some(path => path.error)) return res.status(503).json({ message: 'A configured path could not be read.' });
-    return res.status(404).json({ message: 'File not found. Refresh the file list.' });
-  } catch (error) {
-    console.error('Failed to load monitoring file:', error.message);
-    res.status(500).json({ message: 'Unable to read the file.' });
-  }
-});
+const fileSignalSources = [
+  { prefix: '/api/monitoring', kind: 'file', signals: monitoringSignals, prepare: prepareFileSignal },
+  { prefix: '/api/monitoring-sftp', kind: 'sftp', signals: async () => (await monitoringSftpConfiguration()).signals, prepare: prepareSftpSignal }
+];
 
-app.get('/api/monitoring/:code/search', async (req, res) => {
-  const query = typeof req.query.q === 'string' ? req.query.q.trim().toLocaleLowerCase() : '';
-  if (!query) return res.status(400).json({ message: 'A search term is required.' });
-  try {
-    const signal = (await monitoringSignals()).find(item => item.code === req.params.code);
-    if (!signal) return res.status(404).json({ message: 'Signal not found.' });
-    const access = await fileAccessForSignal(signal);
-    const paths = await monitoringFileAccess(() => scanSignalPaths(signal, access));
-    if (paths.some(path => path.error)) return res.status(503).json({ message: 'A configured path could not be read.' });
-    const publicPaths = publicMonitoringResult({ paths }).paths;
-    const matches = [];
-    for (let pathIndex = 0; pathIndex < paths.length; pathIndex++) {
-      for (let fileIndex = 0; fileIndex < paths[pathIndex].files.length; fileIndex++) {
-        const file = paths[pathIndex].files[fileIndex];
-        if (file.name.toLocaleLowerCase().includes(query) ||
-            (await monitoringFileAccess(() => access ? access.read(file.absolutePath) : readFile(file.absolutePath, 'utf8'))).toLocaleLowerCase().includes(query)) {
-          matches.push(publicPaths[pathIndex].files[fileIndex].id);
+for (const { prefix, kind, signals, prepare } of fileSignalSources) {
+  app.get(`${prefix}/:code/files/:id`, async (req, res) => {
+    try {
+      const signal = (await signals()).find(item => item.code === req.params.code);
+      if (!signal) return res.status(404).json({ message: 'Signal not found.' });
+      const { run } = await prepare(signal);
+      const result = await run(async (access, guard) => {
+        const paths = await guard(() => scanSignalPaths(signal, access));
+        const publicPaths = publicMonitoringResult({ paths }).paths;
+        for (let index = 0; index < paths.length; index++) {
+          const fileIndex = publicPaths[index].files.findIndex(file => file.id === req.params.id);
+          if (fileIndex !== -1) return { content: await guard(() => readSignalFile(access, paths[index].files[fileIndex].absolutePath)) };
         }
-      }
+        return { unreadable: paths.some(path => path.error) };
+      });
+      if (result.content !== undefined) return res.set('Cache-Control', 'no-store').type('text/plain').send(result.content);
+      if (result.unreadable) return res.status(503).json({ message: 'A configured path could not be read.' });
+      return res.status(404).json({ message: 'File not found. Refresh the file list.' });
+    } catch (error) {
+      console.error(`Failed to load ${kind} monitoring file:`, error.message);
+      res.status(500).json({ message: 'Unable to read the file.' });
     }
-    res.set('Cache-Control', 'no-store').json({ matches });
-  } catch (error) {
-    console.error('Failed to search monitoring files:', error.message);
-    res.status(500).json({ message: 'Unable to search the configured files.' });
-  }
-});
+  });
 
-app.get('/api/monitoring/:code', async (req, res) => {
-  const hours = Number(req.query.hours);
-  if (![1, 6, 24, 168, 720].includes(hours)) return res.status(400).json({ message: 'Invalid monitoring time window.' });
-  try {
-    const signal = (await monitoringSignals()).find(item => item.code === req.params.code);
-    if (!signal) return res.status(404).json({ message: 'Signal not found.' });
-    const access = await fileAccessForSignal(signal);
-    const result = await sharedCheck(JSON.stringify(['file', hours, signal, access?.cacheKey]),
-      () => monitoringFileAccess(() => inspectFileSignal(signal, hours, Date.now(), access, access?.cacheKey || 'service')));
-    res.set('Cache-Control', 'no-store').json(publicMonitoringResult(result));
-  } catch (error) {
-    console.error('Failed to check monitoring signal:', error.message);
-    res.status(500).json({ message: 'Unable to check this signal.' });
-  }
-});
+  app.get(`${prefix}/:code/search`, async (req, res) => {
+    const query = typeof req.query.q === 'string' ? req.query.q.trim().toLocaleLowerCase() : '';
+    if (!query) return res.status(400).json({ message: 'A search term is required.' });
+    try {
+      const signal = (await signals()).find(item => item.code === req.params.code);
+      if (!signal) return res.status(404).json({ message: 'Signal not found.' });
+      const { run } = await prepare(signal);
+      const matches = await run(async (access, guard) => {
+        const paths = await guard(() => scanSignalPaths(signal, access));
+        if (paths.some(path => path.error)) return null;
+        const publicPaths = publicMonitoringResult({ paths }).paths;
+        const found = [];
+        for (let pathIndex = 0; pathIndex < paths.length; pathIndex++) {
+          for (let fileIndex = 0; fileIndex < paths[pathIndex].files.length; fileIndex++) {
+            const file = paths[pathIndex].files[fileIndex];
+            if (file.name.toLocaleLowerCase().includes(query) ||
+                (await guard(() => readSignalFile(access, file.absolutePath))).toLocaleLowerCase().includes(query)) {
+              found.push(publicPaths[pathIndex].files[fileIndex].id);
+            }
+          }
+        }
+        return found;
+      });
+      if (!matches) return res.status(503).json({ message: 'A configured path could not be read.' });
+      res.set('Cache-Control', 'no-store').json({ matches });
+    } catch (error) {
+      console.error(`Failed to search ${kind} monitoring files:`, error.message);
+      res.status(500).json({ message: 'Unable to search the configured files.' });
+    }
+  });
+
+  app.get(`${prefix}/:code`, async (req, res) => {
+    const hours = Number(req.query.hours);
+    if (![1, 6, 24, 168, 720].includes(hours)) return res.status(400).json({ message: 'Invalid monitoring time window.' });
+    try {
+      const signal = (await signals()).find(item => item.code === req.params.code);
+      if (!signal) return res.status(404).json({ message: 'Signal not found.' });
+      const { key, run } = await prepare(signal);
+      const result = await sharedCheck(JSON.stringify([kind, hours, signal, key]),
+        () => run((access, guard) => guard(() => inspectFileSignal(signal, hours, Date.now(), access, key))));
+      res.set('Cache-Control', 'no-store').json(publicMonitoringResult(result));
+    } catch (error) {
+      console.error(`Failed to check ${kind} monitoring signal:`, error.message);
+      res.status(500).json({ message: 'Unable to check this signal.' });
+    }
+  });
+}
 
 app.get('/api/folder-monitoring', async (_req, res) => {
   try {
@@ -908,16 +963,18 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
     }
     req.body = req.body.configuration;
     if (req.body.fileImpersonations === undefined) req.body.fileImpersonations = [];
+    if (req.body.sftpSignals === undefined) req.body.sftpSignals = [];
     if (['paths','flowChecks','fileSignals','sqlSignals','sqlConnections','sftpServers'].some(key => !Array.isArray(req.body[key]))) {
       return res.status(400).json({ success:false, message:'The import must contain all configuration sections.' });
     }
     if (!Array.isArray(req.body.fileImpersonations)) return res.status(400).json({ success:false, message:'File impersonations must be a list.' });
+    if (!Array.isArray(req.body.sftpSignals)) return res.status(400).json({ success:false, message:'SFTP signals must be a list.' });
     if (portableImport && [...req.body.sqlConnections, ...req.body.sftpServers, ...req.body.fileImpersonations].some(item =>
       !item || typeof item !== 'object' || typeof item.requiresPassword !== 'boolean' ||
       item.hasSecret !== false || 'password' in item || 'protectedSecret' in item || '_secret' in item)) {
       return res.status(400).json({ success:false, message:'Invalid portable configuration credentials.' });
     }
-    if (['flowChecks','sqlSignals','fileSignals','sqlConnections','sftpServers','fileImpersonations'].some(key => req.body[key].some(item => !item || typeof item !== 'object'))) {
+    if (['flowChecks','sqlSignals','fileSignals','sftpSignals','sqlConnections','sftpServers','fileImpersonations'].some(key => req.body[key].some(item => !item || typeof item !== 'object'))) {
       return res.status(400).json({ success:false, message:'The import contains invalid configuration entries.' });
     }
     let localConfiguration;
@@ -992,6 +1049,9 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
     : sqlConnections;
   const settingsError = validateConnectionSettings(validationSqlConnections, sftpServers);
   if (settingsError) return res.status(400).json({ success: false, message: settingsError });
+  const sftpSignals = req.body?.sftpSignals === undefined ? (savedConfiguration.sftpSignals || []) : req.body.sftpSignals;
+  const sftpSignalError = validateSftpSignals(sftpSignals, sftpServers);
+  if (sftpSignalError) return res.status(400).json({ success: false, message: sftpSignalError });
   const sqlSignals = req.body?.sqlSignals === undefined ? (savedConfiguration.sqlSignals === undefined ? [] : savedConfiguration.sqlSignals) : req.body.sqlSignals;
   const flowTypes = req.body?.flowTypes === undefined ? (importing ? defaultFlowTypes() : savedConfiguration.flowTypes) : req.body.flowTypes;
   const flowTypeError = validateFlowTypes(flowTypes, flowChecks);
@@ -1051,6 +1111,13 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
     console.error('Failed to protect a connection credential:', error.message);
     return res.status(500).json({ success: false, message: error.message });
   }
+  const storedPathSignal = signal => ({
+    tileOrder:signal.tileOrder, colour:signal.colour, pattern:signal.pattern.trim(), format:signal.format,
+    recordPath:signal.recordPath.trim(), keyField:signal.keyField.trim(),
+    paths:signal.paths.map(path=>({role:path.role,path:path.path.trim(),subfolders:path.subfolders})),
+    autoRefresh:signal.autoRefresh, frequency:signal.frequency, failedWhen:signal.failedWhen,
+    maxWip:signal.maxWip, overdue:signal.overdue, enabled:signal.enabled
+  });
   const configuration = {
     ...(req.body?.portalAdmins !== undefined || savedConfiguration.portalAdmins !== undefined ? { portalAdmins } : {}),
     connection: { timeout: connection?.timeout ?? 30 },
@@ -1068,12 +1135,12 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
     fileSignals: fileSignals.map(signal => ({
       code:signal.code.trim(), description:signal.description.trim(), group:signal.group, direction:signal.direction,
       ...(signal.impersonationId ? { impersonationId:signal.impersonationId } : {}),
-      tileOrder:signal.tileOrder, colour:signal.colour, pattern:signal.pattern.trim(), format:signal.format,
-      recordPath:signal.recordPath.trim(), keyField:signal.keyField.trim(),
-      paths:signal.paths.map(path=>({role:path.role,path:path.path.trim(),subfolders:path.subfolders})),
-      autoRefresh:signal.autoRefresh, frequency:signal.frequency, failedWhen:signal.failedWhen,
-      maxWip:signal.maxWip, overdue:signal.overdue, enabled:signal.enabled
+      ...storedPathSignal(signal)
     })),
+    ...(req.body?.sftpSignals !== undefined || savedConfiguration.sftpSignals !== undefined ? { sftpSignals: sftpSignals.map(signal => ({
+      code:signal.code.trim(), description:signal.description.trim(), group:signal.group, direction:signal.direction,
+      sftpServerId:signal.sftpServerId, ...storedPathSignal(signal)
+    })) } : {}),
     ...(req.body?.sqlSignals !== undefined || savedConfiguration.sqlSignals !== undefined ? { sqlSignals: sqlSignals.map(signal => ({
       code:signal.code.trim(), description:signal.description.trim(), group:signal.group, direction:signal.direction,
       tileOrder:signal.tileOrder, colour:signal.colour, connectionId:signal.connectionId,
@@ -1099,6 +1166,7 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
     const transferable = {
       ...configuration,
       sqlSignals:configuration.sqlSignals || [],
+      sftpSignals:configuration.sftpSignals || [],
       sqlConnections:transferConnections(storedSqlConnections, sqlConnections),
       sftpServers:transferConnections(storedSftpServers, sftpServers),
       fileImpersonations:transferConnections(storedFileImpersonations, fileImpersonations)

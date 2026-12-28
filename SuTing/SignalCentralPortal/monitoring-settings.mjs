@@ -48,21 +48,26 @@ export function validateSqlSignals(signals, sqlConnections) {
   return null;
 }
 
-export function validateFileSignals(signals, fileImpersonations) {
-  if (!Array.isArray(signals)) return 'File-based signals must be a list.';
+export function newSftpSignal(sftpServerId = '') {
+  return { ...newFileSignal(), sftpServerId };
+}
+
+// File-based and SFTP signals share every setting except where the paths are read from.
+function validatePathSignals(signals, { kind, label, checkSource }) {
+  if (!Array.isArray(signals)) return `${kind[0].toUpperCase()}${kind.slice(1)} signals must be a list.`;
   const codes = new Set();
   for (const signal of signals) {
-    if (!signal || typeof signal !== 'object') return 'Invalid file-based signal.';
+    if (!signal || typeof signal !== 'object') return `Invalid ${kind} signal.`;
     for (const key of ['code','description','pattern','recordPath','keyField']) {
-      if (typeof signal[key] !== 'string' || signal[key].length > 500) return 'Signal text fields must be at most 500 characters.';
+      if (typeof signal[key] !== 'string' || signal[key].length > 500) return `${label} text fields must be at most 500 characters.`;
     }
-    if (!signal.code.trim() || !signal.pattern.trim()) return 'Signal code and file name pattern are required.';
+    if (!signal.code.trim() || !signal.pattern.trim()) return `${label} code and file name pattern are required.`;
     const code = signal.code.trim().toLowerCase();
-    if (codes.has(code)) return 'Signal codes must be unique.';
+    if (codes.has(code)) return `${label} codes must be unique.`;
     codes.add(code);
     if (!monitoringGroups.includes(signal.group) || !monitoringDirections.includes(signal.direction) ||
       !monitoringFormats.includes(signal.format) || !monitoringColours.includes(signal.colour) ||
-      !monitoringFailures.includes(signal.failedWhen) || typeof signal.enabled !== 'boolean') return 'Invalid file-based signal setting.';
+      !monitoringFailures.includes(signal.failedWhen) || typeof signal.enabled !== 'boolean') return `Invalid ${kind} signal setting.`;
     if (!Number.isSafeInteger(signal.tileOrder) || signal.tileOrder < 0 ||
       !Number.isInteger(signal.autoRefresh) || signal.autoRefresh < 0 || signal.autoRefresh > 60 ||
       !Number.isInteger(signal.frequency) || signal.frequency < 0 || signal.frequency > 60 ||
@@ -71,12 +76,25 @@ export function validateFileSignals(signals, fileImpersonations) {
     if (!Array.isArray(signal.paths) || signal.paths.some(path => !path ||
       !monitoringRoles.includes(path.role) || typeof path.path !== 'string' || !path.path.trim() ||
       path.path.length > 500 || typeof path.subfolders !== 'boolean')) return 'Each signal path requires a role, path and sub-folder setting.';
-    if (signal.impersonationId !== undefined && (typeof signal.impersonationId !== 'string' ||
-      (signal.impersonationId && fileImpersonations && !fileImpersonations.some(item => item.id === signal.impersonationId)))) {
-      return `Select an existing file impersonation for signal "${signal.code}".`;
-    }
+    const sourceError = checkSource(signal);
+    if (sourceError) return sourceError;
   }
   return null;
+}
+
+export function validateFileSignals(signals, fileImpersonations) {
+  return validatePathSignals(signals, { kind:'file-based', label:'Signal', checkSource: signal =>
+    signal.impersonationId !== undefined && (typeof signal.impersonationId !== 'string' ||
+      (signal.impersonationId && fileImpersonations && !fileImpersonations.some(item => item.id === signal.impersonationId)))
+      ? `Select an existing file impersonation for signal "${signal.code}".` : null });
+}
+
+export function validateSftpSignals(signals, sftpServers) {
+  if (!Array.isArray(sftpServers)) return 'SFTP servers must be a list.';
+  return validatePathSignals(signals, { kind:'SFTP', label:'SFTP signal', checkSource: signal =>
+    typeof signal.sftpServerId !== 'string' || !signal.sftpServerId ||
+      !sftpServers.some(server => server && server.id === signal.sftpServerId)
+      ? `Select an existing SFTP server for signal "${signal.code}".` : null });
 }
 
 export function validateFileImpersonations(items) {

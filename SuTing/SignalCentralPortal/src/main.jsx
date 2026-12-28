@@ -7,7 +7,7 @@ import AppUpdate, { VersionBadge } from './AppUpdate.jsx';
 import FileBrowser from './FileBrowser.jsx';
 import { defaultFlowTypeId, defaultFlowTypes } from '../flow-types.mjs';
 import { sampleFlowQuery } from '../flow-sample-query.mjs';
-import { validateFileSignals, validateSqlSignals } from '../monitoring-settings.mjs';
+import { validateFileSignals, validateSftpSignals, validateSqlSignals } from '../monitoring-settings.mjs';
 import Settings from './Settings.jsx';
 import { watchTheme } from './theme.js';
 import './styles.css';
@@ -58,10 +58,13 @@ async function getConfiguration() {
   if(configuration.sftpServers===undefined)configuration.sftpServers=[];
   if(configuration.fileImpersonations===undefined)configuration.fileImpersonations=[];
   if(configuration.sqlSignals===undefined)configuration.sqlSignals=[];
+  if(configuration.sftpSignals===undefined)configuration.sftpSignals=[];
   const fileSignalError=validateFileSignals(configuration.fileSignals,configuration.fileImpersonations);
   if(fileSignalError)throw new Error(`Invalid monitoring settings: ${fileSignalError}`);
   const sqlSignalError=validateSqlSignals(configuration.sqlSignals,configuration.sqlConnections);
   if(sqlSignalError)throw new Error(`Invalid monitoring settings: ${sqlSignalError}`);
+  const sftpSignalError=validateSftpSignals(configuration.sftpSignals,configuration.sftpServers);
+  if(sftpSignalError)throw new Error(`Invalid monitoring settings: ${sftpSignalError}`);
   if(Array.isArray(configuration.flowChecks))configuration.flowChecks=configuration.flowChecks.map(check=>{
     if(!check)return check;
     const match=configuration.sqlConnections.find(connection=>connection.server===check.server&&connection.database===check.database);
@@ -317,6 +320,7 @@ function Admin({adUser='' } = {}) {
   const [flowTypes,setFlowTypes]=useState(defaultFlowTypes());
   const [fileSignals,setFileSignals]=useState([]);
   const [sqlSignals,setSqlSignals]=useState([]);
+  const [sftpSignals,setSftpSignals]=useState([]);
   const [sqlConnections,setSqlConnections]=useState([]);
   const [sftpServers,setSftpServers]=useState([]);
   const [fileImpersonations,setFileImpersonations]=useState([]);
@@ -338,6 +342,7 @@ function Admin({adUser='' } = {}) {
     setFlowTypes(configuration.flowTypes||defaultFlowTypes());
     setFileSignals(configuration.fileSignals);
     setSqlSignals(configuration.sqlSignals);
+    setSftpSignals(configuration.sftpSignals||[]);
     setSqlConnections(configuration.sqlConnections);
     setSftpServers(configuration.sftpServers);
     setFileImpersonations(configuration.fileImpersonations||[]);
@@ -440,6 +445,7 @@ function Admin({adUser='' } = {}) {
           flowTypes,
           fileSignals,
           sqlSignals,
+          sftpSignals,
           sqlConnections,
           sftpServers,
           fileImpersonations,
@@ -494,7 +500,7 @@ function Admin({adUser='' } = {}) {
       if(paths.some(path=>path.threshold===''||!Number.isSafeInteger(Number(path.threshold))||Number(path.threshold)<0))throw new Error('Threshold must be a non-negative safe integer.');
       const response=await fetch('/api/admin/configuration/export',{
         method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({connection:{...connection,timeout:Number(connection.timeout)},paths:paths.map(path=>({...path,threshold:Number(path.threshold)})),flowChecks,flowTypes,fileSignals,sqlSignals,sqlConnections,sftpServers,fileImpersonations,portable})
+        body:JSON.stringify({connection:{...connection,timeout:Number(connection.timeout)},paths:paths.map(path=>({...path,threshold:Number(path.threshold)})),flowChecks,flowTypes,fileSignals,sqlSignals,sftpSignals,sqlConnections,sftpServers,fileImpersonations,portable})
       });
       const result=await response.json();
       if(!response.ok)throw new Error(result.message||'Unable to export settings.');
@@ -577,7 +583,7 @@ function Admin({adUser='' } = {}) {
         </article>
         <article id="card-monitoring" tabIndex="-1" className="panel admin-panel">
           <div className="panel-heading"><div className="panel-title-icon"><Icon name="signal"/></div><div><h2>Monitoring Settings</h2><p>Configure SQL Server connections, file-based signals, SFTP servers and SQL Server signals</p></div>{toggleCard('monitoring','Monitoring Settings')}</div>
-          <div id="admin-monitoring" hidden={collapsed.monitoring}><MonitoringSettings signals={fileSignals} busy={busy} onChange={next=>{setFileSignals(next);setSaved(false);setSaveMessage('')}} sqlSignals={sqlSignals} onSqlSignalsChange={next=>{setSqlSignals(next);setSaved(false);setSaveMessage('')}} sqlConnections={sqlConnections} sftpServers={sftpServers} fileImpersonations={fileImpersonations} flowChecks={flowChecks} onConnectionsChange={next=>{if(next.sqlConnections)setSqlConnections(next.sqlConnections);if(next.sftpServers)setSftpServers(next.sftpServers);if(next.fileImpersonations)setFileImpersonations(next.fileImpersonations);setSaved(false);setSaveMessage('')}}/></div>
+          <div id="admin-monitoring" hidden={collapsed.monitoring}><MonitoringSettings signals={fileSignals} busy={busy} onChange={next=>{setFileSignals(next);setSaved(false);setSaveMessage('')}} sqlSignals={sqlSignals} onSqlSignalsChange={next=>{setSqlSignals(next);setSaved(false);setSaveMessage('')}} sftpSignals={sftpSignals} onSftpSignalsChange={next=>{setSftpSignals(next);setSaved(false);setSaveMessage('')}} sqlConnections={sqlConnections} sftpServers={sftpServers} fileImpersonations={fileImpersonations} flowChecks={flowChecks} onConnectionsChange={next=>{if(next.sqlConnections)setSqlConnections(next.sqlConnections);if(next.sftpServers)setSftpServers(next.sftpServers);if(next.fileImpersonations)setFileImpersonations(next.fileImpersonations);setSaved(false);setSaveMessage('')}}/></div>
         </article>
         <article id="card-flows" tabIndex="-1" className="panel admin-panel flow-checking-panel">
           <div className="panel-heading"><div className="panel-title-icon"><Icon name="check"/></div><div><h2>Flow Checking</h2><p>Manage flow types and their query checks</p></div><button className="add-button" hidden={collapsed.flows} disabled={busy} onClick={addFlowType}>+ Add flow type</button>{toggleCard('flows','Flow Checking')}</div>

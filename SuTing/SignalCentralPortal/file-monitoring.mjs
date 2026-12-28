@@ -1,5 +1,5 @@
 import { opendir, readFile, stat } from 'node:fs/promises';
-import { join, relative } from 'node:path';
+import { join, posix, relative } from 'node:path';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { SaxesParser } from 'saxes';
 import { parse as parseCsv } from 'csv-parse/sync';
@@ -29,16 +29,18 @@ function validateContent(content, format) {
 }
 
 async function listPath(config, access) {
+  // SFTP servers use forward-slash paths regardless of the platform the API runs on.
+  const paths = access?.posix ? posix : { join, relative };
   const files = [];
   async function visit(directory) {
     const entries = access ? await access.list(directory) : await opendir(directory);
     for await (const entry of entries) {
-      const path = join(directory, entry.name);
+      const path = paths.join(directory, entry.name);
       if ((access ? entry.directory : entry.isDirectory()) && config.subfolders) await visit(path);
       else if ((access ? entry.file : entry.isFile()) && matchesPattern(entry.name, config.pattern)) {
         const info = access ? entry : await stat(path);
         if ((!access && !info.isFile()) || !Number.isFinite(info.birthtimeMs)) throw new Error('A file changed during monitoring.');
-        files.push({ name: relative(config.path, path), created: new Date(info.birthtimeMs).toISOString(), size: info.size, absolutePath: path, modifiedMs: access ? info.modifiedMs : info.mtimeMs });
+        files.push({ name: paths.relative(config.path, path), created: new Date(info.birthtimeMs).toISOString(), size: info.size, absolutePath: path, modifiedMs: access ? info.modifiedMs : info.mtimeMs });
       }
     }
   }

@@ -1,8 +1,8 @@
 import React, { useState } from 'react';
 import SqlSignalSettings from './SqlSignalSettings.jsx';
-import { monitoringGroups, monitoringDirections, monitoringFormats, monitoringRoles, monitoringFailures, monitoringColours, sqlAuthentications, sftpAuthentications, newFileSignal, validateFileSignals } from '../monitoring-settings.mjs';
+import { monitoringGroups, monitoringDirections, monitoringFormats, monitoringRoles, monitoringFailures, monitoringColours, sqlAuthentications, sftpAuthentications, newFileSignal, newSftpSignal, validateFileSignals, validateSftpSignals } from '../monitoring-settings.mjs';
 
-export default function MonitoringSettings({signals, onChange, sqlSignals, onSqlSignalsChange, busy, sqlConnections, sftpServers, fileImpersonations = [], flowChecks = [], onConnectionsChange}) {
+export default function MonitoringSettings({signals, onChange, sqlSignals, onSqlSignalsChange, sftpSignals = [], onSftpSignalsChange = () => {}, busy, sqlConnections, sftpServers, fileImpersonations = [], flowChecks = [], onConnectionsChange}) {
   const [tab,setTab]=useState('Connections');
   const [editing,setEditing]=useState(null);
   const [error,setError]=useState('');
@@ -12,18 +12,25 @@ export default function MonitoringSettings({signals, onChange, sqlSignals, onSql
   const [fileTestPath,setFileTestPath]=useState('');
   const [connectionError,setConnectionError]=useState('');
   const [connectionTests,setConnectionTests]=useState({});
-  const open=(index)=>{setError('');setEditing({index,draft:index===null?newFileSignal():structuredClone(signals[index])})};
+  // File-based and SFTP signals share one list and editor; only the path source differs.
+  const signalKinds={
+    file:{list:signals,change:onChange,validate:list=>validateFileSignals(list,fileImpersonations),create:newFileSignal,title:'File-based Signal',noun:'file-based signal'},
+    sftp:{list:sftpSignals,change:onSftpSignalsChange,validate:list=>validateSftpSignals(list,sftpServers),create:()=>newSftpSignal(sftpServers[0]?.id||''),title:'SFTP Signal',noun:'SFTP signal'}
+  };
+  const open=(index,kind='file')=>{setError('');const {list,create}=signalKinds[kind];setEditing({kind,index,draft:index===null?create():structuredClone(list[index])})};
   const set=(field,value)=>setEditing(current=>({...current,draft:{...current.draft,[field]:value}}));
   const save=()=>{
-    const updated=[...signals];
+    const {list,change,validate}=signalKinds[editing.kind];
+    const updated=[...list];
     if(editing.index===null)updated.push(editing.draft);else updated[editing.index]=editing.draft;
-    const validation=validateFileSignals(updated,fileImpersonations);
+    const validation=validate(updated);
     if(validation){setError(validation);return}
-    onChange(updated);setEditing(null);
+    change(updated);setEditing(null);
   };
   const remove=()=>{
-    if(window.confirm('Delete this file-based signal?')){
-      onChange(signals.filter((_,index)=>index!==editing.index));setEditing(null);
+    const {list,change,noun}=signalKinds[editing.kind];
+    if(window.confirm(`Delete this ${noun}?`)){
+      change(list.filter((_,index)=>index!==editing.index));setEditing(null);
     }
   };
   const newId=()=>{
@@ -94,6 +101,9 @@ export default function MonitoringSettings({signals, onChange, sqlSignals, onSql
     if(type==='sql'&&sqlSignals.some(signal=>signal.connectionId===sqlConnections[index].id)){
       setConnectionError(`Cannot delete "${name}": it is used by a SQL Server signal.`);return false;
     }
+    if(type==='sftp'&&sftpSignals.some(signal=>signal.sftpServerId===sftpServers[index].id)){
+      setConnectionError(`Cannot delete "${name}": it is used by an SFTP signal.`);return false;
+    }
     if(!window.confirm(`Delete ${type==='sql'?'SQL connection':'SFTP server'} "${name}"?`))return false;
     setConnectionError('');
     onConnectionsChange(type==='sql'?{sqlConnections:sqlConnections.filter((_,i)=>i!==index),sftpServers}:{sqlConnections,sftpServers:sftpServers.filter((_,i)=>i!==index)});
@@ -114,16 +124,23 @@ export default function MonitoringSettings({signals, onChange, sqlSignals, onSql
     }
   };
   const tabs=['Connections','File-based signals','SQL Server signals','SFTP signals','Display'];
+  const signalTable=kind=>{
+    const {list,change,noun}=signalKinds[kind];
+    const sftp=kind==='sftp';
+    const serverName=id=>sftpServers.find(server=>server.id===id)?.name||'—';
+    return <div className="monitoring-list">
+      <div className="monitoring-list-heading"><strong>Template: {sftp?'SFTP signal':'File-based signal'}</strong><button className="add-button" disabled={busy} onClick={()=>open(null,kind)}>{sftp?'+ Add SFTP Signal':'+ Add file Signal'}</button></div>
+      <div className="monitoring-table"><table><thead><tr>{['','Signal','Description','Group','Dir','Format',...(sftp?['SFTP server']:[]),'File pattern','WIP / Active path','Paths','Frequency','Enabled',''].map((name,index)=><th key={index}>{name}</th>)}</tr></thead>
+      <tbody>{list.map((signal,index)=><tr key={index}><td><span className="monitoring-swatch" style={{background:signal.colour}}/></td><td>{signal.code}</td><td>{signal.description}</td><td>{signal.group}</td><td>{signal.direction}</td><td>{signal.format}</td>{sftp&&<td>{serverName(signal.sftpServerId)}</td>}<td>{signal.pattern}</td><td>{signal.paths.find(path=>path.role==='WIP / Active')?.path||'—'}</td><td>{signal.paths.map((path,i)=><span className="monitoring-role" key={i}>{path.role}</span>)}</td><td>{signal.frequency} min</td><td><input type="checkbox" aria-label={`Enable ${signal.code}`} checked={signal.enabled} disabled={busy} onChange={event=>change(list.map((item,i)=>i===index?{...item,enabled:event.target.checked}:item))}/></td><td><button className="refresh-button" disabled={busy} onClick={()=>open(index,kind)}>Edit</button></td></tr>)}</tbody></table>
+      {list.length===0&&<p>No {noun}s configured.</p>}</div>
+      {sftp&&sftpServers.length===0&&<p className="monitoring-hint">Add an SFTP server on the Connections tab first.</p>}
+    </div>;
+  };
   return <div className="monitoring-settings">
     <div className="monitoring-tabs" role="tablist" aria-label="Monitoring settings">
       {tabs.map(name=><button type="button" role="tab" aria-selected={tab===name} key={name} onClick={()=>setTab(name)}>{name}</button>)}
     </div>
-    {tab==='File-based signals'?<div className="monitoring-list">
-      <div className="monitoring-list-heading"><strong>Template: File-based signal</strong><button className="add-button" disabled={busy} onClick={()=>open(null)}>+ Add file Signal</button></div>
-      <div className="monitoring-table"><table><thead><tr>{['','Signal','Description','Group','Dir','Format','File pattern','WIP / Active path','Paths','Frequency','Enabled',''].map((name,index)=><th key={index}>{name}</th>)}</tr></thead>
-      <tbody>{signals.map((signal,index)=><tr key={index}><td><span className="monitoring-swatch" style={{background:signal.colour}}/></td><td>{signal.code}</td><td>{signal.description}</td><td>{signal.group}</td><td>{signal.direction}</td><td>{signal.format}</td><td>{signal.pattern}</td><td>{signal.paths.find(path=>path.role==='WIP / Active')?.path||'—'}</td><td>{signal.paths.map((path,i)=><span className="monitoring-role" key={i}>{path.role}</span>)}</td><td>{signal.frequency} min</td><td><input type="checkbox" aria-label={`Enable ${signal.code}`} checked={signal.enabled} disabled={busy} onChange={event=>onChange(signals.map((item,i)=>i===index?{...item,enabled:event.target.checked}:item))}/></td><td><button className="refresh-button" disabled={busy} onClick={()=>open(index)}>Edit</button></td></tr>)}</tbody></table>
-      {signals.length===0&&<p>No file-based signals configured.</p>}</div>
-    </div>:tab==='SQL Server signals'?<SqlSignalSettings signals={sqlSignals} connections={sqlConnections} onChange={onSqlSignalsChange} busy={busy}/>:tab==='Connections'?<div className="connection-settings">
+    {tab==='File-based signals'?signalTable('file'):tab==='SFTP signals'?signalTable('sftp'):tab==='SQL Server signals'?<SqlSignalSettings signals={sqlSignals} connections={sqlConnections} onChange={onSqlSignalsChange} busy={busy}/>:tab==='Connections'?<div className="connection-settings">
       {connectionError&&<p className="connection-result error" role="alert">{connectionError}</p>}
       <section className="connection-settings-card">
         <h2>File-based Impersonation</h2>
@@ -195,7 +212,7 @@ export default function MonitoringSettings({signals, onChange, sqlSignals, onSql
       {connectionTests[sftpEditing.draft.id]&&<p className={`connection-result ${connectionTests[sftpEditing.draft.id].state}`} role="status">{connectionTests[sftpEditing.draft.id].message}</p>}
     </dialog>}
     {editing&&<dialog className="content-dialog monitoring-dialog" ref={element=>{if(element&&!element.open)element.showModal()}} onCancel={()=>setEditing(null)} onClose={()=>setEditing(null)} aria-labelledby="file-signal-heading">
-      <div className="content-dialog-heading"><h2 id="file-signal-heading">{editing.index===null?'Add':'Edit'} File-based Signal</h2><div className="monitoring-actions">{editing.index!==null&&<button type="button" className="cancel-button" onClick={remove}>Delete</button>}<button type="button" className="cancel-button" onClick={()=>setEditing(null)}>Cancel</button><button type="button" className="save-button" onClick={save}>Save</button></div></div>
+      <div className="content-dialog-heading"><h2 id="file-signal-heading">{editing.index===null?'Add':'Edit'} {signalKinds[editing.kind].title}</h2><div className="monitoring-actions">{editing.index!==null&&<button type="button" className="cancel-button" onClick={remove}>Delete</button>}<button type="button" className="cancel-button" onClick={()=>setEditing(null)}>Cancel</button><button type="button" className="save-button" onClick={save}>Save</button></div></div>
       <p className="monitoring-hint">Changes are applied to this configuration. Use Save configuration on the Administration page to persist them.</p>
       {error&&<p className="connection-result error" role="alert">{error}</p>}
       <div className="monitoring-form">
@@ -210,11 +227,16 @@ export default function MonitoringSettings({signals, onChange, sqlSignals, onSql
         </div>
         <h3>Paths — a file moves between these as it is processed</h3>
         <div className="file-impersonation-option">
+          {editing.kind==='sftp'?<div className="file-impersonation-selection">
+            <label>SFTP server<select value={editing.draft.sftpServerId} onChange={event=>set('sftpServerId',event.target.value)}><option value="">Select an SFTP server</option>{sftpServers.map(server=><option key={server.id} value={server.id}>{server.name} ({server.host})</option>)}</select></label>
+            <p className="monitoring-hint">{sftpServers.length===0?'Add an SFTP server on the Connections tab first.':'All paths are read from this SFTP server, for example /outbound/wip.'}</p>
+          </div>:<>
           <label className="file-impersonation-toggle">
             <input type="checkbox" aria-label="Use file-based impersonation for all paths" checked={Boolean(editing.draft.impersonationId)} onChange={event=>set('impersonationId',event.target.checked?(fileImpersonations[0]?.id||'__select__'):'')}/>
             <span><strong>Use file-based impersonation for all paths</strong><small>Access these paths using a configured Windows account instead of the API service account.</small></span>
           </label>
           {editing.draft.impersonationId&&<div className="file-impersonation-selection"><label>File-based impersonation<select value={editing.draft.impersonationId} onChange={event=>set('impersonationId',event.target.value)}><option value="__select__">Select an impersonation</option>{fileImpersonations.map(account=><option key={account.id} value={account.id}>{account.name}</option>)}</select></label>{fileImpersonations.length===0&&<p className="monitoring-hint">Add an impersonation on the Connections tab first.</p>}</div>}
+          </>}
         </div>
         {editing.draft.paths.map((path,index)=><div className="monitoring-path" key={index}>
           <label>Role<select aria-label={`Role ${index+1}`} value={path.role} onChange={event=>set('paths',editing.draft.paths.map((item,i)=>i===index?{...item,role:event.target.value}:item))}>{monitoringRoles.map(role=><option key={role}>{role}</option>)}</select></label>
@@ -223,7 +245,7 @@ export default function MonitoringSettings({signals, onChange, sqlSignals, onSql
           <button type="button" className="refresh-button" aria-label={`Remove signal path ${index+1}`} onClick={()=>set('paths',editing.draft.paths.filter((_,i)=>i!==index))}>×</button>
         </div>)}
         <button type="button" className="refresh-button" onClick={()=>set('paths',[...editing.draft.paths,{role:'WIP / Active',path:'',subfolders:false}])}>+ Add path</button>
-        <h3>Monitoring rules</h3><p className="monitoring-hint">Zero disables a timing rule or automatic refresh. Failed status follows the selected failure rule; maximum WIP time applies only when WIP is selected. Expected frequency does not cause a failure; the separate overdue setting controls overdue status. Arrival time is the newest matching file creation time across all configured paths.</p><div className="monitoring-grid">
+        <h3>Monitoring rules</h3><p className="monitoring-hint">Zero disables a timing rule or automatic refresh. Failed status follows the selected failure rule; maximum WIP time applies only when WIP is selected. Expected frequency does not cause a failure; the separate overdue setting controls overdue status. Arrival time is the newest matching file {editing.kind==='sftp'?'modified time reported by the SFTP server':'creation time'} across all configured paths.</p><div className="monitoring-grid">
           {[['autoRefresh','Tile auto-refresh',60],['frequency','Expected frequency',60],['maxWip','Max time in WIP',1440],['overdue','Overdue when nothing within',1440]].map(([key,label,max])=><label key={key}>{label} (minutes)<input type="number" min="0" max={max} step="1" value={editing.draft[key]} onChange={event=>set(key,event.target.value===''?'':Number(event.target.value))}/></label>)}
           <label>Failed when<select value={editing.draft.failedWhen} onChange={event=>set('failedWhen',event.target.value)}>{monitoringFailures.map(option=><option key={option}>{option}</option>)}</select></label>
         </div>

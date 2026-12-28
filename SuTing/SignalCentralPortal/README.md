@@ -166,12 +166,25 @@ API service identity unchanged so saved credentials remain decryptable. The
 SFTP **Test** action checks host
 reachability only; it does not authenticate or verify the SSH host key.
 
-The SFTP signals and Display tabs remain placeholders.
+The **SFTP signals** tab manages signals with the same settings, paths, roles and
+monitoring rules as file-based signals. Instead of the file-based impersonation
+checkbox, each SFTP signal selects one of the SFTP servers from the **Connections**
+tab, and all of its paths are read from that server (for example `/outbound/wip`).
+The server is referenced by its stable ID, so renaming it keeps the association; an
+SFTP server used by an SFTP signal cannot be deleted. Each check opens one SSH session
+(at most four at once), authenticates with the saved password or private key file
+and passphrase, and closes it afterwards. SFTP reports no creation time, so arrival
+and WIP times use each file's modified time. The SSH host key is accepted without
+pinning.
+
+The Display tab remains a placeholder.
 
 ## Monitoring dashboard
 
 **Monitoring** opens by default and is also available in the workspace sidebar. Enabled
-file-based and SQL Server signals appear grouped and ordered by their saved settings. Tiles
+file-based, SFTP and SQL Server signals appear grouped and ordered by their saved settings. SFTP
+tiles are marked **SFTP** and show the server name; opening one browses and searches its files
+like a file-based signal. Tiles
 load when the page opens, refresh individually, or refresh automatically at
 their configured interval; zero disables automatic refresh. Refresh all also
 reloads the saved signal configuration. The time selector filters the WIP file
