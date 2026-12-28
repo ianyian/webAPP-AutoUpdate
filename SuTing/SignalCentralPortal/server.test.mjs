@@ -1010,6 +1010,88 @@ test('SFTP signals persist with their SFTP server and are monitored through an S
   assert.equal(unreadable.paths[0].error,'Unable to read this path or its file details.');
 });
 
+test('FTP signals protect credentials, monitor files, and transfer their configuration', async t => {
+  if (process.platform !== 'win32') return t.skip('Windows DPAPI is required.');
+  const directory = await mkdtemp(join(tmpdir(), 'signal-ftp-signals-'));
+  t.after(() => rm(directory, { recursive:true, force:true }));
+  const sessions = [], now = Date.now();
+  const file = join(directory, 'configuration.json');
+  const api = await serveConfiguration(t, file, {
+    ftpAccess: async (server, secret) => {
+      const session = { server, secret, closed:false };
+      sessions.push(session);
+      return {
+        posix:true,
+        list:async path => {
+          if (path !== '/wip') throw new Error('No such path');
+          return [{ name:'a.json', file:true, directory:false, size:12, birthtimeMs:now, modifiedMs:now }];
+        },
+        read:async () => '{"needle":1}',
+        close:() => { session.closed = true; }
+      };
+    }
+  });
+  const server = { id:'ftp', name:'Partner FTP', host:'files.example', port:21, username:'reader', password:'ftp-test-secret' };
+  const signal = { ...newFileSignal(), code:'REMOTE', pattern:'*.json', format:'JSON', failedWhen:'Parse error',
+    ftpServerId:'ftp', paths:[{ role:'WIP / Active', path:'/wip', subfolders:false }] };
+  const base = { connection:{ timeout:30 }, paths:[], flowChecks:[], fileSignals:[], sqlSignals:[], sqlConnections:[], sftpServers:[], ftpServers:[server], ftpSignals:[signal] };
+  assert.equal((await api.save({ ...base, ftpSignals:[{ ...signal, ftpServerId:'missing' }] })).status, 400);
+  assert.equal((await api.save({ ...base, ftpServers:[{ ...server, port:0 }] })).status, 400);
+  assert.equal((await api.save(base)).status, 200);
+  const saved = await (await api.get()).json();
+  assert.equal(saved.ftpServers[0].hasSecret, true);
+  assert.equal('password' in saved.ftpServers[0], false);
+  assert.equal('_secret' in saved.ftpServers[0], false);
+  assert.doesNotMatch(await readFile(file, 'utf8'), /ftp-test-secret/);
+  assert.equal((await api.save({ ...saved, ftpServers:[] })).status, 400);
+  assert.equal((await api.save({ ...saved, ftpServers:[{ ...saved.ftpServers[0], username:'other' }] })).status, 400);
+
+  const root = `http://127.0.0.1:${api.server.address().port}`;
+  const list = await (await fetch(`${root}/api/monitoring`)).json();
+  assert.equal(list.find(item => item.code === 'REMOTE').type, 'ftp');
+  const result = await (await fetch(`${root}/api/monitoring-ftp/REMOTE?hours=24`)).json();
+  assert.equal(result.status, 'OK');
+  assert.equal(result.count, 1);
+  assert.equal(sessions[0].secret, 'ftp-test-secret');
+  assert.equal(sessions[0].server._secret, undefined);
+  const id = result.paths[0].files[0].id;
+  assert.equal(await (await fetch(`${root}/api/monitoring-ftp/REMOTE/files/${id}`)).text(), '{"needle":1}');
+  assert.deepEqual((await (await fetch(`${root}/api/monitoring-ftp/REMOTE/search?q=needle`)).json()).matches, [id]);
+  assert.ok(sessions.every(session => session.closed));
+
+  const transfer = (action, body) => fetch(`${root}/api/admin/configuration/${action}`, {
+    method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify(body)
+  });
+  const portable = await (await transfer('export', { ...saved, portable:true })).json();
+  assert.equal(portable.configuration.ftpServers[0].requiresPassword, true);
+  assert.doesNotMatch(JSON.stringify(portable), /ftp-test-secret|protectedSecret|"password"\s*:/);
+  const destination = await serveConfiguration(t, join(directory, 'destination.json'));
+  const imported = await (await fetch(`http://127.0.0.1:${destination.server.address().port}/api/admin/configuration/import`, {
+    method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify(portable)
+  })).json();
+  assert.equal(imported.configuration.ftpSignals[0].ftpServerId, 'ftp');
+  assert.equal((await destination.save(imported.configuration)).status, 400);
+  imported.configuration.ftpServers[0].password = 'replacement';
+  assert.equal((await destination.save(imported.configuration)).status, 200);
+  const renamed = structuredClone(portable);
+  renamed.configuration.ftpServers[0].id = 'remote-id';
+  renamed.configuration.ftpSignals[0].ftpServerId = 'remote-id';
+  const matched = await (await fetch(`http://127.0.0.1:${destination.server.address().port}/api/admin/configuration/import`, {
+    method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify(renamed)
+  })).json();
+  assert.equal(matched.configuration.ftpSignals[0].ftpServerId, 'ftp');
+  assert.equal(matched.configuration.ftpServers[0].requiresPassword, undefined);
+  assert.equal((await destination.save(matched.configuration)).status, 200);
+  const legacy = structuredClone(portable);
+  delete legacy.configuration.ftpServers;
+  delete legacy.configuration.ftpSignals;
+  const legacyResult = await fetch(`http://127.0.0.1:${destination.server.address().port}/api/admin/configuration/import`, {
+    method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify(legacy)
+  });
+  assert.equal(legacyResult.status, 200);
+  assert.equal((await legacyResult.json()).configuration.ftpServers[0].id, 'ftp');
+});
+
 test('Empty flow results report the query table or configured file path', async t => {
   const directory=await mkdtemp(join(tmpdir(),'signal-flow-source-'));
   t.after(()=>rm(directory,{recursive:true,force:true}));

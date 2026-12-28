@@ -5,7 +5,7 @@ import vm from 'node:vm';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { transformWithOxc } from 'vite';
-import { validateFileSignals, validateSftpSignals, validateSqlSignals, monitoringGroups, monitoringDirections, monitoringFormats, monitoringRoles, monitoringFailures, monitoringColours, sqlAuthentications, sftpAuthentications, newFileSignal, newSftpSignal } from '../monitoring-settings.mjs';
+import { validateFileSignals, validateFtpSignals, validateSftpSignals, validateSqlSignals, monitoringGroups, monitoringDirections, monitoringFormats, monitoringRoles, monitoringFailures, monitoringColours, sqlAuthentications, sftpAuthentications, newFileSignal, newFtpSignal, newSftpSignal } from '../monitoring-settings.mjs';
 import { defaultFlowTypeId, defaultFlowTypes } from '../flow-types.mjs';
 import { sampleFlowQuery } from '../flow-sample-query.mjs';
 import { describeChanges } from './admin-changes.js';
@@ -22,7 +22,7 @@ function renderPage(hash, adUser='') {
   const location = { hash };
   let root;
   const context = vm.createContext({
-    validateFileSignals, validateSftpSignals, validateSqlSignals, defaultFlowTypeId, defaultFlowTypes, MonitoringSettings: () => null, AppUpdate: () => null, FileBrowser: () => null, Monitoring: () => null, describeChanges, Settings: () => null, watchTheme: () => () => {}, VersionBadge: () => null, Monitoring: () => React.createElement('h1', null, 'Signals'),
+    validateFileSignals, validateFtpSignals, validateSftpSignals, validateSqlSignals, defaultFlowTypeId, defaultFlowTypes, MonitoringSettings: () => null, AppUpdate: () => null, FileBrowser: () => null, Monitoring: () => null, describeChanges, Settings: () => null, watchTheme: () => () => {}, VersionBadge: () => null, Monitoring: () => React.createElement('h1', null, 'Signals'),
     React: {
       ...React,
       createElement(type, props, ...children) {
@@ -96,7 +96,7 @@ test('Connection editors render portable credential prompts without affecting th
       return [state[slot], value => { state[slot] = typeof value === 'function' ? value(state[slot]) : value; }];
     },
     structuredClone, monitoringGroups, monitoringDirections, monitoringFormats, monitoringRoles, monitoringFailures, monitoringColours,
-    sqlAuthentications, sftpAuthentications, newFileSignal, newSftpSignal, validateFileSignals, validateSftpSignals,
+    sqlAuthentications, sftpAuthentications, newFileSignal, newFtpSignal, newSftpSignal, validateFileSignals, validateFtpSignals, validateSftpSignals,
     SqlSignalSettings: () => null
   });
   vm.runInContext(compiled.code, context);
@@ -163,7 +163,7 @@ function componentControls(fetch, configuration = {
   const confirmations = [];
   let confirmResult = true;
   const context = vm.createContext({
-    validateFileSignals, validateSftpSignals, validateSqlSignals, defaultFlowTypeId, defaultFlowTypes, sampleFlowQuery, MonitoringSettings: () => null, AppUpdate: () => null, FileBrowser: () => null, Monitoring: () => null, describeChanges, VersionBadge: () => null,
+    validateFileSignals, validateFtpSignals, validateSftpSignals, validateSqlSignals, defaultFlowTypeId, defaultFlowTypes, sampleFlowQuery, MonitoringSettings: () => null, AppUpdate: () => null, FileBrowser: () => null, Monitoring: () => null, describeChanges, VersionBadge: () => null,
     React,
     AbortController,
     useState(initial) {

@@ -22,11 +22,11 @@ const checkedText = (signal, result) => result?.checkedAt
   ? `Checked ${new Date(result.checkedAt).toLocaleTimeString([], { hour:'2-digit', minute:'2-digit' })}${signal.autoRefresh > 0 ? `, every ${signal.autoRefresh} min` : ''}`
   : 'Not checked yet';
 const source = signal => signal.type === 'sql' ? [signal.server, signal.database].filter(Boolean).join(' / ')
-  : signal.type === 'sftp' ? `SFTP: ${signal.server}` : '';
+  : ['sftp', 'ftp'].includes(signal.type) ? `${signal.type.toUpperCase()}: ${signal.server}` : '';
 
 function RefreshButton({ signal, view }) {
   const refreshing = view.refreshing(signal);
-  const kind = signal.type === 'sql' ? 'SQL' : signal.type === 'sftp' ? 'SFTP' : 'file';
+  const kind = ['sql', 'sftp', 'ftp'].includes(signal.type) ? signal.type.toUpperCase() : 'file';
   return <>
     <span className="visually-hidden" role="status">{refreshing ? `Refreshing ${signal.code} ${kind} signal` : ''}</span>
     <button className="tile-refresh" title="Refresh now" aria-label={`Refresh ${signal.code}${signal.type === 'sql' ? ' SQL signal' : ''}`} disabled={refreshing} onClick={() => view.refresh(signal)}><BoardIcon name="refresh"/></button>
@@ -102,7 +102,7 @@ function GroupHeading({ group, signals, view }) {
     {problems > 0 && <b>{problems} need{problems === 1 ? 's' : ''} attention</b>}</h2>;
 }
 // SQL tiles name their server only when the group heading cannot do it for all of them.
-const needsSource = (signal, all) => signal.type === 'sftp' || (signal.type === 'sql' && !sharedSource(all.filter(item => item.group === signal.group)));
+const needsSource = (signal, all) => ['sftp', 'ftp'].includes(signal.type) || (signal.type === 'sql' && !sharedSource(all.filter(item => item.group === signal.group)));
 
 // Text sizes are estimates; shrink a little when long names or wrapped lines still overflow.
 function shrinkToFit(elements, overflows, steps) {

@@ -1,23 +1,25 @@
 import React, { useState } from 'react';
 import SqlSignalSettings from './SqlSignalSettings.jsx';
-import { monitoringGroups, monitoringDirections, monitoringFormats, monitoringRoles, monitoringFailures, sqlAuthentications, sftpAuthentications, newFileSignal, newSftpSignal, validateFileSignals, validateSftpSignals } from '../monitoring-settings.mjs';
+import { monitoringGroups, monitoringDirections, monitoringFormats, monitoringRoles, monitoringFailures, sqlAuthentications, sftpAuthentications, newFileSignal, newFtpSignal, newSftpSignal, validateFileSignals, validateFtpSignals, validateSftpSignals } from '../monitoring-settings.mjs';
 
-export default function MonitoringSettings({signals, onChange, sqlSignals, onSqlSignalsChange, sftpSignals = [], onSftpSignalsChange = () => {}, busy, sqlConnections, sftpServers, fileImpersonations = [], flowChecks = [], onConnectionsChange}) {
+export default function MonitoringSettings({signals, onChange, sqlSignals, onSqlSignalsChange, sftpSignals = [], onSftpSignalsChange = () => {}, ftpSignals = [], onFtpSignalsChange = () => {}, busy, sqlConnections, sftpServers, ftpServers = [], fileImpersonations = [], flowChecks = [], onConnectionsChange}) {
   const [chosenTab,setTab]=useState('');
   // A new installation starts with its connections; afterwards the signals are what people look for.
-  const tab=chosenTab||(sqlSignals?.length?'SQL Server signals':signals.length?'File-based signals':sftpSignals.length?'SFTP signals':'Connections');
+  const tab=chosenTab||(sqlSignals?.length?'SQL Server signals':signals.length?'File-based signals':sftpSignals.length?'SFTP signals':ftpSignals.length?'FTP signals':'Connections');
   const [editing,setEditing]=useState(null);
   const [error,setError]=useState('');
   const [sqlEditing,setSqlEditing]=useState(null);
   const [sftpEditing,setSftpEditing]=useState(null);
+  const [ftpEditing,setFtpEditing]=useState(null);
   const [fileEditing,setFileEditing]=useState(null);
   const [fileTestPath,setFileTestPath]=useState('');
   const [connectionError,setConnectionError]=useState('');
   const [connectionTests,setConnectionTests]=useState({});
-  // File-based and SFTP signals share one list and editor; only the path source differs.
+  // File-based and remote signals share one list and editor; only the path source differs.
   const signalKinds={
     file:{list:signals,change:onChange,validate:list=>validateFileSignals(list,fileImpersonations),create:newFileSignal,title:'File-based Signal',noun:'file-based signal'},
-    sftp:{list:sftpSignals,change:onSftpSignalsChange,validate:list=>validateSftpSignals(list,sftpServers),create:()=>newSftpSignal(sftpServers[0]?.id||''),title:'SFTP Signal',noun:'SFTP signal'}
+    sftp:{list:sftpSignals,change:onSftpSignalsChange,validate:list=>validateSftpSignals(list,sftpServers),create:()=>newSftpSignal(sftpServers[0]?.id||''),title:'SFTP Signal',noun:'SFTP signal'},
+    ftp:{list:ftpSignals,change:onFtpSignalsChange,validate:list=>validateFtpSignals(list,ftpServers),create:()=>newFtpSignal(ftpServers[0]?.id||''),title:'FTP Signal',noun:'FTP signal'}
   };
   const open=(index,kind='file')=>{setError('');const {list,create}=signalKinds[kind];setEditing({kind,index,draft:index===null?create():structuredClone(list[index])})};
   const set=(field,value)=>setEditing(current=>({...current,draft:{...current.draft,[field]:value}}));
@@ -50,6 +52,10 @@ export default function MonitoringSettings({signals, onChange, sqlSignals, onSql
   const openSftp=index=>{
     setConnectionError('');
     setSftpEditing({index,draft:index===null?{id:newId(),name:'',host:'',port:22,username:'',authentication:sftpAuthentications[0],privateKeyFile:'',password:'',hasSecret:false}:{...structuredClone(sftpServers[index]),password:sftpServers[index].password||''}});
+  };
+  const openFtp=index=>{
+    setConnectionError('');
+    setFtpEditing({index,draft:index===null?{id:newId(),name:'',host:'',port:21,username:'',password:'',hasSecret:false}:{...structuredClone(ftpServers[index]),password:ftpServers[index].password||''}});
   };
   const openFile=index=>{
     setConnectionError('');setFileTestPath('');
@@ -98,6 +104,24 @@ export default function MonitoringSettings({signals, onChange, sqlSignals, onSql
     onConnectionsChange({sqlConnections,sftpServers:sftpEditing.index===null?[...sftpServers,next]:sftpServers.map((server,index)=>index===sftpEditing.index?next:server)});
     setSftpEditing(null);setConnectionError('');
   };
+  const saveFtp=()=>{
+    const item=ftpEditing.draft;
+    if(!item.name.trim()||!item.host.trim()||!item.username.trim()||(!item.password&&(!item.hasSecret||item.requiresPassword))){setConnectionError('Name, host, user and password are required.');return}
+    if(!Number.isInteger(Number(item.port))||Number(item.port)<1||Number(item.port)>65535){setConnectionError('Port must be between 1 and 65535.');return}
+    if(ftpEditing.index!==null&&item.username.trim()!==ftpServers[ftpEditing.index].username&&!item.password){setConnectionError('Enter the password for the changed FTP user.');return}
+    if(ftpServers.some((server,index)=>index!==ftpEditing.index&&server.name.trim().toLowerCase()===item.name.trim().toLowerCase())){setConnectionError('FTP server names must be unique.');return}
+    const next={...item,name:item.name.trim(),host:item.host.trim(),username:item.username.trim(),port:Number(item.port)};
+    onConnectionsChange({ftpServers:ftpEditing.index===null?[...ftpServers,next]:ftpServers.map((server,index)=>index===ftpEditing.index?next:server)});
+    setFtpEditing(null);setConnectionError('');
+  };
+  const deleteFtp=()=>{
+    const server=ftpServers[ftpEditing.index];
+    if(ftpSignals.some(signal=>signal.ftpServerId===server.id)){setConnectionError(`Cannot delete "${server.name}": it is used by an FTP signal.`);return}
+    if(window.confirm(`Delete FTP server "${server.name}"?`)){
+      onConnectionsChange({ftpServers:ftpServers.filter((_,index)=>index!==ftpEditing.index)});
+      setFtpEditing(null);setConnectionError('');
+    }
+  };
   const removeConnection=(type,index)=>{
     const name=type==='sql'?sqlConnections[index].name:sftpServers[index].name;
     if(type==='sql'&&sqlSignals.some(signal=>signal.connectionId===sqlConnections[index].id)){
@@ -114,7 +138,7 @@ export default function MonitoringSettings({signals, onChange, sqlSignals, onSql
   const testConnection=async(type,draft)=>{
     setConnectionTests(current=>({...current,[draft.id]:{state:'testing',message:'Testing...'}}));
     try{
-      const response=await fetch(type==='sql'?'/api/admin/test-sql-connection':type==='file'?'/api/admin/test-file-impersonation':'/api/admin/test-sftp-server',{
+      const response=await fetch(type==='sql'?'/api/admin/test-sql-connection':type==='file'?'/api/admin/test-file-impersonation':`/api/admin/test-${type}-server`,{
         method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify(type==='sql'?{...draft}:type==='file'?{...draft,path:fileTestPath}: {host:draft.host,port:Number(draft.port)})
       });
@@ -125,24 +149,25 @@ export default function MonitoringSettings({signals, onChange, sqlSignals, onSql
       setConnectionTests(current=>({...current,[draft.id]:{state:'error',message:testError.message}}));
     }
   };
-  const tabs=[['SQL Server signals',sqlSignals?.length||0],['File-based signals',signals.length],['SFTP signals',sftpSignals.length],['Connections']];
+  const tabs=[['SQL Server signals',sqlSignals?.length||0],['File-based signals',signals.length],['SFTP signals',sftpSignals.length],['FTP signals',ftpSignals.length],['Connections']];
   const signalTable=kind=>{
     const {list,change,noun}=signalKinds[kind];
-    const sftp=kind==='sftp';
-    const serverName=id=>sftpServers.find(server=>server.id===id)?.name||'—';
+    const remote=kind!=='file', protocol=kind.toUpperCase();
+    const servers=kind==='sftp'?sftpServers:ftpServers;
+    const serverName=id=>servers.find(server=>server.id===id)?.name||'—';
     return <div className="monitoring-list">
-      <div className="monitoring-list-heading"><strong>Template: {sftp?'SFTP signal':'File-based signal'}</strong><button className="add-button" disabled={busy} onClick={()=>open(null,kind)}>{sftp?'+ Add SFTP Signal':'+ Add file Signal'}</button></div>
-      <div className="monitoring-table"><table><thead><tr>{['Signal','Description','Group','Direction','Format',...(sftp?['SFTP server']:[]),'File pattern','WIP / Active path','Paths','Frequency','Enabled',''].map((name,index)=><th key={index}>{name}</th>)}</tr></thead>
-      <tbody>{list.map((signal,index)=><tr key={index}><td><strong>{signal.code}</strong></td><td>{signal.description}</td><td>{signal.group}</td><td>{signal.direction}</td><td>{signal.format}</td>{sftp&&<td>{serverName(signal.sftpServerId)}</td>}<td>{signal.pattern}</td><td>{signal.paths.find(path=>path.role==='WIP / Active')?.path||'—'}</td><td>{signal.paths.map((path,i)=><span className="monitoring-role" key={i}>{path.role}</span>)}</td><td>{signal.frequency} min</td><td><input type="checkbox" className="switch" aria-label={`Enable ${signal.code}`} checked={signal.enabled} disabled={busy} onChange={event=>change(list.map((item,i)=>i===index?{...item,enabled:event.target.checked}:item))}/></td><td><button className="refresh-button" disabled={busy} onClick={()=>open(index,kind)}>Edit</button></td></tr>)}</tbody></table>
+      <div className="monitoring-list-heading"><strong>Template: {remote?`${protocol} signal`:'File-based signal'}</strong><button className="add-button" disabled={busy} onClick={()=>open(null,kind)}>{remote?`+ Add ${protocol} Signal`:'+ Add file Signal'}</button></div>
+      <div className="monitoring-table"><table><thead><tr>{['Signal','Description','Group','Direction','Format',...(remote?[`${protocol} server`]:[]),'File pattern','WIP / Active path','Paths','Frequency','Enabled',''].map((name,index)=><th key={index}>{name}</th>)}</tr></thead>
+      <tbody>{list.map((signal,index)=><tr key={index}><td><strong>{signal.code}</strong></td><td>{signal.description}</td><td>{signal.group}</td><td>{signal.direction}</td><td>{signal.format}</td>{remote&&<td>{serverName(signal[`${kind}ServerId`])}</td>}<td>{signal.pattern}</td><td>{signal.paths.find(path=>path.role==='WIP / Active')?.path||'—'}</td><td>{signal.paths.map((path,i)=><span className="monitoring-role" key={i}>{path.role}</span>)}</td><td>{signal.frequency} min</td><td><input type="checkbox" className="switch" aria-label={`Enable ${signal.code}`} checked={signal.enabled} disabled={busy} onChange={event=>change(list.map((item,i)=>i===index?{...item,enabled:event.target.checked}:item))}/></td><td><button className="refresh-button" disabled={busy} onClick={()=>open(index,kind)}>Edit</button></td></tr>)}</tbody></table>
       {list.length===0&&<p>No {noun}s configured.</p>}</div>
-      {sftp&&sftpServers.length===0&&<p className="monitoring-hint">Add an SFTP server on the Connections tab first.</p>}
+      {remote&&servers.length===0&&<p className="monitoring-hint">Add {kind==='sftp'?'an':'a'} {protocol} server on the Connections tab first.</p>}
     </div>;
   };
   return <div className="monitoring-settings">
     <div className="monitoring-tabs" role="tablist" aria-label="Monitoring settings">
       {tabs.map(([name,count])=><button type="button" role="tab" aria-label={name} aria-selected={tab===name} key={name} onClick={()=>setTab(name)}>{name}{count!==undefined&&<span> ({count})</span>}</button>)}
     </div>
-    {tab==='File-based signals'?signalTable('file'):tab==='SFTP signals'?signalTable('sftp'):tab==='SQL Server signals'?<SqlSignalSettings signals={sqlSignals} connections={sqlConnections} onChange={next=>{setTab(tab);onSqlSignalsChange(next)}} busy={busy}/>:<div className="connection-settings">
+    {tab==='File-based signals'?signalTable('file'):tab==='SFTP signals'?signalTable('sftp'):tab==='FTP signals'?signalTable('ftp'):tab==='SQL Server signals'?<SqlSignalSettings signals={sqlSignals} connections={sqlConnections} onChange={next=>{setTab(tab);onSqlSignalsChange(next)}} busy={busy}/>:<div className="connection-settings">
       {connectionError&&<p className="connection-result error" role="alert">{connectionError}</p>}
       <section className="connection-settings-card">
         <h2>File-based Impersonation</h2>
@@ -165,6 +190,14 @@ export default function MonitoringSettings({signals, onChange, sqlSignals, onSql
         </table>{sftpServers.length===0&&<p>No SFTP servers configured.</p>}</div>
         <button className="refresh-button" disabled={busy} onClick={()=>openSftp(null)}>+ Add SFTP server</button>
         <p className="monitoring-hint">Credentials are protected with Windows DPAPI under the API service account and are never returned to the page. SFTP tests verify host reachability only; SSH authentication is not verified.</p>
+      </section>
+      <section className="connection-settings-card">
+        <h2>FTP configurations</h2>
+        <div className="connection-settings-table"><table><thead><tr><th>Name</th><th>Host</th><th>Port</th><th>User</th><th>Status</th><th></th></tr></thead>
+          <tbody>{ftpServers.map((item,index)=><tr key={item.id}><td>{item.name}</td><td className="connection-mono">{item.host}</td><td>{item.port}</td><td className="connection-mono">{item.username}</td><td><span className={`connection-status ${connectionTests[item.id]?.state||'unknown'}`}>{connectionTests[item.id]?.state==='success'?'Reachable':connectionTests[item.id]?.state==='error'?'Failed':'Not tested'}</span></td><td><button className="refresh-button" disabled={busy} onClick={()=>openFtp(index)}>Edit</button><button className="refresh-button" disabled={busy} onClick={()=>testConnection('ftp',item)}>Test</button></td></tr>)}</tbody>
+        </table>{ftpServers.length===0&&<p>No FTP servers configured.</p>}</div>
+        <button className="refresh-button" disabled={busy} onClick={()=>openFtp(null)}>+ Add FTP server</button>
+        <p className="monitoring-hint">FTP sends passwords and files unencrypted. Use only on trusted networks; prefer SFTP when available. Tests verify host reachability only, not FTP authentication.</p>
       </section>
     </div>}
     {fileEditing&&<dialog className="content-dialog monitoring-dialog connection-dialog" ref={element=>{if(element&&!element.open)element.showModal()}} onCancel={()=>setFileEditing(null)} onClose={()=>setFileEditing(null)} aria-labelledby="file-impersonation-heading">
@@ -213,6 +246,24 @@ export default function MonitoringSettings({signals, onChange, sqlSignals, onSql
       <p className="monitoring-hint">The private key path must be accessible to the API service account. SFTP tests currently verify host reachability, not authentication or host-key pinning.</p>
       {connectionTests[sftpEditing.draft.id]&&<p className={`connection-result ${connectionTests[sftpEditing.draft.id].state}`} role="status">{connectionTests[sftpEditing.draft.id].message}</p>}
     </dialog>}
+    {ftpEditing&&<dialog className="content-dialog monitoring-dialog connection-dialog" ref={element=>{if(element&&!element.open)element.showModal()}} onCancel={()=>setFtpEditing(null)} onClose={()=>setFtpEditing(null)} aria-labelledby="ftp-connection-heading">
+      <div className="content-dialog-heading"><h2 id="ftp-connection-heading">{ftpEditing.index===null?'Add':'Edit'} FTP server</h2><div className="monitoring-actions">
+        <button type="button" className="test-button" onClick={()=>testConnection('ftp',ftpEditing.draft)}>Test</button>
+        {ftpEditing.index!==null&&<button type="button" className="delete-button" onClick={deleteFtp}>Delete</button>}
+        <button type="button" className="cancel-button" onClick={()=>setFtpEditing(null)}>Cancel</button><button type="button" className="save-button" onClick={saveFtp}>Apply</button>
+      </div></div>
+      {connectionError&&<p className="connection-result error" role="alert">{connectionError}</p>}
+      {ftpEditing.draft.requiresPassword&&<p className="monitoring-hint">Enter the password omitted from the portable export.</p>}
+      <div className="monitoring-grid connection-form">
+        <label>Name<input maxLength="200" value={ftpEditing.draft.name} onChange={event=>setFtpEditing(current=>({...current,draft:{...current.draft,name:event.target.value}}))}/></label>
+        <label>Host<input maxLength="253" value={ftpEditing.draft.host} onChange={event=>setFtpEditing(current=>({...current,draft:{...current.draft,host:event.target.value}}))}/></label>
+        <label>Port<input type="number" min="1" max="65535" value={ftpEditing.draft.port} onChange={event=>setFtpEditing(current=>({...current,draft:{...current.draft,port:event.target.value===''?'':Number(event.target.value)}}))}/></label>
+        <label>User<input maxLength="200" value={ftpEditing.draft.username} onChange={event=>setFtpEditing(current=>({...current,draft:{...current.draft,username:event.target.value}}))}/></label>
+        <label>Password<input type="password" maxLength="1000" placeholder={ftpEditing.draft.hasSecret?'Saved in server secret store':''} value={ftpEditing.draft.password} onChange={event=>setFtpEditing(current=>({...current,draft:{...current.draft,password:event.target.value}}))}/></label>
+      </div>
+      <p className="monitoring-hint">FTP sends passwords and files unencrypted. Passwords are protected with Windows DPAPI when saved. The test checks host reachability only.</p>
+      {connectionTests[ftpEditing.draft.id]&&<p className={`connection-result ${connectionTests[ftpEditing.draft.id].state}`} role="status">{connectionTests[ftpEditing.draft.id].message}</p>}
+    </dialog>}
     {editing&&<dialog className="content-dialog monitoring-dialog" ref={element=>{if(element&&!element.open)element.showModal()}} onCancel={()=>setEditing(null)} onClose={()=>setEditing(null)} aria-labelledby="file-signal-heading">
       <div className="content-dialog-heading"><h2 id="file-signal-heading">{editing.index===null?'Add':'Edit'} {signalKinds[editing.kind].title}</h2><div className="monitoring-actions">{editing.index!==null&&<button type="button" className="cancel-button" onClick={remove}>Delete</button>}<button type="button" className="cancel-button" onClick={()=>setEditing(null)}>Cancel</button><button type="button" className="save-button" onClick={save}>Apply</button></div></div>
       <p className="monitoring-hint">Changes are applied to this configuration. They go live when you save the configuration.</p>
@@ -229,9 +280,9 @@ export default function MonitoringSettings({signals, onChange, sqlSignals, onSql
         </div>
         <h3>Paths — a file moves between these as it is processed</h3>
         <div className="file-impersonation-option">
-          {editing.kind==='sftp'?<div className="file-impersonation-selection">
-            <label>SFTP server<select value={editing.draft.sftpServerId} onChange={event=>set('sftpServerId',event.target.value)}><option value="">Select an SFTP server</option>{sftpServers.map(server=><option key={server.id} value={server.id}>{server.name} ({server.host})</option>)}</select></label>
-            <p className="monitoring-hint">{sftpServers.length===0?'Add an SFTP server on the Connections tab first.':'All paths are read from this SFTP server, for example /outbound/wip.'}</p>
+          {editing.kind!=='file'?<div className="file-impersonation-selection">
+            <label>{editing.kind.toUpperCase()} server<select value={editing.draft[`${editing.kind}ServerId`]} onChange={event=>set(`${editing.kind}ServerId`,event.target.value)}><option value="">Select a server</option>{(editing.kind==='sftp'?sftpServers:ftpServers).map(server=><option key={server.id} value={server.id}>{server.name} ({server.host})</option>)}</select></label>
+            <p className="monitoring-hint">{(editing.kind==='sftp'?sftpServers:ftpServers).length===0?`Add a ${editing.kind.toUpperCase()} server on the Connections tab first.`:`All paths are read from this ${editing.kind.toUpperCase()} server, for example /outbound/wip.`}</p>
           </div>:<>
           <label className="file-impersonation-toggle">
             <input type="checkbox" aria-label="Use file-based impersonation for all paths" checked={Boolean(editing.draft.impersonationId)} onChange={event=>set('impersonationId',event.target.checked?(fileImpersonations[0]?.id||'__select__'):'')}/>
@@ -247,7 +298,7 @@ export default function MonitoringSettings({signals, onChange, sqlSignals, onSql
           <button type="button" className="refresh-button" aria-label={`Remove signal path ${index+1}`} onClick={()=>set('paths',editing.draft.paths.filter((_,i)=>i!==index))}>×</button>
         </div>)}
         <button type="button" className="refresh-button" onClick={()=>set('paths',[...editing.draft.paths,{role:'WIP / Active',path:'',subfolders:false}])}>+ Add path</button>
-        <h3>Monitoring rules</h3><p className="monitoring-hint">Zero disables a timing rule or automatic refresh. Failed status follows the selected failure rule; maximum WIP time applies only when WIP is selected. Expected frequency does not cause a failure; the separate overdue setting controls overdue status. Arrival time is the newest matching file {editing.kind==='sftp'?'modified time reported by the SFTP server':'creation time'} across all configured paths.</p><div className="monitoring-grid">
+        <h3>Monitoring rules</h3><p className="monitoring-hint">Zero disables a timing rule or automatic refresh. Failed status follows the selected failure rule; maximum WIP time applies only when WIP is selected. Expected frequency does not cause a failure; the separate overdue setting controls overdue status. Arrival time is the newest matching file {editing.kind!=='file'?`modified time reported by the ${editing.kind.toUpperCase()} server`:'creation time'} across all configured paths.</p><div className="monitoring-grid">
           {[['autoRefresh','Tile auto-refresh',60],['frequency','Expected frequency',60],['maxWip','Max time in WIP',1440],['overdue','Overdue when nothing within',1440]].map(([key,label,max])=><label key={key}>{label} (minutes)<input type="number" min="0" max={max} step="1" value={editing.draft[key]} onChange={event=>set(key,event.target.value===''?'':Number(event.target.value))}/></label>)}
           <label>Failed when<select value={editing.draft.failedWhen} onChange={event=>set('failedWhen',event.target.value)}>{monitoringFailures.map(option=><option key={option}>{option}</option>)}</select></label>
         </div>

@@ -29,7 +29,7 @@ function validateContent(content, format) {
 }
 
 async function listPath(config, access) {
-  // SFTP servers use forward-slash paths regardless of the platform the API runs on.
+  // Remote servers use forward-slash paths regardless of the platform the API runs on.
   const paths = access?.posix ? posix : { join, relative };
   const files = [];
   async function visit(directory) {

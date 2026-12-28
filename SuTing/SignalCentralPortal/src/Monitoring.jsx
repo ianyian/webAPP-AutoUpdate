@@ -11,8 +11,8 @@ const REST = 15000;
 // A signal that has just become a problem comes first and is labelled "New" for this long.
 const NEW_FOR = 5 * 60000;
 
-// File and SFTP signals share the file-browser API shape under different prefixes.
-const filesApi = signal => signal.type === 'sftp' ? '/api/monitoring-sftp' : '/api/monitoring';
+// File and remote signals share the file-browser API shape under different prefixes.
+const filesApi = signal => ['sftp', 'ftp'].includes(signal.type) ? `/api/monitoring-${signal.type}` : '/api/monitoring';
 
 async function jsonResponse(response) {
   const data = await response.json();
@@ -99,7 +99,7 @@ function FileBrowser({ signal, result, onClose, onRefresh }) {
   };
   return <><dialog className="content-dialog signal-files-dialog" ref={element => { if (element && !element.open) element.showModal(); }} onCancel={onClose} onClose={onClose} aria-labelledby="signal-files-heading">
     <div className="signal-files-header">
-      <div><p className="signal-dialog-eyebrow">{signal.type === 'sftp' ? 'SFTP SIGNAL' : 'FILE-BASED SIGNAL'}</p><h2 id="signal-files-heading">{signal.code} files</h2><p>{signal.type === 'sftp' ? `Browse matching files on SFTP server ${signal.server}.` : 'Browse matching files across configured paths.'}</p></div>
+      <div><p className="signal-dialog-eyebrow">{['sftp', 'ftp'].includes(signal.type) ? `${signal.type.toUpperCase()} SIGNAL` : 'FILE-BASED SIGNAL'}</p><h2 id="signal-files-heading">{signal.code} files</h2><p>{['sftp', 'ftp'].includes(signal.type) ? `Browse matching files on ${signal.type.toUpperCase()} server ${signal.server}.` : 'Browse matching files across configured paths.'}</p></div>
       <div className="monitoring-actions"><button className="refresh-button" onClick={onRefresh}>Refresh files</button><button className="cancel-button" onClick={onClose}>Close</button></div>
     </div>
     <label className="signal-file-search">Search files and contents<input value={query} onChange={event => setQuery(event.target.value)} placeholder="Search filename or content"/></label>

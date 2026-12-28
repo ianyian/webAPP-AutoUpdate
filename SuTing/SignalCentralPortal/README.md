@@ -65,7 +65,7 @@ Existing invalid connection credentials can block a full configuration save. For
 Administration loads saved settings when opened or refreshed. Edits are listed in a bar at the bottom with **Discard** (reloads the saved configuration) and **Save configuration**; the bar only appears when something changed. Editors for a signal or connection stage their changes with **Apply**. Leaving Administration with unsaved changes asks first. If the saved configuration cannot be loaded, saving is not offered, so it cannot be overwritten.
 
 **Export settings** downloads a versioned JSON backup of all current on-screen
-configuration, including staged edits, SQL/SFTP connections, file impersonations, signals, network
+configuration, including staged edits, SQL/SFTP/FTP connections, file impersonations, signals, network
 paths, and flow checks. The configuration must pass the same validation as Save.
 Passwords and SFTP key passphrases are included only as Windows DPAPI ciphertext;
 restore requires the same Windows account and machine. Keep backups private.
@@ -74,7 +74,7 @@ Private key files themselves are not included.
 For a different machine, install a release with portable import support on both
 machines. On the source, click **Export for another machine**, then transfer the
 JSON file to the destination and use **Import settings**. Portable exports omit
-SQL, Windows and file impersonation passwords, SFTP passwords and key passphrases. In **Monitoring
+SQL, Windows and file impersonation passwords, FTP and SFTP passwords and key passphrases. In **Monitoring
 Settings → Connections**, re-enter each credential identified after import (only
 connections added because they do not exist on the destination) before
 clicking **Save configuration**. Passwords are protected using the destination
@@ -89,9 +89,9 @@ types can contain sensitive configuration, so transfer and store them securely.
 
 **Import settings** selects an exported JSON file and, after confirmation and
 validation, replaces the on-screen settings. It does not save them. This
-machine's saved **SQL Server connections, SFTP servers, file impersonations and
+machine's saved **SQL Server connections, SFTP servers, FTP servers, file impersonations and
 Portal Admin list are kept** with their saved passwords; the file's versions of
-them are ignored. Imported flow checks, SQL signals and file signals are linked
+them are ignored. Imported flow checks and signals are linked
 to the local connection with the same ID, or otherwise the same name
 (case-insensitive). An imported connection with no local match is added as a new
 connection; enter its password if the import message lists it. Unsaved on-screen
@@ -167,7 +167,7 @@ second result table. It confirms before replacing a non-empty query. The example
 uses synthetic data; adapt its SQL and monitoring rules before using it for a
 real signal. Save in the editor, then **Save configuration**, to persist it.
 
-The **Connections** tab manages named SQL Server connections and SFTP
+The **Connections** tab manages named SQL Server connections, SFTP and FTP
 servers. Adding connections supports internal HTTP deployments where the browser's
 `crypto.randomUUID()` API is unavailable, using `crypto.getRandomValues()` instead.
 SQL authentication supports the API service account or a SQL account;
@@ -189,13 +189,22 @@ and passphrase, and closes it afterwards. SFTP reports no creation time, so arri
 and WIP times use each file's modified time. The SSH host key is accepted without
 pinning.
 
+The **FTP configurations** section and **FTP signals** tab work like SFTP, using
+password authentication and port 21 by default. Standard FTP sends credentials and
+file contents unencrypted; use it only on a trusted network and prefer SFTP when
+available. FTPS is not supported. The Test action checks host reachability only.
+Each check opens one FTP session (at most four at once) and closes it afterwards.
+FTP arrival and WIP times use server modification times, obtained using MLSD or
+MDTM; a server without either cannot provide reliable timestamps and its paths
+are reported as unreadable. The API host must be able to reach passive data ports.
+
 The Display tab remains a placeholder.
 
 ## Monitoring dashboard
 
 **Monitoring** opens by default and is also available in the workspace sidebar. Enabled
-file-based, SFTP and SQL Server signals appear grouped and ordered by their saved settings. SFTP
-tiles are marked **SFTP** and show the server name; opening one browses and searches its files
+file-based, SFTP, FTP and SQL Server signals appear grouped and ordered by their saved settings. FTP and SFTP
+tiles are marked with their protocol and show the server name; opening one browses and searches its files
 like a file-based signal. Tiles
 load when the page opens, refresh individually, or refresh automatically at
 their configured interval; zero disables automatic refresh. Refresh all also

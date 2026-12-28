@@ -791,6 +791,71 @@ test('SFTP signal settings select an SFTP server, persist and appear on Monitori
   }
 });
 
+test('FTP servers and signals can be configured and monitored', async ({ page }) => {
+  test.skip(process.platform !== 'win32', 'Windows DPAPI is required.');
+  let original;
+  try { original = await readFile(configurationFile); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  await writeFile(configurationFile, JSON.stringify({ connection:{ timeout:30 }, paths:[], flowChecks:[], fileSignals:[], sqlConnections:[], sftpServers:[] }));
+  try {
+    await page.route('**/api/monitoring-ftp/FTP_IN?hours=*', route => route.fulfill({ json:{
+      status:'OK', count:1, checkedAt:new Date().toISOString(), reasons:[],
+      paths:[{ role:'WIP / Active', path:'/inbound', error:null, files:[{ id:'one', name:'one.txt', created:new Date().toISOString(), size:4 }] }]
+    } }));
+    await page.route('**/api/monitoring-ftp/FTP_IN/files/one', route => route.fulfill({ contentType:'text/plain', body:'test' }));
+    await page.goto(`${url}/#/admin`);
+    await openSection(page, 'Signals and connections');
+    const card = page.locator('.admin-section').first();
+    await card.getByRole('tab', { name:'Connections' }).click();
+    await expect(card.getByRole('heading', { name:'FTP configurations' })).toBeVisible();
+    await card.getByRole('button', { name:'+ Add FTP server' }).click();
+    let dialog = page.getByRole('dialog', { name:'Add FTP server' });
+    await expect(dialog.getByText('FTP sends passwords and files unencrypted.', { exact:false })).toBeVisible();
+    await expect(dialog.getByLabel('Port')).toHaveValue('21');
+    await dialog.getByLabel('Name').fill('Partner');
+    await dialog.getByLabel('Host').fill('ftp.partner');
+    await dialog.getByLabel('User').fill('reader');
+    await dialog.getByLabel('Password').fill('ftp-test-secret');
+    await dialog.getByRole('button', { name:'Apply' }).click();
+    await card.getByRole('tab', { name:'FTP signals', exact:true }).click();
+    await card.getByRole('button', { name:'+ Add FTP Signal' }).click();
+    dialog = page.getByRole('dialog', { name:'Add FTP Signal' });
+    await expect(dialog.getByLabel('FTP server')).not.toHaveValue('');
+    await dialog.getByLabel('Signal code').fill('FTP_IN');
+    await dialog.getByLabel('File name pattern').fill('*.txt');
+    await dialog.getByRole('button', { name:'+ Add path' }).click();
+    await dialog.getByLabel('Signal path 1', { exact:true }).fill('/inbound');
+    await dialog.getByRole('button', { name:'Apply' }).click();
+    await page.getByRole('button', { name:'Save configuration', exact:true }).click();
+    await expect(page.getByText('Configuration saved', { exact:true })).toBeVisible();
+    const saved = JSON.parse(await readFile(configurationFile, 'utf8'));
+    expect(saved.ftpSignals[0].ftpServerId).toBe(saved.ftpServers[0].id);
+    expect(JSON.stringify(saved)).not.toContain('ftp-test-secret');
+    await page.reload();
+    await openSection(page, 'Signals and connections');
+    await card.getByRole('tab', { name:'FTP signals', exact:true }).click();
+    await expect(card.locator('tbody tr')).toContainText(['FTP_IN']);
+    await card.getByRole('tab', { name:'Connections' }).click();
+    await card.locator('.connection-settings-card').filter({ has:page.getByRole('heading', { name:'FTP configurations' }) }).getByRole('button', { name:'Edit' }).click();
+    dialog = page.getByRole('dialog', { name:'Edit FTP server' });
+    await dialog.getByRole('button', { name:'Delete' }).click();
+    await expect(dialog.getByRole('alert')).toContainText('used by an FTP signal');
+    await dialog.getByRole('button', { name:'Cancel' }).click();
+    await page.goto(`${url}/#/monitoring`);
+    const tile = page.locator('.monitoring-tile').filter({ hasText:'FTP_IN' });
+    await expect(tile).toContainText('FTP in');
+    await expect(tile).toContainText('FTP: Partner');
+    await tile.locator('.signal-tile-main').click();
+    dialog = page.getByRole('dialog', { name:'FTP_IN files' });
+    await expect(dialog).toContainText('FTP server Partner');
+    await dialog.getByRole('button', { name:'one.txt' }).click();
+    await expect(page.getByRole('dialog', { name:'one.txt' }).locator('pre')).toHaveText('test');
+  } finally {
+    if (original) await writeFile(configurationFile, original);
+    else await rm(configurationFile, { force:true });
+  }
+});
+
 test('Connection Add actions work when randomUUID is unavailable on an HTTP origin', async ({ page }) => {
   await page.addInitScript(() => {
     Object.defineProperty(globalThis.crypto, 'randomUUID', { value:undefined, configurable:true });

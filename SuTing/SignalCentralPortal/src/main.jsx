@@ -7,7 +7,7 @@ import AppUpdate, { VersionBadge } from './AppUpdate.jsx';
 import FileBrowser from './FileBrowser.jsx';
 import { defaultFlowTypeId, defaultFlowTypes } from '../flow-types.mjs';
 import { sampleFlowQuery } from '../flow-sample-query.mjs';
-import { validateFileSignals, validateSftpSignals, validateSqlSignals } from '../monitoring-settings.mjs';
+import { validateFileSignals, validateFtpSignals, validateSftpSignals, validateSqlSignals } from '../monitoring-settings.mjs';
 import Settings from './Settings.jsx';
 import { describeChanges } from './admin-changes.js';
 import { watchTheme } from './theme.js';
@@ -60,15 +60,19 @@ async function getConfiguration() {
   if(configuration.portalAdmins===undefined)configuration.portalAdmins=[];
   if(configuration.sqlConnections===undefined)configuration.sqlConnections=[];
   if(configuration.sftpServers===undefined)configuration.sftpServers=[];
+  if(configuration.ftpServers===undefined)configuration.ftpServers=[];
   if(configuration.fileImpersonations===undefined)configuration.fileImpersonations=[];
   if(configuration.sqlSignals===undefined)configuration.sqlSignals=[];
   if(configuration.sftpSignals===undefined)configuration.sftpSignals=[];
+  if(configuration.ftpSignals===undefined)configuration.ftpSignals=[];
   const fileSignalError=validateFileSignals(configuration.fileSignals,configuration.fileImpersonations);
   if(fileSignalError)throw new Error(`Invalid monitoring settings: ${fileSignalError}`);
   const sqlSignalError=validateSqlSignals(configuration.sqlSignals,configuration.sqlConnections);
   if(sqlSignalError)throw new Error(`Invalid monitoring settings: ${sqlSignalError}`);
   const sftpSignalError=validateSftpSignals(configuration.sftpSignals,configuration.sftpServers);
   if(sftpSignalError)throw new Error(`Invalid monitoring settings: ${sftpSignalError}`);
+  const ftpSignalError=validateFtpSignals(configuration.ftpSignals,configuration.ftpServers);
+  if(ftpSignalError)throw new Error(`Invalid monitoring settings: ${ftpSignalError}`);
   if(Array.isArray(configuration.flowChecks))configuration.flowChecks=configuration.flowChecks.map(check=>{
     if(!check)return check;
     const match=configuration.sqlConnections.find(connection=>connection.server===check.server&&connection.database===check.database);
@@ -334,8 +338,10 @@ function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {})
   const [fileSignals,setFileSignals]=useState([]);
   const [sqlSignals,setSqlSignals]=useState([]);
   const [sftpSignals,setSftpSignals]=useState([]);
+  const [ftpSignals,setFtpSignals]=useState([]);
   const [sqlConnections,setSqlConnections]=useState([]);
   const [sftpServers,setSftpServers]=useState([]);
+  const [ftpServers,setFtpServers]=useState([]);
   const [fileImpersonations,setFileImpersonations]=useState([]);
   const [loading,setLoading]=useState(true);
   const [saveState,setSaveState]=useState('');
@@ -352,7 +358,7 @@ function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {})
   const onScreen=configuration=>({
     connection:{timeout:String(configuration.connection.timeout)},paths:configuration.paths,flowChecks:configuration.flowChecks,
     flowTypes:configuration.flowTypes||defaultFlowTypes(),fileSignals:configuration.fileSignals,sqlSignals:configuration.sqlSignals,
-    sftpSignals:configuration.sftpSignals||[],sqlConnections:configuration.sqlConnections,sftpServers:configuration.sftpServers,
+    sftpSignals:configuration.sftpSignals||[],ftpSignals:configuration.ftpSignals||[],sqlConnections:configuration.sqlConnections,sftpServers:configuration.sftpServers,ftpServers:configuration.ftpServers||[],
     fileImpersonations:configuration.fileImpersonations||[],portalAdmins:Array.isArray(configuration.portalAdmins)?configuration.portalAdmins:[]
   });
   const applyConfiguration=configuration=>{
@@ -363,8 +369,10 @@ function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {})
     setFileSignals(configuration.fileSignals);
     setSqlSignals(configuration.sqlSignals);
     setSftpSignals(configuration.sftpSignals||[]);
+    setFtpSignals(configuration.ftpSignals||[]);
     setSqlConnections(configuration.sqlConnections);
     setSftpServers(configuration.sftpServers);
+    setFtpServers(configuration.ftpServers||[]);
     setFileImpersonations(configuration.fileImpersonations||[]);
     const savedAdmins=Array.isArray(configuration.portalAdmins)?configuration.portalAdmins:[];
     setPortalAdmins(savedAdmins);
@@ -462,8 +470,10 @@ function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {})
           fileSignals,
           sqlSignals,
           sftpSignals,
+          ftpSignals,
           sqlConnections,
           sftpServers,
+          ftpServers,
           fileImpersonations,
           paths:paths.map(path=>({...path,threshold:Number(path.threshold)}))
         })
@@ -478,11 +488,13 @@ function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {})
       setSavedPortalAdmins(result.portalAdmins);
       const savedSql=sqlConnections.map(({password,protectedSecret,requiresPassword,...item})=>({...item,hasSecret:item.authentication==='SQL account'||(item.authentication==='Windows (service account)'&&Boolean((item.username||'').trim())&&(Boolean(password)||item.hasSecret))}));
       const savedSftp=sftpServers.map(({password,protectedSecret,requiresPassword,...item})=>({...item,hasSecret:item.authentication==='Password'||Boolean(password)||item.hasSecret}));
+      const savedFtp=ftpServers.map(({password,protectedSecret,requiresPassword,...item})=>({...item,hasSecret:true}));
       const savedImpersonations=fileImpersonations.map(({password,protectedSecret,requiresPassword,...item})=>({...item,hasSecret:true}));
       setSqlConnections(savedSql);
       setSftpServers(savedSftp);
+      setFtpServers(savedFtp);
       setFileImpersonations(savedImpersonations);
-      setBaseline({connection,paths,flowChecks,flowTypes,fileSignals,sqlSignals,sftpSignals,sqlConnections:savedSql,sftpServers:savedSftp,fileImpersonations:savedImpersonations,portalAdmins:result.portalAdmins});
+      setBaseline({connection,paths,flowChecks,flowTypes,fileSignals,sqlSignals,sftpSignals,ftpSignals,sqlConnections:savedSql,sftpServers:savedSftp,ftpServers:savedFtp,fileImpersonations:savedImpersonations,portalAdmins:result.portalAdmins});
       setSaved(true);
       onSaved?.();
       return true;
@@ -523,7 +535,7 @@ function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {})
       if(paths.some(path=>path.threshold===''||!Number.isSafeInteger(Number(path.threshold))||Number(path.threshold)<0))throw new Error('Threshold must be a non-negative safe integer.');
       const response=await fetch('/api/admin/configuration/export',{
         method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({connection:{...connection,timeout:Number(connection.timeout)},paths:paths.map(path=>({...path,threshold:Number(path.threshold)})),flowChecks,flowTypes,fileSignals,sqlSignals,sftpSignals,sqlConnections,sftpServers,fileImpersonations,portable})
+        body:JSON.stringify({connection:{...connection,timeout:Number(connection.timeout)},paths:paths.map(path=>({...path,threshold:Number(path.threshold)})),flowChecks,flowTypes,fileSignals,sqlSignals,sftpSignals,ftpSignals,sqlConnections,sftpServers,ftpServers,fileImpersonations,portable})
       });
       const result=await response.json();
       if(!response.ok)throw new Error(result.message||'Unable to export settings.');
@@ -539,7 +551,7 @@ function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {})
     const file=event.target.files?.[0];
     event.target.value='';
     if(!file)return;
-    if(!window.confirm('Replace on-screen settings with this file? This machine\'s saved connections (SQL Server, SFTP, file impersonation) and Portal Admin list are kept; flow checks and signals are linked to them by ID or name. Nothing is saved until Save configuration.'))return;
+    if(!window.confirm('Replace on-screen settings with this file? This machine\'s saved connections (SQL Server, SFTP, FTP, file impersonation) and Portal Admin list are kept; flow checks and signals are linked to them by ID or name. Nothing is saved until Save configuration.'))return;
     setTransferState('importing');setSaveMessage('');setTransferMessage('');
     try{
       if(file.size>10*1024*1024)throw new Error('Configuration file exceeds the 10 MiB limit.');
@@ -552,13 +564,13 @@ function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {})
       const result=await response.json();
       if(!response.ok||result.success!==true)throw new Error(result.message||'Unable to import settings.');
       applyConfiguration(result.configuration);
-      const missing=[...result.configuration.sqlConnections,...result.configuration.sftpServers,...(result.configuration.fileImpersonations||[])].filter(item=>item.requiresPassword).map(item=>item.name);
+      const missing=[...result.configuration.sqlConnections,...result.configuration.sftpServers,...(result.configuration.ftpServers||[]),...(result.configuration.fileImpersonations||[])].filter(item=>item.requiresPassword).map(item=>item.name);
       const added=Array.isArray(result.addedConnections)?result.addedConnections:[];
       setTransferMessage(`Settings imported. This machine's connections and Portal Admin list were kept. ${added.length?`Added connections not found on this machine: ${added.join(', ')}. `:''}${missing.length?`Re-enter passwords or key passphrases under Signals and connections → Connections for: ${missing.join(', ')}. `:''}Review them, then Save configuration to apply, or Discard to restore saved settings.`);
     }catch(error){setSaveMessage(error.message)}
     finally{setTransferState('')}
   };
-  const changes=describeChanges(baseline,{connection,paths,flowChecks,flowTypes,fileSignals,sqlSignals,sftpSignals,sqlConnections,sftpServers,fileImpersonations,portalAdmins});
+  const changes=describeChanges(baseline,{connection,paths,flowChecks,flowTypes,fileSignals,sqlSignals,sftpSignals,ftpSignals,sqlConnections,sftpServers,ftpServers,fileImpersonations,portalAdmins});
   const unsaved=[...changes,...(fileChanged?['Edited a server file (Files)']:[])];
   if(api)api.current={save:saveConfiguration};
   useEffect(()=>{
@@ -584,7 +596,7 @@ function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {})
         {transferMessage&&<p className="connection-result" role="status">{transferMessage}</p>}
         <section className="admin-section" hidden={section!=='signals'}>
           {heading('Signals and connections','What the dashboard watches, and the servers and accounts it uses.')}
-          <MonitoringSettings signals={fileSignals} busy={busy} onChange={next=>{setFileSignals(next);setSaved(false);setSaveMessage('')}} sqlSignals={sqlSignals} onSqlSignalsChange={next=>{setSqlSignals(next);setSaved(false);setSaveMessage('')}} sftpSignals={sftpSignals} onSftpSignalsChange={next=>{setSftpSignals(next);setSaved(false);setSaveMessage('')}} sqlConnections={sqlConnections} sftpServers={sftpServers} fileImpersonations={fileImpersonations} flowChecks={flowChecks} onConnectionsChange={next=>{if(next.sqlConnections)setSqlConnections(next.sqlConnections);if(next.sftpServers)setSftpServers(next.sftpServers);if(next.fileImpersonations)setFileImpersonations(next.fileImpersonations);setSaved(false);setSaveMessage('')}}/>
+          <MonitoringSettings signals={fileSignals} busy={busy} onChange={next=>{setFileSignals(next);setSaved(false);setSaveMessage('')}} sqlSignals={sqlSignals} onSqlSignalsChange={next=>{setSqlSignals(next);setSaved(false);setSaveMessage('')}} sftpSignals={sftpSignals} onSftpSignalsChange={next=>{setSftpSignals(next);setSaved(false);setSaveMessage('')}} ftpSignals={ftpSignals} onFtpSignalsChange={next=>{setFtpSignals(next);setSaved(false);setSaveMessage('')}} sqlConnections={sqlConnections} sftpServers={sftpServers} ftpServers={ftpServers} fileImpersonations={fileImpersonations} flowChecks={flowChecks} onConnectionsChange={next=>{if(next.sqlConnections)setSqlConnections(next.sqlConnections);if(next.sftpServers)setSftpServers(next.sftpServers);if(next.ftpServers)setFtpServers(next.ftpServers);if(next.fileImpersonations)setFileImpersonations(next.fileImpersonations);setSaved(false);setSaveMessage('')}}/>
         </section>
         <section className="admin-section flow-checking-panel" hidden={section!=='flows'}>
           {heading('Flow checks','Queries that run, in this order, when someone checks a serial number.',<button className="add-button" disabled={busy} onClick={addFlowType}>+ Add flow type</button>)}
