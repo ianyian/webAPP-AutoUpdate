@@ -8,7 +8,7 @@ import { createServer } from 'vite';
 import react from '@vitejs/plugin-react';
 import { createApp } from '../server.mjs';
 import { localAdminPlugin } from '../local-access.mjs';
-import { newFileSignal } from '../monitoring-settings.mjs';
+import { newFileSignal, newSqlSignal } from '../monitoring-settings.mjs';
 import { defaultFlowTypes, defaultFlowTypeId } from '../flow-types.mjs';
 
 let directory;
@@ -590,6 +590,46 @@ test('Monitoring settings add, edit, save, cancel and delete file signals', asyn
   await page.reload();
   await expandAdminCards(page, 'Monitoring Settings');
   await expect(card.getByText('No file-based signals configured.')).toBeVisible();
+});
+
+test('SQL signal editor blocks physical writes but allows temporary table writes', async ({ page }) => {
+  const connection = { id:'erp', name:'ERP', server:'sql', database:'db', timeout:30, authentication:'Windows (service account)', username:'' };
+  const signal = { ...newSqlSignal(), code:'TEST', connectionId:'erp', query:'SELECT 1' };
+  const runRequests = [];
+  await page.route('**/api/admin/run-sql-signal-query', route => {
+    runRequests.push(route.request().postDataJSON());
+    return route.fulfill({ json:{ success:true, status:'OK', errorMessage:null, checkedAt:new Date().toISOString(),
+      resultSets:[{ columns:['Status','ErrorMessage'], rows:[['OK',null]] }] } });
+  });
+  await writeFile(configurationFile, JSON.stringify({ connection:{ timeout:30 }, paths:[], flowChecks:[], sqlConnections:[connection], sqlSignals:[signal] }));
+  await page.goto(`${url}/#/admin`);
+  await expandAdminCards(page, 'Monitoring Settings');
+  const card = page.locator('.admin-panel').filter({ has:page.getByRole('heading', { name:'Monitoring Settings' }) });
+  await card.getByRole('tab', { name:'SQL Server signals' }).click();
+  await card.getByRole('button', { name:'Edit' }).click();
+  const dialog = page.getByRole('dialog', { name:'Edit SQL Server Signal' });
+  for (const query of ['INSERT INTO dbo.Orders VALUES (1)', 'UPDATE dbo.Orders SET id = 1', 'DELETE FROM dbo.Orders']) {
+    await dialog.getByLabel('SQL Query').fill(query);
+    await dialog.getByRole('button', { name:'Save', exact:true }).click();
+    await expect(dialog.getByRole('alert')).toContainText('must not change physical tables');
+    await dialog.getByRole('button', { name:'Run Query' }).click();
+    const results = page.getByRole('dialog', { name:'Run Query - Results' });
+    await expect(results.getByRole('alert')).toContainText('must not change physical tables');
+    await results.getByRole('button', { name:'Close' }).click();
+  }
+  expect(runRequests).toHaveLength(0);
+  const allowed = 'INSERT INTO @items VALUES (1); UPDATE #items SET id = 2; DELETE FROM #items;';
+  await dialog.getByLabel('SQL Query').fill(allowed);
+  await dialog.getByRole('button', { name:'Run Query' }).click();
+  const results = page.getByRole('dialog', { name:'Run Query - Results' });
+  await expect(results.getByText('Tile status: OK')).toBeVisible();
+  expect(runRequests).toHaveLength(1);
+  expect(runRequests[0].query).toBe(allowed);
+  await results.getByRole('button', { name:'Close' }).click();
+  await dialog.getByRole('button', { name:'Save', exact:true }).click();
+  await expect(dialog).toHaveCount(0);
+  await card.getByRole('button', { name:'Edit' }).click();
+  await expect(page.getByRole('dialog', { name:'Edit SQL Server Signal' }).getByLabel('SQL Query')).toHaveValue(allowed);
 });
 
 test('SQL Server signal settings stage, validate, persist and link to connections', async ({ page }) => {

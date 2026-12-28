@@ -9,7 +9,7 @@ import { mkdir, opendir, readFile, rename, rm, stat, writeFile } from 'node:fs/p
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createLocalAdminBoundary } from './local-access.mjs';
 import { defaultFlowTypeId, defaultFlowTypes, validateFlowTypes } from './flow-types.mjs';
-import { validateConnectionSettings, validateFileImpersonations, validateFileSignals, validateSftpSignals, validateSqlSignals } from './monitoring-settings.mjs';
+import { sqlQueryWriteError, validateConnectionSettings, validateFileImpersonations, validateFileSignals, validateSftpSignals, validateSqlSignals } from './monitoring-settings.mjs';
 import { inspectFileSignal, publicMonitoringResult, scanSignalPaths } from './file-monitoring.mjs';
 import { openSftpAccess } from './sftp-access.mjs';
 import { registerAppUpdate, serveClient } from './app-update.mjs';
@@ -682,6 +682,8 @@ app.post('/api/admin/run-sql-signal-query', async (req, res) => {
   if (![frequency, overdue].every(value => Number.isInteger(value) && value >= 0)) {
     return res.status(400).json({ success: false, message: 'Expected frequency and overdue minutes must be whole numbers of zero or more.' });
   }
+  const writeError = sqlQueryWriteError(query);
+  if (writeError) return res.status(400).json({ success: false, message: writeError });
   try {
     const staged = await stagedSqlConnection(connection);
     if (staged.message) return res.status(staged.status).json({ success: false, message: staged.message });
@@ -1095,6 +1097,17 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
   if (flowTypeError) return res.status(400).json({ success:false, message:flowTypeError });
   const sqlSignalError = validateSqlSignals(sqlSignals, sqlConnections);
   if (sqlSignalError) return res.status(400).json({ success: false, message: sqlSignalError });
+  // Queries saved before this rule existed keep working; new or changed queries are checked.
+  const savedSqlQueries = new Map();
+  for (const signal of savedConfiguration.sqlSignals || []) {
+    savedSqlQueries.set(signal?.query, (savedSqlQueries.get(signal?.query) || 0) + 1);
+  }
+  for (const signal of sqlSignals) {
+    const remaining = savedSqlQueries.get(signal.query) || 0;
+    if (remaining) savedSqlQueries.set(signal.query, remaining - 1);
+    const writeError = remaining ? null : sqlQueryWriteError(signal.query);
+    if (writeError) return res.status(400).json({ success: false, message: `Signal "${signal.code}": ${writeError}` });
+  }
   const oldSqlSecrets = new Map((savedConfiguration.sqlConnections || []).map(item => [item.id, item._secret]));
   const oldSftpSecrets = new Map((savedConfiguration.sftpServers || []).map(item => [item.id, item._secret]));
   const oldFileSecrets = new Map((savedConfiguration.fileImpersonations || []).map(item => [item.id, item._secret]));

@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { tmpdir, userInfo } from 'node:os';
 import app, { createApp, firstFlowQueryTable, substituteSqlSignalPlaceholders } from './server.mjs';
 import { isAllowedPortalAdmin, isHostAddress, localAdminBoundary } from './local-access.mjs';
-import { newFileSignal, newSqlSignal, validateConnectionSettings } from './monitoring-settings.mjs';
+import { newFileSignal, newSqlSignal, sqlQueryWriteError, validateConnectionSettings } from './monitoring-settings.mjs';
 import { defaultFlowTypes } from './flow-types.mjs';
 import { sqlSignalSample } from './sql-signal-sample.mjs';
 import { sampleFlowQuery } from './flow-sample-query.mjs';
@@ -159,6 +159,56 @@ test('Generated SQL sample is saved and substituted for monitoring', async t => 
   assert.doesNotMatch(executed, /\{(?:ExpectedFrequencyInMin|OverdueWhenNothingInMin|LastUTCTimeStamp)\}/);
 });
 
+test('SQL signal queries may only change table variables and temp tables', () => {
+  for (const query of [
+    sqlSignalSample,
+    'DECLARE @t TABLE (id int); INSERT INTO @t SELECT 1; INSERT @t VALUES (2); UPDATE @t SET id = 3; DELETE FROM @t; DELETE @t; SELECT * FROM @t;',
+    'CREATE TABLE #work (id int); INSERT INTO #work SELECT id FROM dbo.Orders; UPDATE TOP (5) #work SET id = 0; DELETE TOP (1) FROM [#work]; TRUNCATE TABLE #work;',
+    'SELECT id INTO #copy FROM dbo.Orders; SELECT id INTO ##shared FROM dbo.Orders; INSERT tempdb..#copy VALUES (1);',
+    'UPDATE w SET id = o.id FROM #work AS w JOIN dbo.Orders o ON o.id = w.id; DELETE w FROM #work w;',
+    '/* outer /* nested */ still a comment */ UPDATE #work SET id = 1;',
+    'MERGE #work AS t USING dbo.Orders AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET id = s.id WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id) WHEN NOT MATCHED BY SOURCE THEN DELETE;',
+    "DELETE FROM #t OUTPUT deleted.id INTO @log; SELECT 'DELETE FROM dbo.Orders' AS Note; -- UPDATE dbo.Orders SET id = 1\n/* INSERT INTO dbo.Orders */ SELECT [Update], [Delete] FROM dbo.Audit;",
+    'DECLARE c CURSOR FOR SELECT id FROM dbo.Orders; FETCH NEXT FROM c INTO @id;'
+  ]) assert.equal(sqlQueryWriteError(query), null, query);
+  for (const [query, statement] of [
+    ['INSERT INTO dbo.Orders VALUES (1)', 'INSERT INTO dbo.Orders'],
+    ['insert Orders values (1)', 'INSERT Orders'],
+    ['UPDATE [dbo].[Orders] SET Status = 1', 'UPDATE [dbo].[Orders]'],
+    ['DELETE FROM Orders WHERE id = 1', 'DELETE Orders'],
+    ['DELETE TOP (10) Orders', 'DELETE Orders'],
+    ['UPDATE o SET Status = 1 FROM dbo.Orders o JOIN #work w ON w.id = o.id', 'UPDATE o'],
+    ['SELECT * FROM #work AS o; UPDATE o SET Status = 1 FROM dbo.Orders o', 'UPDATE o'],
+    ['UPDATE o SET Status = 1 FROM dbo.Orders o; SELECT * FROM #work AS o', 'UPDATE o'],
+    ['UPDATE o SET Status = 1 SELECT * FROM #work AS o', 'UPDATE o'],
+    ['DELETE FROM [@physical]', 'DELETE [@physical]'],
+    ['SELECT * INTO dbo.Copy FROM dbo.Orders', 'INTO dbo.Copy'],
+    ['DELETE FROM #t OUTPUT deleted.id INTO dbo.Log', 'INTO dbo.Log'],
+    ['MERGE INTO dbo.Orders AS t USING #s AS s ON 1 = 0 WHEN NOT MATCHED THEN INSERT VALUES (1);', 'MERGE INTO dbo.Orders'],
+    ['MERGE dbo.Orders AS t USING #s AS s ON 1 = 0 WHEN MATCHED THEN DELETE;', 'MERGE dbo.Orders'],
+    ['TRUNCATE TABLE dbo.Orders', 'TRUNCATE dbo.Orders']
+  ]) assert.match(sqlQueryWriteError(query) || '', new RegExp(`\\(${statement.replace(/[.[\]()]/g, '\\$&')}\\)`), query);
+  assert.match(sqlQueryWriteError('DELETE FROM (SELECT * FROM dbo.Orders) AS d'), /target cannot be verified/);
+});
+
+test('Saving rejects new SQL signal queries that change physical tables but keeps existing ones', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'signal-sql-write-'));
+  t.after(() => rm(directory, { recursive:true, force:true }));
+  const file = join(directory, 'configuration.json');
+  const sqlConnection = { id:'erp', name:'ERP', server:'SQL', database:'DB', timeout:30, authentication:'Windows (service account)', username:'' };
+  const legacy = { ...newSqlSignal(), code:'LEGACY', connectionId:'erp', query:'DELETE FROM dbo.Log; SELECT 1;' };
+  await writeFile(file, JSON.stringify({ connection:{ timeout:30 }, paths:[], flowChecks:[], sqlConnections:[sqlConnection], sqlSignals:[legacy] }));
+  const api = await serveConfiguration(t, file, { platform:'win32' });
+  const config = { connection:{ timeout:30 }, paths:[], flowChecks:[], sqlConnections:[sqlConnection], sqlSignals:[legacy] };
+  assert.equal((await api.save(config)).status, 200);
+  const duplicate = await api.save({ ...config, sqlSignals:[legacy, { ...legacy, code:'DUPLICATE' }] });
+  assert.equal(duplicate.status, 400);
+  const blocked = await api.save({ ...config, sqlSignals:[legacy, { ...legacy, code:'NEW', query:'UPDATE dbo.Orders SET id = 1' }] });
+  assert.equal(blocked.status, 400);
+  assert.match((await blocked.json()).message, /Signal "NEW".*UPDATE dbo\.Orders/);
+  assert.equal((await api.save({ ...config, sqlSignals:[legacy, { ...legacy, code:'NEW', query:'UPDATE #t SET id = 1' }] })).status, 200);
+});
+
 test('Run Query executes an unsaved SQL signal query and reports the tile status', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'signal-sql-run-'));
   t.after(() => rm(directory, { recursive:true, force:true }));
@@ -185,9 +235,19 @@ test('Run Query executes an unsaved SQL signal query and reports the tile status
   assert.match(unchecked.warning, /Status/);
   assert.deepEqual(unchecked.resultSets, resultSets);
 
+  for (const query of ['INSERT INTO dbo.Orders VALUES (1)', 'UPDATE dbo.Orders SET id = 1', 'DELETE FROM dbo.Orders']) {
+    const blocked = await run({ connection, query, frequency:0, overdue:0 });
+    assert.equal(blocked.status, 400);
+    assert.match((await blocked.json()).message, /must not change physical tables/);
+  }
+  assert.equal(calls.length, 2);
+  const scratchQuery = 'INSERT INTO @items VALUES (1); UPDATE #items SET id = 2; DELETE FROM #items;';
+  assert.equal((await run({ connection, query:scratchQuery, frequency:0, overdue:0 })).status, 200);
+  assert.equal(calls[2].parameters.query, scratchQuery);
+
   assert.equal((await run({ connection, query:'  ', frequency:0, overdue:0 })).status, 400);
   assert.equal((await run({ connection:{ ...connection, authentication:'SQL account', username:'sa' }, query:'SELECT 1', frequency:0, overdue:0 })).status, 400);
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 3);
 });
 
 test('SQL monitoring runs the configured query and reports its status independently of file signals', async t => {

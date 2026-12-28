@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { monitoringColours, monitoringDirections, monitoringGroups, newSqlSignal, validateSqlSignals } from '../monitoring-settings.mjs';
+import { monitoringColours, monitoringDirections, monitoringGroups, newSqlSignal, sqlQueryWriteError, validateSqlSignals } from '../monitoring-settings.mjs';
 import { sqlSignalSample } from '../sql-signal-sample.mjs';
 import ResultTables from './ResultTables.jsx';
 
@@ -31,6 +31,8 @@ export default function SqlSignalSettings({ signals, connections, onChange, busy
     const id = ++runId.current;
     if (!connection) { setRun({ error:'Select a SQL Server connection first.' }); return; }
     if (!draft.query.trim()) { setRun({ error:'Enter a SQL query to run.' }); return; }
+    const writeError = sqlQueryWriteError(draft.query);
+    if (writeError) { setRun({ error:writeError }); return; }
     setRun({ running:true });
     try {
       const response = await fetch('/api/admin/run-sql-signal-query', {
@@ -52,6 +54,8 @@ export default function SqlSignalSettings({ signals, connections, onChange, busy
     setEditing(current => ({ ...current, draft:{ ...current.draft, [field]:value } }));
   };
   const save = () => {
+    const writeError = sqlQueryWriteError(editing.draft.query);
+    if (writeError) { setError(writeError); return; }
     const updated = [...signals];
     if (editing.index === null) updated.push(editing.draft); else updated[editing.index] = editing.draft;
     const validation = validateSqlSignals(updated, connections);
@@ -97,6 +101,7 @@ export default function SqlSignalSettings({ signals, connections, onChange, busy
           if (!editing.draft.query.trim() || window.confirm('Replace the current SQL query with the sample script?')) set('query', sqlSignalSample);
         }}>Generate Sample Script</button><button type="button" className="refresh-button" disabled={run?.running} onClick={runQuery}>Run Query</button></div></div>
         <textarea id="sql-signal-query" className="sql-query-input" rows={8} maxLength={1000000} value={editing.draft.query} onChange={event => set('query',event.target.value)}/>
+        <p className="monitoring-hint">Save and Run Query reject direct writes to physical tables. Writes to table variables and temporary tables are allowed. Dynamic SQL and stored procedures are not inspected.</p>
         <p className="monitoring-hint">Run Query executes the query now against the selected connection, including any side effects, and shows the results.</p>
         <p className="monitoring-hint">Use {'{ExpectedFrequencyInMin}'} and {'{OverdueWhenNothingInMin}'} for the configured minute values.</p>
         <p className="monitoring-hint">Use {"'{LastUTCTimeStamp}'"} for the UTC timestamp at the start of the selected monitoring time window, for example: {"WHERE CreateDT >= '{LastUTCTimeStamp}'"}. Last 6 hours uses the time six hours before query execution.</p>

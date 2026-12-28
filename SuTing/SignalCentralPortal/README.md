@@ -148,6 +148,12 @@ and are preserved, but are no longer editable. The connection is referenced by i
 stable ID, so renaming it preserves the association. Remove or reassign all
 signals using a connection before deleting it. Existing stored procedure
 settings are converted to `EXEC` queries on read and persisted on the next save.
+The SQL signal editor's **Save** and **Run Query** check direct SQL statements for writes to
+physical tables; writes to table variables and temporary tables are allowed.
+Existing queries remain usable until edited, but the editor requires a query
+to pass this check before saving it. The check cannot inspect stored procedures
+or dynamic SQL, and is not a security boundary: use SQL Server permissions to
+restrict physical-table writes.
 **Run Query** (beside **Generate Sample Script**) immediately executes the
 editor's current, unsaved query against the selected connection (including
 unsaved connection edits) and shows every result table in a popup, together with
@@ -262,6 +268,7 @@ status and its failure messages follow the selected **Failed when** rule: a
 matching file in an Error path, a file older than the maximum WIP time, a parse
 error, or any of these. Expected frequency is stored but does not independently
 change the status; the separate overdue interval controls Overdue status.
+WIP and overdue messages include their configured thresholds in minutes.
 JSON, XML, CSV and HTML are checked for syntax; TXT
 has no syntax validation. HTML is checked as a complete HTML document. Zero
 disables each timing rule. If no file arrived within the overdue interval, the
