@@ -19,7 +19,7 @@ const header = `/* =============================================================
      Workspace > Flow Checking. Enabled checks of the flow type run in the order
      listed here; the result cards are linked by arrows in that order.
    - Runs on the SQL Server connection selected above, using that connection's
-     database, account and timeout. Click "Save configuration" before testing.
+     database, account and timeout. Use "Run Query" to try it before saving.
 
 ${commonParameter}
 `;
@@ -57,8 +57,8 @@ const tableSample = `${header}
      drill-downs.
 
    TAKE NOTE
-   - Use read-only SELECT statements. The query runs with the connection
-     account's permissions and is not restricted to reads.
+   - Use read-only SELECT statements. Run Query and Save reject direct writes to
+     physical tables (table variables and temp tables are allowed).
    - Keep it fast: filter on indexed columns and finish within the connection
      timeout. Add WITH (NOLOCK) only if reading uncommitted data is acceptable.
    - Up to five checks run at the same time. Do not rely on other checks'

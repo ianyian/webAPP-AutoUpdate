@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import MonitoringSettings from './MonitoringSettings.jsx';
 import Monitoring from './Monitoring.jsx';
 import FlowResultTables from './ResultTables.jsx';
+import FlowQueryRun from './FlowQueryRun.jsx';
 import AppUpdate, { VersionBadge } from './AppUpdate.jsx';
 import FileBrowser from './FileBrowser.jsx';
 import { defaultFlowTypeId, defaultFlowTypes } from '../flow-types.mjs';
@@ -319,7 +320,9 @@ const adminSections=[
 
 function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {}) {
   const [draggedFlow,setDraggedFlow]=useState(null);
-  const [collapsedFlowTypes,setCollapsedFlowTypes]=useState({});
+  const [flowTypeChoice,setFlowTypeChoice]=useState('');
+  const [flowCheckChoice,setFlowCheckChoice]=useState(null);
+  const [flowSearch,setFlowSearch]=useState('');
   const [section,setSection]=useState('signals');
   const [filesOpened,setFilesOpened]=useState(false);
   const [fileChanged,setFileChanged]=useState(false);
@@ -426,7 +429,34 @@ function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {})
     const next=[...flowChecks];
     const [check]=next.splice(from,1);
     next.splice(to,0,check);
+    // Keep the editor on the same check after the positions change.
+    const open=selectedCheck.index;
+    setFlowCheckChoice(open===from?to:from<open&&to>=open?open-1:from>open&&to<=open?open+1:open);
     updateFlowChecks(next);
+  };
+  const selectedType=flowTypes.find(type=>type.id===flowTypeChoice)||flowTypes[0];
+  const typeChecks=flowChecks.map((check,index)=>({check,index}))
+    .filter(({check})=>(check.flowTypeId??defaultFlowTypeId)===selectedType?.id)
+    .map((entry,position)=>({...entry,position:position+1}));
+  const selectedCheck=typeChecks.find(entry=>entry.index===flowCheckChoice)||typeChecks[0];
+  const listedChecks=typeChecks.filter(({check})=>`${check.name}\n${check.query}\n${sqlConnections.find(item=>item.id===check.connectionId)?.name||''}`.toLowerCase().includes(flowSearch.trim().toLowerCase()));
+  const missingFlowFields=check=>[
+    !check.name.trim()&&'name',
+    !sqlConnections.some(item=>item.id===check.connectionId)&&'SQL connection',
+    !check.query.trim()&&'SQL query',
+    check.checkFileExists&&!check.filePath?.trim()&&'network path',
+    check.checkFileExists&&check.impersonationId==='__select__'&&'file-based impersonation'
+  ].filter(Boolean);
+  const addFlowCheck=()=>{
+    setFlowCheckChoice(flowChecks.length);
+    setFlowSearch('');
+    updateFlowChecks([...flowChecks,{flowTypeId:selectedType.id,name:'',connectionId:'',query:'',enabled:true,checkFileExists:false,filePath:'',impersonationId:''}]);
+  };
+  const removeFlowCheck=index=>{
+    const rest=typeChecks.filter(entry=>entry.index!==index);
+    const next=rest.find(entry=>entry.index>index)||rest[rest.length-1];
+    setFlowCheckChoice(next?next.index-(next.index>index?1:0):null);
+    updateFlowChecks(flowChecks.filter((_,i)=>i!==index));
   };
   const generateSampleQuery=index=>{
     const check=flowChecks[index];
@@ -447,6 +477,8 @@ function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {})
   const addFlowType=()=>{
     const bytes=globalThis.crypto.getRandomValues(new Uint8Array(16));
     const id=Array.from(bytes,byte=>byte.toString(16).padStart(2,'0')).join('');
+    setFlowTypeChoice(id);
+    setFlowSearch('');
     updateFlowTypes([...flowTypes,{id,name:'',description:''}]);
   };
   const saveConfiguration=async()=>{
@@ -603,22 +635,37 @@ function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {})
           <div id="admin-flows">
           <p className="flow-note">SQL Server connections are managed under Signals and connections. Each flow check uses the selected connection's server, database, authentication and timeout.</p>
           {flowTypes.length===0&&<p className="flow-check-empty">No flow types configured.</p>}
-          {flowTypes.map((type,typeIndex)=><section className="flow-type" key={type.id}>
-          <div className="flow-check-heading flow-type-heading"><h3>{type.name||'New flow type'}</h3><span className="flow-count">{flowChecks.filter(check=>(check.flowTypeId??defaultFlowTypeId)===type.id).length} checks</span><button className="add-button" disabled={busy} onClick={()=>{setCollapsedFlowTypes(current=>({...current,[type.id]:false}));updateFlowChecks([...flowChecks,{flowTypeId:type.id,name:'',connectionId:'',query:'',enabled:true,checkFileExists:false,filePath:'',impersonationId:''}])}}>+ Add flow check</button><button className="text-button" disabled={busy} onClick={()=>{
-            if(flowChecks.some(check=>(check.flowTypeId??defaultFlowTypeId)===type.id)){setSaveMessage('Remove the checks in this flow type before removing it.');return}
+          {flowTypes.map((type,typeIndex)=>type===selectedType&&<section className="flow-type" key={type.id}>
+          <div className="flow-check-heading flow-type-heading"><select className="flow-type-picker" aria-label="Flow type to edit" value={type.id} onChange={event=>{setFlowTypeChoice(event.target.value);setFlowCheckChoice(null);setFlowSearch('')}}>{flowTypes.map(item=><option key={item.id} value={item.id}>{item.name||'New flow type'}</option>)}</select><span className="flow-count">{typeChecks.length} checks</span><button className="text-button" disabled={busy} onClick={()=>{
+            if(typeChecks.length){setSaveMessage('Remove the checks in this flow type before removing it.');return}
             updateFlowTypes(flowTypes.filter(item=>item.id!==type.id));
-          }}>Remove flow type</button><button type="button" className="card-toggle" aria-label={`${collapsedFlowTypes[type.id]?'Expand':'Collapse'} flow type ${type.name||'New flow type'}`} aria-expanded={!collapsedFlowTypes[type.id]} aria-controls={`flow-type-${type.id}`} onClick={()=>setCollapsedFlowTypes(current=>({...current,[type.id]:!current[type.id]}))}><Icon name="chevron" size={18}/></button></div>
-          <div id={`flow-type-${type.id}`} hidden={!!collapsedFlowTypes[type.id]}>
+          }}>Remove flow type</button></div>
+          <div id={`flow-type-${type.id}`}>
           <div className="form-grid"><label>Flow type<input aria-label={`Flow type ${typeIndex+1}`} maxLength={200} value={type.name} disabled={busy} onChange={event=>updateFlowTypes(flowTypes.map(item=>item.id===type.id?{...item,name:event.target.value}:item))}/></label><label>Description<input aria-label={`Flow type description ${typeIndex+1}`} maxLength={500} value={type.description} disabled={busy} onChange={event=>updateFlowTypes(flowTypes.map(item=>item.id===type.id?{...item,description:event.target.value}:item))}/></label></div>
-          {!flowChecks.some(check=>(check.flowTypeId??defaultFlowTypeId)===type.id)&&<p className="flow-check-empty">No flow checks configured.</p>}
-          {flowChecks.map((check,index)=>(check.flowTypeId??defaultFlowTypeId)===type.id&&<div className={`flow-check-entry ${draggedFlow===index?'dragging':''}`} data-flow-index={index} key={index}>
-            <div className="flow-check-heading"><button type="button" className="flow-drag-handle" disabled={busy} aria-label={`Reorder flow check ${index+1}`} title="Drag to reorder, or use Up and Down arrow keys" onPointerDown={event=>{if(event.button!==0)return;event.currentTarget.setPointerCapture(event.pointerId);setDraggedFlow(index)}} onPointerUp={event=>{if(draggedFlow===null)return;const target=document.elementFromPoint(event.clientX,event.clientY)?.closest('[data-flow-index]');if(target)moveFlowCheck(draggedFlow,Number(target.dataset.flowIndex));setDraggedFlow(null)}} onPointerCancel={()=>setDraggedFlow(null)} onLostPointerCapture={()=>setDraggedFlow(null)} onKeyDown={event=>{if(event.key==='ArrowUp'||event.key==='ArrowDown'){event.preventDefault();moveFlowCheck(index,index+(event.key==='ArrowUp'?-1:1))}}}>⋮⋮</button><strong>Flow check {index+1}{check.name.trim()&&<span className="flow-check-name"> · {check.name}</span>}</strong><label className="flow-enable"><input type="checkbox" aria-label={`Enable flow check ${index+1}`} checked={check.enabled} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,enabled:event.target.checked}:item))}/>Enable</label><button className="text-button" disabled={busy} aria-label={`Remove flow check ${index+1}`} onClick={()=>updateFlowChecks(flowChecks.filter((_,i)=>i!==index))}>Remove</button></div>
+          <div className="flow-master">
+          <div className="flow-list">
+            {typeChecks.length>0&&<input type="search" className="list-search" aria-label="Search flow checks" placeholder="Search flow checks…" value={flowSearch} onChange={event=>setFlowSearch(event.target.value)}/>}
+            {typeChecks.length===0&&<p className="flow-check-empty">No flow checks configured.</p>}
+            {typeChecks.length>0&&listedChecks.length===0&&<p className="flow-check-empty">No flow checks match the search.</p>}
+            <ol>{listedChecks.map(({check,index,position})=>{
+              const missing=missingFlowFields(check);
+              return <li className={`flow-list-row${index===selectedCheck.index?' selected':''}${draggedFlow===index?' dragging':''}`} data-flow-index={index} key={index}>
+                <button type="button" className="flow-drag-handle" disabled={busy} aria-label={`Reorder flow check ${index+1}`} title="Drag to reorder, or use Up and Down arrow keys" onPointerDown={event=>{if(event.button!==0)return;event.currentTarget.setPointerCapture(event.pointerId);setDraggedFlow(index)}} onPointerUp={event=>{if(draggedFlow===null)return;const target=document.elementFromPoint(event.clientX,event.clientY)?.closest('[data-flow-index]');if(target)moveFlowCheck(draggedFlow,Number(target.dataset.flowIndex));setDraggedFlow(null)}} onPointerCancel={()=>setDraggedFlow(null)} onLostPointerCapture={()=>setDraggedFlow(null)} onKeyDown={event=>{if(event.key==='ArrowUp'||event.key==='ArrowDown'){event.preventDefault();moveFlowCheck(index,index+(event.key==='ArrowUp'?-1:1))}}}>⋮⋮</button>
+                <button type="button" className="flow-list-item" aria-current={index===selectedCheck.index?'true':undefined} onClick={()=>setFlowCheckChoice(index)}><span>{position}</span><span className="flow-list-name">{check.name.trim()||'Unnamed check'}</span>{!check.enabled&&<span className="flow-count">Off</span>}{missing.length>0&&<span className="flow-list-warning" role="img" aria-label={`Missing ${missing.join(', ')}`} title={`Missing ${missing.join(', ')}`}>⚠</span>}</button>
+              </li>;
+            })}</ol>
+            <button type="button" className="add-button" disabled={busy} onClick={addFlowCheck}>+ Add flow check</button>
+          </div>
+          {typeChecks.filter(entry=>entry===selectedCheck).map(({check,index,position})=><div className="flow-check-entry" key={index}>
+            <div className="flow-check-heading"><strong>Flow check {position}{check.name.trim()&&<span className="flow-check-name"> · {check.name}</span>}</strong><label className="flow-enable"><input type="checkbox" aria-label={`Enable flow check ${index+1}`} checked={check.enabled} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,enabled:event.target.checked}:item))}/>Enable</label><button className="text-button" disabled={busy} aria-label={`Remove flow check ${index+1}`} onClick={()=>removeFlowCheck(index)}>Remove</button></div>
+            {missingFlowFields(check).length>0&&<p className="flow-impersonation-hint flow-list-warning">⚠ Missing {missingFlowFields(check).join(', ')}</p>}
             <div className="form-grid">
               <label>Flow Checking Name<input aria-label={`Flow Checking Name ${index+1}`} maxLength={200} value={check.name} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,name:event.target.value}:item))}/></label>
               <label>SQL Server connection<select aria-label={`SQL Server connection ${index+1}`} value={check.connectionId||''} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,connectionId:event.target.value}:item))}><option value="">Select a SQL Server connection</option>{sqlConnections.map(connection=><option key={connection.id} value={connection.id}>{connection.name}</option>)}</select></label>
             </div>
             <div className="flow-query-actions"><button type="button" className="add-button flow-sample-button" disabled={busy} aria-label={`Generate Sample SQL Query for flow check ${index+1}`} onClick={()=>generateSampleQuery(index)}>Generate Sample SQL Query</button><span>Inserts a commented example that explains the @sn parameter, how results are displayed, drill-down and things to take note of. It follows the "check file exists in path" setting below; save configuration to keep it.</span></div>
-            <label className="flow-query-label">SQL Query<textarea spellCheck={false} aria-label={`SQL Query ${index+1}`} rows={6} value={check.query} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,query:event.target.value}:item))}/></label>
+            <label className="flow-query-label">SQL Query<textarea spellCheck={false} aria-label={`SQL Query ${index+1}`} rows={14} value={check.query} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,query:event.target.value}:item))}/></label>
+            <div className="flow-query-actions"><FlowQueryRun label={`Run Query for flow check ${index+1}`} name={check.name} query={check.query} connection={sqlConnections.find(connection=>connection.id===check.connectionId)} checkFileExists={check.checkFileExists} disabled={busy}/><span>Run Query and Save configuration reject direct writes to physical tables. Table variables and temporary tables are allowed. Dynamic SQL and stored procedures are not inspected.</span></div>
             <label className="flow-file-toggle"><input type="checkbox" checked={check.checkFileExists} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,checkFileExists:event.target.checked}:item))}/>check file exists in path</label>
             {check.checkFileExists&&<label className="flow-query-label">Network path<input aria-label={`File network path ${index+1}`} maxLength={200} value={check.filePath} disabled={busy} placeholder="\\server\share" onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,filePath:event.target.value}:item))}/></label>}
             {check.checkFileExists&&<label className="flow-file-toggle"><input type="checkbox" aria-label={`Use file-based impersonation ${index+1}`} checked={Boolean(check.impersonationId)} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,impersonationId:event.target.checked?(fileImpersonations[0]?.id||'__select__'):''}:item))}/>use file-based impersonation to access the path</label>}
@@ -626,6 +673,7 @@ function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {})
             {check.checkFileExists&&check.impersonationId&&<label className="flow-query-label">File-based impersonation<select aria-label={`File-based impersonation ${index+1}`} value={check.impersonationId} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,impersonationId:event.target.value}:item))}><option value="__select__">Select a file-based impersonation</option>{fileImpersonations.map(account=><option key={account.id} value={account.id}>{account.name}</option>)}</select></label>}
             {check.checkFileExists&&check.impersonationId&&fileImpersonations.length===0&&<p className="flow-impersonation-hint">No file-based impersonations configured. Add one under Signals and connections → Connections first.</p>}
           </div>)}
+          </div>
           </div>
           </section>)}
           </div>

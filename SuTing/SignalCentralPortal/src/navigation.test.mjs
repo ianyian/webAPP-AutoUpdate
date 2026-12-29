@@ -22,7 +22,7 @@ function renderPage(hash, adUser='') {
   const location = { hash };
   let root;
   const context = vm.createContext({
-    validateFileSignals, validateFtpSignals, validateSftpSignals, validateSqlSignals, defaultFlowTypeId, defaultFlowTypes, MonitoringSettings: () => null, AppUpdate: () => null, FileBrowser: () => null, Monitoring: () => null, describeChanges, Settings: () => null, watchTheme: () => () => {}, VersionBadge: () => null, Monitoring: () => React.createElement('h1', null, 'Signals'),
+    validateFileSignals, validateFtpSignals, validateSftpSignals, validateSqlSignals, defaultFlowTypeId, defaultFlowTypes, MonitoringSettings: () => null, AppUpdate: () => null, FileBrowser: () => null, Monitoring: () => null, describeChanges, Settings: () => null, watchTheme: () => () => {}, VersionBadge: () => null, FlowQueryRun: () => null, Monitoring: () => React.createElement('h1', null, 'Signals'),
     React: {
       ...React,
       createElement(type, props, ...children) {
@@ -97,7 +97,8 @@ test('Connection editors render portable credential prompts without affecting th
     },
     structuredClone, monitoringGroups, monitoringDirections, monitoringFormats, monitoringRoles, monitoringFailures, monitoringColours,
     sqlAuthentications, sftpAuthentications, newFileSignal, newFtpSignal, newSftpSignal, validateFileSignals, validateFtpSignals, validateSftpSignals,
-    SqlSignalSettings: () => null
+    SqlSignalSettings: () => null,
+    SearchableList: ({ items, children }) => children(items.map((item, index) => ({ item, index })))
   });
   vm.runInContext(compiled.code, context);
   const component = vm.runInContext('MonitoringSettings', context);
@@ -163,7 +164,7 @@ function componentControls(fetch, configuration = {
   const confirmations = [];
   let confirmResult = true;
   const context = vm.createContext({
-    validateFileSignals, validateFtpSignals, validateSftpSignals, validateSqlSignals, defaultFlowTypeId, defaultFlowTypes, sampleFlowQuery, MonitoringSettings: () => null, AppUpdate: () => null, FileBrowser: () => null, Monitoring: () => null, describeChanges, VersionBadge: () => null,
+    validateFileSignals, validateFtpSignals, validateSftpSignals, validateSqlSignals, defaultFlowTypeId, defaultFlowTypes, sampleFlowQuery, FlowQueryRun: () => null, MonitoringSettings: () => null, AppUpdate: () => null, FileBrowser: () => null, Monitoring: () => null, describeChanges, VersionBadge: () => null,
     React,
     AbortController,
     useState(initial) {
@@ -243,7 +244,9 @@ test('File exists checks can choose a file-based impersonation from the configur
   });
   await render.ready();
   const find = label => render().nodes.find(node => node.props?.['aria-label'] === label);
+  const openCheck = position => render().nodes.filter(node => node.props?.className === 'flow-list-item')[position - 1].props.onClick();
   assert.equal(find('Use file-based impersonation 1'), undefined, 'Only shown when "check file exists in path" is enabled');
+  openCheck(2);
   assert.equal(find('Use file-based impersonation 2').props.checked, false);
   assert.equal(find('File-based impersonation 2'), undefined);
   assert.match(render().html, /accessed with the API service account/);
@@ -267,8 +270,9 @@ test('Generate Sample SQL Query fills each flow check and confirms before replac
     ]
   });
   await render.ready();
+  const openCheck = position => render().nodes.filter(node => node.props?.className === 'flow-list-item')[position - 1].props.onClick();
   const textarea = (nodes, number) => nodes.find(node => node.props?.['aria-label'] === `SQL Query ${number}`);
-  const generate = number => render().nodes.find(node => node.props?.['aria-label'] === `Generate Sample SQL Query for flow check ${number}`);
+  const generate = number => { openCheck(number); return render().nodes.find(node => node.props?.['aria-label'] === `Generate Sample SQL Query for flow check ${number}`); };
   assert.ok(generate(1), 'Each flow check has a Generate Sample SQL Query button');
   assert.match(render().html, />Generate Sample SQL Query</);
 

@@ -90,7 +90,8 @@ th{font-size:11px;color:#748096}td{font-size:13px;color:#384255}
 .flow-checking-panel .flow-check-entry>.flow-query-actions{display:flex;align-items:center;gap:12px;margin:14px 14px 0}
 .flow-checking-panel .flow-check-entry>.flow-impersonation-hint{margin:6px 14px 0;font-size:12px;opacity:.75}
 .flow-checking-panel .flow-query-label select{height:38px;border:1px solid #dde3ea;border-radius:7px;padding:0 10px;background:#fff;color:#59677a;font-size:13px;text-transform:none;letter-spacing:0}
-.flow-query-actions .flow-sample-button{flex:none}
+.flow-query-actions .flow-sample-button,.flow-query-actions>button{flex:none}
+.flow-run-form{display:flex;align-items:flex-end;gap:12px;margin:12px 0;& label{display:grid;gap:6px;flex:1;max-width:420px}}
 .flow-query-actions span{font-size:12px;opacity:.75}
 .flow-checking-panel .flow-check-entry>:last-child{margin-bottom:14px}
 .flow-check-name{font-weight:500;color:#748096}

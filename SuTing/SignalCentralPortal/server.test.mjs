@@ -250,6 +250,40 @@ test('Run Query executes an unsaved SQL signal query and reports the tile status
   assert.equal(calls.length, 3);
 });
 
+test('Flow check Run Query and save reject physical table writes', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'flow-sql-run-'));
+  t.after(() => rm(directory, { recursive:true, force:true }));
+  const file = join(directory, 'configuration.json');
+  const sqlConnection = { id:'erp', name:'ERP', server:'SQL', database:'DB', timeout:30, authentication:'Windows (service account)', username:'' };
+  const legacy = { name:'Legacy', connectionId:'erp', query:'DELETE FROM dbo.Log; SELECT @sn;' };
+  const base = { connection:{ timeout:30 }, paths:[], sqlConnections:[sqlConnection], sqlSignals:[] };
+  await writeFile(file, JSON.stringify({ ...base, flowChecks:[legacy] }));
+  const calls = [];
+  const resultSets = [{ columns:['Serial'], rows:[['SN1']] }];
+  const api = await serveConfiguration(t, file, { platform:'win32',
+    sqlOperation:async (connection, operation, parameters) => { calls.push({ operation, parameters }); return JSON.stringify({ hasRecords:true, resultSets }); } });
+  const url = `http://127.0.0.1:${api.server.address().port}/api/admin/run-flow-query`;
+  const run = body => fetch(url, { method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify(body) });
+
+  const scratch = 'INSERT INTO @items VALUES (@sn); SELECT * FROM @items';
+  const response = await run({ connection:sqlConnection, query:scratch, serialNumber:' SN1 ' });
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).resultSets, resultSets);
+  assert.equal(calls[0].operation, 'flow');
+  assert.equal(calls[0].parameters.query, scratch);
+  assert.equal(calls[0].parameters.serialNumber, 'SN1');
+  const blockedRun = await run({ connection:sqlConnection, query:'UPDATE dbo.Orders SET id = 1', serialNumber:'SN1' });
+  assert.equal(blockedRun.status, 400);
+  assert.match((await blockedRun.json()).message, /must not change physical tables/);
+  assert.equal((await run({ connection:sqlConnection, query:'SELECT 1', serialNumber:' ' })).status, 400);
+  assert.equal(calls.length, 1);
+
+  assert.equal((await api.save({ ...base, flowChecks:[legacy] })).status, 200);
+  const blocked = await api.save({ ...base, flowChecks:[legacy, { ...legacy, name:'New', query:'UPDATE dbo.Orders SET id = 1' }] });
+  assert.equal(blocked.status, 400);
+  assert.match((await blocked.json()).message, /Flow check "New".*UPDATE dbo\.Orders/);
+});
+
 test('SQL monitoring runs the configured query and reports its status independently of file signals', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'signal-sql-monitoring-'));
   t.after(() => rm(directory, { recursive:true, force:true }));

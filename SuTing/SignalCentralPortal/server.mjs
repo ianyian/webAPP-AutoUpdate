@@ -185,6 +185,19 @@ function keepLocalConnections(imported, local) {
   };
 }
 
+// First new or changed query that writes to a physical table; unchanged saved queries are not rechecked.
+function newSqlWriteError(items, savedItems) {
+  const saved = new Map();
+  for (const item of savedItems || []) saved.set(item?.query, (saved.get(item?.query) || 0) + 1);
+  for (const item of items) {
+    const remaining = saved.get(item.query) || 0;
+    if (remaining) { saved.set(item.query, remaining - 1); continue; }
+    const error = sqlQueryWriteError(item.query);
+    if (error) return { item, error };
+  }
+  return null;
+}
+
 function migrateSqlSignal(signal) {
   if (!signal || typeof signal !== 'object' || signal.query !== undefined || typeof signal.procedure !== 'string') return signal;
   const { procedure, ...rest } = signal;
@@ -710,6 +723,31 @@ app.post('/api/admin/run-sql-signal-query', async (req, res) => {
   }
 });
 
+app.post('/api/admin/run-flow-query', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const { connection, query, serialNumber } = req.body || {};
+  if (typeof query !== 'string' || !query.trim() || query.length > 1000000) {
+    return res.status(400).json({ success: false, message: 'Enter a SQL query to run.' });
+  }
+  if (typeof serialNumber !== 'string' || !serialNumber.trim()) {
+    return res.status(400).json({ success: false, message: 'Enter a Serial Number.' });
+  }
+  const writeError = sqlQueryWriteError(query);
+  if (writeError) return res.status(400).json({ success: false, message: writeError });
+  try {
+    const staged = await stagedSqlConnection(connection);
+    if (staged.message) return res.status(staged.status).json({ success: false, message: staged.message });
+    const result = JSON.parse(await sqlOperation(staged.connection, 'flow', {
+      ...staged.credentials, query, serialNumber: serialNumber.trim(), includeRows: true
+    }));
+    if (!validResultSets(result)) throw new Error('The query returned invalid result tables.');
+    res.json({ success: true, resultSets: result.resultSets, checkedAt: new Date().toISOString() });
+  } catch (error) {
+    console.error('Flow check query test failed:', error.message);
+    res.status(502).json({ success: false, message: error.message });
+  }
+});
+
 app.post('/api/admin/test-file-impersonation', async (req, res) => {
   const { id, username, password = '', path, requiresPassword } = req.body || {};
   if (typeof username !== 'string' || !username.trim() || username.length > 200 ||
@@ -1145,16 +1183,10 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
   const sqlSignalError = validateSqlSignals(sqlSignals, sqlConnections);
   if (sqlSignalError) return res.status(400).json({ success: false, message: sqlSignalError });
   // Queries saved before this rule existed keep working; new or changed queries are checked.
-  const savedSqlQueries = new Map();
-  for (const signal of savedConfiguration.sqlSignals || []) {
-    savedSqlQueries.set(signal?.query, (savedSqlQueries.get(signal?.query) || 0) + 1);
-  }
-  for (const signal of sqlSignals) {
-    const remaining = savedSqlQueries.get(signal.query) || 0;
-    if (remaining) savedSqlQueries.set(signal.query, remaining - 1);
-    const writeError = remaining ? null : sqlQueryWriteError(signal.query);
-    if (writeError) return res.status(400).json({ success: false, message: `Signal "${signal.code}": ${writeError}` });
-  }
+  const signalWrite = newSqlWriteError(sqlSignals, savedConfiguration.sqlSignals);
+  if (signalWrite) return res.status(400).json({ success: false, message: `Signal "${signalWrite.item.code}": ${signalWrite.error}` });
+  const flowWrite = newSqlWriteError(flowChecks, savedConfiguration.flowChecks);
+  if (flowWrite) return res.status(400).json({ success: false, message: `Flow check "${flowWrite.item.name.trim()}": ${flowWrite.error}` });
   const oldSqlSecrets = new Map((savedConfiguration.sqlConnections || []).map(item => [item.id, item._secret]));
   const oldSftpSecrets = new Map((savedConfiguration.sftpServers || []).map(item => [item.id, item._secret]));
   const oldFtpSecrets = new Map((savedConfiguration.ftpServers || []).map(item => [item.id, item._secret]));

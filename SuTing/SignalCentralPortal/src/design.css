@@ -260,6 +260,18 @@
   & .monitoring-list-heading{color:var(--soft);font-size:16px;& strong{font-weight:500}}
   & .monitoring-table{border:1px solid var(--line);border-radius:8px;background:var(--card);& table{min-width:0}&>p{margin:0;padding:18px;color:var(--soft)}}
   & .monitoring-table tr:first-child td{border-top:0}
+  & .monitoring-table :is(th,td):is(:first-child,:last-child){position:sticky;z-index:1}
+  & .monitoring-table :is(th,td):first-child{left:0;box-shadow:inset -1px 0 var(--line)}
+  & .monitoring-table :is(th,td):last-child{right:0;box-shadow:inset 1px 0 var(--line)}
+  & .monitoring-table td:is(:first-child,:last-child){background:var(--card)}
+  & .list-controls{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}
+  & :is(.list-search,.list-controls select){height:40px;padding:0 12px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink);font-size:15px}
+  & .list-search{width:min(360px,100%)}
+  & .list-empty{margin:0;padding:12px 2px;color:var(--soft)}
+  & .list-pager{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:8px 14px;margin-top:10px;color:var(--soft);font-size:15px;
+    &>span:first-child{margin-right:auto}
+    & select{height:34px;margin-left:6px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink)}
+    & button:disabled{opacity:.45;cursor:default}}
   & .connection-settings{padding:0}
   & .connection-settings-card{padding:16px;& h2{color:var(--ink);font-size:19px}}
   & .transfer-row{display:flex;align-items:center;flex-wrap:wrap;gap:12px 24px;margin-bottom:12px;padding:18px 20px;&>div{flex:1 1 280px}& p{margin:2px 0 0;color:var(--soft)}}
@@ -275,9 +287,22 @@
   & .flow-checking-panel #admin-flows{padding:0}
   & .flow-checking-panel :is(.flow-type,.flow-check-entry){border-color:var(--line);background:var(--card)}
   & .flow-checking-panel :is(.flow-type-heading,.flow-check-entry>.flow-check-heading){border-color:var(--line);background:var(--sunk);font-size:16px}
-  & .flow-checking-panel .flow-type-heading h3{color:var(--ink);font-size:18px}
+  & .flow-type-picker{min-height:40px;min-width:220px;max-width:100%;padding:0 12px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink);font-size:17px;font-weight:600}
+  & .flow-master{display:grid;grid-template-columns:minmax(230px,300px) minmax(0,1fr);align-items:start;gap:16px;margin-top:14px}
+  & .flow-checking-panel .flow-master>.flow-check-entry{margin-top:0;&>.form-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+  & .flow-list{display:flex;flex-direction:column;gap:8px;
+    & .list-search{width:100%}
+    & .flow-check-empty{margin:0}
+    & ol{max-height:65vh;overflow-y:auto;margin:0;padding:0;list-style:none}}
+  & .flow-list-row{display:flex;align-items:center;gap:6px;margin-bottom:6px;padding:4px 4px 4px 6px;border:1px solid var(--line);border-radius:6px;background:var(--card);
+    &.selected{border-color:var(--action);box-shadow:inset 3px 0 var(--action);background:var(--sunk)}
+    &.dragging{opacity:.5}}
+  & .flow-list-item{display:flex;flex:1;align-items:center;gap:8px;min-width:0;min-height:36px;border:0;background:none;color:var(--ink);font-size:15px;text-align:left;cursor:pointer}
+  & .flow-list-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  & .flow-checking-panel p.flow-list-warning,& .flow-list-warning{color:var(--failed-text)}
+  @media(max-width:900px){& .flow-master{grid-template-columns:minmax(0,1fr)}}
   & .flow-checking-panel .flow-enable{background:var(--ok-soft);color:var(--ink)}
-  & .flow-drag-handle,& .card-toggle{border-color:var(--line);background:var(--card);color:var(--soft)}
+  & .flow-drag-handle{border-color:var(--line);background:var(--card);color:var(--soft)}
   & .flow-search{flex-wrap:wrap;margin-bottom:16px}
   & .flow-canvas-scroll{border-color:var(--line);background:var(--ground)}
   & .flow-result{border-color:var(--line);&.matched{border-color:var(--ok);background:var(--ok);color:#fff}&.failed{border-color:var(--failed);background:var(--failed);color:#fff}&.no-records{background:var(--card);color:var(--ink)}& h2{color:inherit;font-size:19px}}

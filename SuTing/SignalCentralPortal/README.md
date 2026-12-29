@@ -37,7 +37,7 @@ through IIS; set `HOST=0.0.0.0` only when intentionally exposing Node directly.
 The foot of the menu shows the browser identity forwarded by IIS and the running version.
 Administration separately shows the API process account.
 
-**Flow checks** holds the queries used by Flow checking. Each flow check uses a named SQL Server connection. SQL Server signals use their own named connections and timeouts in **Signals and connections → Connections**. Existing configurations and imports containing the former server and database fields remain compatible; those fields are discarded when saved or exported.
+**Flow checks** holds the queries used by Flow checking. Choose a flow type to see its checks listed in running order; drag a check (or use the Up and Down keys on its handle) to reorder it, and select it to edit it. The list shows which checks are off or have missing details. Each flow check uses a named SQL Server connection. SQL Server signals use their own named connections and timeouts in **Signals and connections → Connections**. Existing configurations and imports containing the former server and database fields remain compatible; those fields are discarded when saved or exported.
 
 For a named SQL Server connection using Windows authentication, leave the username and password blank to use the API service account, or enter Windows credentials to impersonate that account for SQL operations. Impersonation uses an interactive Windows logon, so the account must be permitted to log on to the API host and must have access to the SQL Server and database. The password is protected with Windows DPAPI under the API service account. Remote browser users are not automatically impersonated.
 Administration displays the operating-system account running the API process. For remote visitors this is the host or service account, not the browser user's identity, and it does not indicate an authenticated Administrator role.
@@ -130,6 +130,12 @@ tile settings, file pattern and format, paths and their roles, and monitoring
 rules. The code and file name pattern are required. Tile group options are ERP,
 Customer, and Internal; directions are Inbound and Outbound; formats are XML,
 JSON, CSV, HTML, and TXT.
+
+Each signal and connection table has its own search box (matching names, codes,
+descriptions, servers, and paths; all words must match). Tables with more than
+10 rows are paged, with 10, 25, or 50 rows per page. Signal tables can also be
+filtered by group, direction, and enabled state, and keep the Signal and Edit
+columns in view when scrolled sideways.
 
 Record node/path and key field settings are no longer shown in the editor;
 previously saved values are preserved.
@@ -401,7 +407,20 @@ reset on a new search or when leaving the view.
 Write queries using an **unquoted `@sn` parameter**, for example
 `SELECT * FROM Units WHERE SerialNumber = @sn`. The serial number is bound as a
 Unicode SQL parameter, never substituted into query text. Saving in Admin still
-does not execute queries. Use trusted read-only queries and grant the API account
+does not execute queries.
+
+Each flow check has a **Run Query** button below SQL Query. It opens a popup
+where you enter a Serial Number and run the current query, including unsaved
+changes, against the selected connection. Every result table is shown; for a
+check with **check file exists in path**, the popup also shows the file name the
+query returned (the file itself is not looked for). It requires Portal Admin
+access.
+
+**Run Query** and **Save configuration** reject queries that insert, update,
+delete, merge or truncate physical tables, as for SQL Server signals; table
+variables and temporary tables are allowed. Saved queries are only rechecked
+once edited. The check cannot inspect stored procedures or dynamic SQL and is not
+a security boundary. Use trusted read-only queries and grant the API account
 only the required SELECT permissions; configured SQL executes with that account's
 permissions. SQL-only query results are sent to the browser running the search;
 avoid returning sensitive columns that users should not see. The SQL operation
