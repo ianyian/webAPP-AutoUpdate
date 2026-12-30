@@ -1,5 +1,7 @@
 # Signal Central
 
+For an illustrated guide to using and configuring the portal, see the [User Manual](USER-MANUAL.md).
+
 The API and the React page run in **one Node.js process on one port (3002)**. One command starts everything:
 
 | Command | Use | Open |
