@@ -30,7 +30,7 @@ export function isAllowedPortalAdmin(identity, allowedUsers) {
 }
 
 // Admin APIs that only Portal Admins may call, whatever the method.
-const adminOnlyPaths = new Set(['runtime-user', 'portal-admins', 'test-connection', 'test-sql-connection', 'test-sftp-server',
+const adminOnlyPaths = new Set(['runtime-user', 'portal-admins', 'connected-users', 'configuration-history', 'test-connection', 'test-sql-connection', 'test-sftp-server',
   'test-ftp-server', 'test-file-impersonation', 'run-sql-signal-query', 'run-flow-query'].map(name => `/api/admin/${name}`));
 
 export function createLocalAdminBoundary(configurationFile) {

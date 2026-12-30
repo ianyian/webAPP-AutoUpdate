@@ -98,7 +98,7 @@ async function backup(dataDir, rootId, rel, absolute) {
   for (const f of old.slice(0, Math.max(0, old.length - KEEP_BACKUPS))) await rm(join(dir, f), { force: true });
 }
 
-export function registerFileAdmin(app, { dataDir, appDir, launcherConfig = findLauncherConfig() }) {
+export function registerFileAdmin(app, { dataDir, appDir, launcherConfig = findLauncherConfig(), onFileSaved, shouldAuditFile }) {
   const roots = fileRoots({ dataDir, appDir, launcherConfig });
   const rootOf = id => {
     const root = roots[id];
@@ -168,10 +168,14 @@ export function registerFileAdmin(app, { dataDir, appDir, launcherConfig = findL
       try { JSON.parse(text.replace(/^\uFEFF/, '')); }
       catch (error) { throw httpError(400, `Not saved: the JSON is not valid (${error.message}).`); }
     }
+    const audit = onFileSaved && shouldAuditFile?.(rel);
+    const before = audit ? await readFile(absolute, 'utf8') : null;
     await backup(dataDir, root.id, rel, absolute);
     await writeAtomic(absolute, text);
     const saved = await stat(absolute);
-    return { saved: true, path: rel, size: saved.size, modified: saved.mtime.toISOString() };
+    const historyWarning = audit ? await onFileSaved(req, root.id, rel, before, text) : undefined;
+    return { saved: true, path: rel, size: saved.size, modified: saved.mtime.toISOString(),
+      ...(historyWarning ? { historyWarning } : {}) };
   }));
 
   app.put('/api/admin/files/protected', handle(async req => {

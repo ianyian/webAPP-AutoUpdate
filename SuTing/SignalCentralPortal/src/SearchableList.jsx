@@ -8,16 +8,16 @@ const filterFields = [
   { name:'Enabled', all:'Enabled and disabled', options:['Enabled', 'Disabled'], value:item => item.enabled ? 'Enabled' : 'Disabled' }
 ];
 
-export default function SearchableList({ items, label, searchText, signalFilters = false, children }) {
+export default function SearchableList({ items, label, searchText, signalFilters = false, followAdded = true, alwaysShowSearch = false, children }) {
   const [query, setQuery] = useState('');
   const [chosen, setChosen] = useState({});
   const [page, setPage] = useState(0);
   const [size, setSize] = useState(pageSizes[0]);
   const [count, setCount] = useState(items.length);
-  // A newly added item is appended, so show the page that contains it.
+  // Editable lists append new items; history keeps newest entries first.
   if (count !== items.length) {
     setCount(items.length);
-    if (items.length > count) { setQuery(''); setChosen({}); setPage(Infinity); }
+    if (items.length > count && followAdded) { setQuery(''); setChosen({}); setPage(Infinity); }
   }
 
   const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
@@ -33,7 +33,7 @@ export default function SearchableList({ items, label, searchText, signalFilters
   const rows = matches.slice(start, start + size);
 
   return <>
-    {items.length > 0 && <div className="list-controls">
+    {(alwaysShowSearch || items.length > 0) && <div className="list-controls">
       <input type="search" className="list-search" aria-label={`Search ${label}`} placeholder={`Search ${label}…`} value={query} onChange={event => { setQuery(event.target.value); setPage(0); }}/>
       {filters.map(filter => <select key={filter.name} aria-label={`Filter by ${filter.name.toLowerCase()}`} value={chosen[filter.name] || ''} onChange={event => { setChosen({ ...chosen, [filter.name]:event.target.value }); setPage(0); }}>
         <option value="">{filter.all}</option>

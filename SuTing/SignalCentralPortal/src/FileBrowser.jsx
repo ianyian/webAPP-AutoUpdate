@@ -59,9 +59,11 @@ export default function FileBrowser({ onChange } = {}) {
       const result = await put('/api/admin/files/content', { root: file.root, path: file.path, text: file.text, modified: file.modified });
       setFile(current => ({ ...current, original: current.text, modified: result.modified }));
       const service = Boolean(roots.find(r => r.id === file.root)?.needsServiceRestart);
-      setMessage({ kind: 'success', restart: service ? 'service' : 'app', text: service
+      const savedMessage = service
         ? `Saved ${file.path}. The previous version was backed up. The launcher reads this file only when it starts: restart the service to apply it.`
-        : `Saved ${file.path}. The previous version was backed up. Restart the application to make sure every change is applied.` });
+        : `Saved ${file.path}. The previous version was backed up. Restart the application to make sure every change is applied.`;
+      setMessage({ kind: result.historyWarning ? 'error' : 'success', restart: service ? 'service' : 'app',
+        text: `${savedMessage}${result.historyWarning ? ` ${result.historyWarning}` : ''}` });
       if (folder) openFolder(folder.root, folder.path);
     } catch (error) {
       setMessage({ kind: 'error', text: error.message });

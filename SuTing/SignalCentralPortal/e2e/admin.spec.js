@@ -1167,7 +1167,7 @@ test('Admin is available on workspace pages with temporary open access', async (
   }
   await page.goto(`${url}/#/admin`);
   await expect(page.getByRole('heading', { name: 'Administration' })).toBeVisible();
-  await expect(page.locator('.admin-nav button')).toHaveCount(7);
+  await expect(page.locator('.admin-nav button')).toHaveCount(9);
 });
 
 test('Flow types group Admin checks and select workspace execution', async ({ page }) => {
@@ -1276,6 +1276,160 @@ test('Admin shows one section at a time and keeps edits when switching',async({p
   await page.getByRole('button',{name:'Discard',exact:true}).click();
   await expect(rows).toHaveCount(before);
   await expect(page.locator('.save-bar')).toHaveCount(0);
+});
+
+test('Configuration settings history groups saves, shows details and filters all changes', async ({ page }) => {
+  let original;
+  try { original = await readFile(configurationFile); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const historyFile = join(directory, 'configuration-history.json');
+  await rm(historyFile, { force:true });
+  try {
+    await writeFile(configurationFile, JSON.stringify({ connection:{timeout:30}, paths:[], flowChecks:[], portalAdmins:['DOMAIN\\Alice'] }));
+    await page.setExtraHTTPHeaders({ 'X-IIS-User':'DOMAIN\\Alice' });
+    const save = async (timeout, paths) => {
+      const response = await page.request.post(`${url}/api/admin/configuration`, {
+        headers:{'X-IIS-User':'DOMAIN\\Alice'},
+        data:{connection:{timeout}, paths, flowChecks:[], portalAdmins:['DOMAIN\\Alice']}
+      });
+      expect(response.status()).toBe(200);
+      expect((await response.json()).historyWarning).toBeUndefined();
+    };
+    await save(45, [{name:'Archive',value:'\\\\server\\archive'}]);
+    await page.goto(`${url}/#/admin`);
+    await openSection(page, 'Configuration settings history');
+    const section = page.locator('.admin-section:visible');
+    const rows = section.locator('.configuration-history-table tbody tr');
+    await expect(rows).toHaveCount(1);
+    await expect(rows.first()).toContainText('DOMAIN\\Alice');
+    await expect(rows.first()).toContainText('changes');
+    await expect(rows.first()).not.toContainText('connection.timeout');
+    await rows.first().locator('td').first().click();
+    const dialog = page.getByRole('dialog', {name:'Configuration change details'});
+    const firstChange = dialog.locator('tbody tr').filter({hasText:'connection.timeout'});
+    await expect(firstChange.locator('td').nth(1)).toHaveText('30');
+    await expect(firstChange.locator('td').nth(2)).toHaveText('45');
+    await expect(dialog).toContainText('Archive');
+    await dialog.getByRole('button',{name:'Close',exact:true}).click();
+    const nav = await page.locator('.admin-nav button').allTextContents();
+    expect(nav.indexOf('Configuration settings history')).toBe(nav.indexOf('Export and import') + 1);
+    const search = section.getByRole('searchbox',{name:'Search configuration history'});
+    await search.fill('aLiCe');
+    await save(60, []);
+    await section.getByRole('button', {name:'Refresh', exact:true}).click();
+    await expect(search).toHaveValue('aLiCe');
+    await expect(rows).toHaveCount(2);
+    await rows.first().getByRole('button',{name:'View details'}).click();
+    const latestChange = dialog.locator('tbody tr').filter({hasText:'connection.timeout'});
+    await expect(latestChange.locator('td').nth(1)).toHaveText('45');
+    await expect(latestChange.locator('td').nth(2)).toHaveText('60');
+    await dialog.getByRole('button',{name:'Close',exact:true}).click();
+    await search.fill('60');
+    await expect(rows).toHaveCount(1);
+    await rows.first().getByRole('button',{name:'View details'}).focus();
+    await page.keyboard.press('Enter');
+    await expect(dialog).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(dialog).toHaveCount(0);
+    await search.fill('archive');
+    await expect(rows).toHaveCount(2);
+    await search.fill('no-such-setting');
+    await expect(rows).toHaveCount(0);
+    await expect(section.getByRole('status')).toContainText('No configuration history match');
+    await search.clear();
+    await expect(rows).toHaveCount(2);
+  } finally {
+    if (original) await writeFile(configurationFile, original);
+    else await rm(configurationFile, { force:true });
+  }
+});
+
+test('Configuration history opens on the newest page and searches paged details', async ({ page }) => {
+  const entries = Array.from({length:12}, (_,index) => ({
+    when:new Date(Date.UTC(2026,0,12-index)).toISOString(), user:'DOMAIN\\Alice', source:`Save ${12-index}`,
+    changes:[{setting:`setting-${12-index}`,before:'old',after:'new'}]
+  }));
+  await page.route('**/api/admin/configuration-history', route => route.fulfill({json:{entries}}));
+  await page.goto(`${url}/#/admin`);
+  await openSection(page, 'Configuration settings history');
+  const section = page.locator('.admin-section:visible');
+  const rows = section.locator('.configuration-history-table tbody tr');
+  await expect(rows).toHaveCount(10);
+  await expect(rows.first()).toContainText('Save 12');
+  await section.getByRole('button',{name:'Next',exact:true}).click();
+  await expect(rows).toHaveCount(2);
+  await expect(rows.first()).toContainText('Save 2');
+  await section.getByRole('searchbox',{name:'Search configuration history'}).fill('setting-3');
+  await expect(rows).toHaveCount(1);
+  await expect(rows.first()).toContainText('Save 3');
+});
+
+test('File editor shows a warning when configuration history could not be recorded', async ({ page }) => {
+  const file = join(directory, 'web.config');
+  await writeFile(file, '<configuration/>');
+  try {
+    await page.route('**/api/admin/files/content', route => route.request().method() === 'PUT'
+      ? route.fulfill({ json:{saved:true,modified:new Date().toISOString(),historyWarning:'The change was saved, but configuration history could not be recorded.'} })
+      : route.continue());
+    await page.goto(`${url}/#/admin`);
+    await openSection(page, 'Files');
+    await page.getByRole('button', {name:'Edit web.config',exact:true}).click();
+    await page.getByLabel('Content of web.config').fill('<configuration><changed/></configuration>');
+    await page.locator('.file-editor').getByRole('button', {name:'Save',exact:true}).click();
+    await expect(page.locator('.file-browser [role="status"]')).toContainText('configuration history could not be recorded');
+  } finally {
+    await rm(file, {force:true});
+  }
+});
+
+test('Connected user lists active identities from multiple browsers and reports refresh errors', async ({ browser, page }) => {
+  let original;
+  try { original = await readFile(configurationFile); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  await writeFile(configurationFile, JSON.stringify({ connection:{timeout:30}, paths:[], flowChecks:[], portalAdmins:['DOMAIN\\Alice'] }));
+  const contexts = await Promise.all(['domain\\alice', 'DOMAIN\\Bob', ''].map(identity =>
+    browser.newContext(identity ? { extraHTTPHeaders:{ 'X-IIS-User':identity } } : {})));
+  try {
+    await page.setExtraHTTPHeaders({ 'X-IIS-User':'DOMAIN\\Alice' });
+    const adminPresence = page.waitForResponse(response => response.url().endsWith('/api/presence') && response.status() === 204);
+    await page.goto(`${url}/#/admin`);
+    await adminPresence;
+    for (const context of contexts) {
+      const visitor = await context.newPage();
+      const presence = visitor.waitForResponse(response => response.url().endsWith('/api/presence') && response.status() === 204);
+      await visitor.goto(`${url}/#/settings`);
+      await presence;
+    }
+    await openSection(page, 'Connected user');
+    const section = page.locator('.admin-section:visible');
+    await expect(section.locator('tbody tr')).toHaveCount(3);
+    await expect(section.locator('tbody tr')).toContainText(['domain\\alice', 'DOMAIN\\Bob', 'Identity unavailable']);
+    const nav = page.locator('.admin-nav button');
+    expect(await nav.allTextContents()).toEqual(expect.arrayContaining(['Export and import', 'Connected user']));
+    expect((await nav.allTextContents()).indexOf('Connected user')).toBe((await nav.allTextContents()).indexOf('Configuration settings history') + 1);
+    const denied = await contexts[1].request.get(`${url}/api/admin/connected-users`);
+    expect(denied.status()).toBe(403);
+    await page.route('**/api/admin/connected-users', route => route.fulfill({ status:503, json:{message:'Unable to load connected users.'} }));
+    await section.getByRole('button', { name:'Refresh', exact:true }).click();
+    await expect(section.getByRole('alert')).toHaveText('Unable to load connected users.');
+    await expect(section.locator('tbody tr')).toHaveCount(0);
+  } finally {
+    await Promise.all(contexts.map(context => context.close()));
+    if (original) await writeFile(configurationFile, original);
+    else await rm(configurationFile, { force:true });
+  }
+});
+
+test('A failed presence heartbeat is visible and clears after reconnecting', async ({ page }) => {
+  let failing = true;
+  await page.route('**/api/presence', route => failing
+    ? route.fulfill({ status:503, json:{message:'Unavailable'} })
+    : route.continue());
+  await page.goto(`${url}/#/settings`);
+  await expect(page.getByRole('alert')).toContainText('Connected user tracking unavailable');
+  failing = false;
+  const heartbeat = page.waitForResponse(response => response.url().endsWith('/api/presence') && response.status() === 204);
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await heartbeat;
+  await expect(page.getByRole('alert')).toHaveCount(0);
 });
 
 test('Leaving Admin with unsaved changes asks first and can save on the way out',async({page})=>{

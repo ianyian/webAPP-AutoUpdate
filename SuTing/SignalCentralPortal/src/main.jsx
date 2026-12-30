@@ -6,6 +6,7 @@ import FlowResultTables from './ResultTables.jsx';
 import FlowQueryRun from './FlowQueryRun.jsx';
 import AppUpdate, { VersionBadge } from './AppUpdate.jsx';
 import FileBrowser from './FileBrowser.jsx';
+import SearchableList from './SearchableList.jsx';
 import { defaultFlowTypeId, defaultFlowTypes } from '../flow-types.mjs';
 import { sampleFlowQuery } from '../flow-sample-query.mjs';
 import { validateFileSignals, validateFtpSignals, validateSftpSignals, validateSqlSignals } from '../monitoring-settings.mjs';
@@ -315,8 +316,101 @@ function FolderMonitoring() {
 
 const adminSections=[
   ['Configuration',[['signals','Signals and connections'],['flows','Flow checks'],['paths','Network file paths'],['access','Who can open Admin']]],
-  ['System',[['update','Application update'],['files','Files'],['transfer','Export and import']]]
+  ['System',[['update','Application update'],['files','Files'],['transfer','Export and import'],['history','Configuration settings history'],['connected','Connected user']]]
 ];
+
+function ConfigurationHistory() {
+  const [entries,setEntries]=useState([]);
+  const [loading,setLoading]=useState(true);
+  const [error,setError]=useState('');
+  const [refresh,setRefresh]=useState(0);
+  const [selected,setSelected]=useState(null);
+  useEffect(()=>{
+    const controller=new AbortController();
+    const load=async()=>{
+      setLoading(true);setError('');
+      try{
+        const response=await fetch('/api/admin/configuration-history',{cache:'no-store',signal:controller.signal});
+        const result=await response.json();
+        if(!response.ok)throw new Error(result.message||'Unable to load configuration history.');
+        if(!Array.isArray(result.entries)||result.entries.some(entry=>!entry||!Array.isArray(entry.changes)))throw new Error('Invalid configuration history response.');
+        if(!controller.signal.aborted){setEntries(result.entries);setSelected(null)}
+      }catch(loadError){if(!controller.signal.aborted){setEntries([]);setError(loadError.message)}}
+      finally{if(!controller.signal.aborted)setLoading(false)}
+    };
+    load();
+    return()=>controller.abort();
+  },[refresh]);
+  return <>
+    <div className="section-head"><div><h2>Configuration settings history</h2><p>Changes saved through Signal Central during the last 30 days, newest first.</p></div>
+      <button type="button" className="refresh-button" disabled={loading} onClick={()=>setRefresh(value=>value+1)}>Refresh</button></div>
+    <p className="flow-note">Passwords and unclassified values are redacted. Changes made outside Signal Central are not recorded.</p>
+    {error&&<p className="connection-result error" role="alert">{error}</p>}
+    <SearchableList items={entries} label="configuration history" followAdded={false} alwaysShowSearch
+      searchText={entry=>[entry.when,new Date(entry.when).toLocaleString(),entry.user||'Identity unavailable',entry.source,
+        ...entry.changes.flatMap(change=>[change.setting,change.before,change.after])]}>
+      {rows=><div className="panel table-panel configuration-history-table"><table><thead><tr><th>Changed</th><th>By</th><th>Source</th><th>Changes</th><th></th></tr></thead><tbody>
+        {loading&&entries.length===0&&<tr><td colSpan="5">Loading configuration history...</td></tr>}
+        {!loading&&!error&&entries.length===0&&<tr><td colSpan="5">No configuration changes in the last 30 days.</td></tr>}
+        {rows.map(({item:entry,index})=><tr key={index} className="configuration-history-row" onClick={()=>setSelected(entry)}>
+          <td>{new Date(entry.when).toLocaleString()}</td><td>{entry.user||'Identity unavailable'}</td><td>{entry.source}</td>
+          <td>{entry.changes.length} {entry.changes.length===1?'change':'changes'}</td>
+          <td><button type="button" className="content-link" aria-haspopup="dialog">View details</button></td>
+        </tr>)}
+      </tbody></table></div>}
+    </SearchableList>
+    {selected&&<dialog className="content-dialog flow-results-dialog" ref={element=>{if(element&&!element.open)element.showModal()}}
+      onCancel={()=>setSelected(null)} onClose={()=>setSelected(null)} aria-labelledby="configuration-history-detail-heading">
+      <div className="content-dialog-heading"><div><h2 id="configuration-history-detail-heading">Configuration change details</h2>
+        <p>{new Date(selected.when).toLocaleString()} · {selected.user||'Identity unavailable'} · {selected.source}</p></div>
+        <button type="button" className="cancel-button" onClick={()=>setSelected(null)}>Close</button></div>
+      <div className="flow-result-table"><table><thead><tr><th>Setting</th><th>From</th><th>To</th></tr></thead><tbody>
+        {selected.changes.map((change,index)=><tr key={index}><td>{change.setting}</td><td>{change.before}</td><td>{change.after}</td></tr>)}
+      </tbody></table></div>
+    </dialog>}
+  </>;
+}
+
+function ConnectedUsers() {
+  const [users,setUsers]=useState([]);
+  const [loading,setLoading]=useState(true);
+  const [error,setError]=useState('');
+  const [refresh,setRefresh]=useState(0);
+  useEffect(()=>{
+    const controller=new AbortController();
+    let timer;
+    const load=async()=>{
+      setLoading(true);setError('');
+      try{
+        const response=await fetch('/api/admin/connected-users',{cache:'no-store',signal:controller.signal});
+        if(!response.headers.get('content-type')?.includes('application/json'))throw new Error('Connected users API unavailable.');
+        const result=await response.json();
+        if(!response.ok)throw new Error(result.message||'Unable to load connected users.');
+        if(!Array.isArray(result.users)||result.users.some(user=>!user||
+          (user.identity!==null&&(typeof user.identity!=='string'||!user.identity.trim()))||
+          typeof user.lastSeen!=='string'||Number.isNaN(Date.parse(user.lastSeen))))throw new Error('Invalid connected users response.');
+        if(!controller.signal.aborted)setUsers(result.users);
+      }catch(loadError){
+        if(!controller.signal.aborted){setUsers([]);setError(loadError.message)}
+      }finally{
+        if(!controller.signal.aborted){setLoading(false);timer=setTimeout(load,30000)}
+      }
+    };
+    load();
+    return()=>{controller.abort();clearTimeout(timer)};
+  },[refresh]);
+  return <>
+    <div className="section-head"><div><h2>Connected user</h2><p>Accounts seen in the last 2 minutes. Multiple tabs share one row; unidentified visitors share one row.</p></div>
+      <button type="button" className="refresh-button" disabled={loading} onClick={()=>setRefresh(value=>value+1)}>Refresh</button></div>
+    <p className="flow-note">Browser sleep or network interruptions can make an open tab disappear. This list resets when the API restarts.</p>
+    {error&&<p className="connection-result error" role="alert">{error}</p>}
+    <div className="panel table-panel"><table><thead><tr><th>Windows user</th><th>Last seen</th></tr></thead><tbody>
+      {loading&&users.length===0&&<tr><td colSpan="2">Loading connected users...</td></tr>}
+      {!loading&&!error&&users.length===0&&<tr><td colSpan="2">No active users.</td></tr>}
+      {users.map(user=><tr key={user.identity||''}><td>{user.identity||'Identity unavailable'}</td><td>{new Date(user.lastSeen).toLocaleString()}</td></tr>)}
+    </tbody></table></div>
+  </>;
+}
 
 function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {}) {
   const [draggedFlow,setDraggedFlow]=useState(null);
@@ -528,8 +622,9 @@ function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {})
       setFileImpersonations(savedImpersonations);
       setBaseline({connection,paths,flowChecks,flowTypes,fileSignals,sqlSignals,sftpSignals,ftpSignals,sqlConnections:savedSql,sftpServers:savedSftp,ftpServers:savedFtp,fileImpersonations:savedImpersonations,portalAdmins:result.portalAdmins});
       setSaved(true);
+      if(result.historyWarning)setSaveMessage(result.historyWarning);
       onSaved?.();
-      return true;
+      return !result.historyWarning;
     }catch(error){
       const saveError=error.message;
       const requestedAdmins=[...new Map(portalAdmins.map(user=>[user.trim().toLowerCase(),user.trim()])).values()];
@@ -549,7 +644,7 @@ function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {})
           setPortalAdmins(result.portalAdmins);
           setSavedPortalAdmins(result.portalAdmins);
           setBaseline(current=>({...current,portalAdmins:result.portalAdmins}));
-          setSaveMessage(`Portal Admin users were saved. The other configuration was not saved: ${saveError}`);
+          setSaveMessage(`Portal Admin users were saved. The other configuration was not saved: ${saveError}${result.historyWarning ? ` ${result.historyWarning}` : ''}`);
           return;
         }catch(portalAdminError){
           setSaveMessage(`${saveError} Portal Admin users were also not saved: ${portalAdminError.message}`);
@@ -717,6 +812,12 @@ function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {})
           <div className="panel transfer-row"><div><h3>Export for another machine</h3><p>Leaves out all passwords. You enter them again after importing.</p></div><button className="cancel-button" disabled={busy} onClick={()=>exportSettings(true)}>Export without passwords</button></div>
           <div className="panel transfer-row"><div><h3>Import settings</h3><p>Replaces the settings on screen. Connections and Admin accounts on this machine are kept. Nothing is live until you save.</p></div><button className="cancel-button" disabled={busy} onClick={()=>document.getElementById('admin-import-settings').click()}>{transferState==='importing'?'Importing...':'Import settings'}</button><input id="admin-import-settings" type="file" accept=".json,application/json" aria-label="Import settings file" hidden disabled={busy} onChange={importSettings}/></div>
         </section>
+        <section className="admin-section" hidden={section!=='history'}>
+          {section==='history'&&<ConfigurationHistory/>}
+        </section>
+        <section className="admin-section" hidden={section!=='connected'}>
+          {section==='connected'&&<ConnectedUsers/>}
+        </section>
       </div>
     </div>
     {changes.length>0&&<div className="save-bar" role="region" aria-label="Unsaved changes"><div><strong>{changes.length} unsaved {changes.length===1?'change':'changes'}</strong><span>{changes.slice(-3).join('. ')}{changes.length>3?` and ${changes.length-3} more`:''}</span>{saveMessage&&<span className="save-error" role="alert">{saveMessage}</span>}</div>
@@ -738,6 +839,7 @@ function App(){
  const [route,setRoute]=useState(getRoute());
  const [access,setAccess]=useState(null);
  const [accessError,setAccessError]=useState('');
+ const [presenceError,setPresenceError]=useState('');
  useEffect(()=>{
    const controller=new AbortController();
    const load=async()=>{
@@ -752,6 +854,27 @@ function App(){
    load();
    return()=>controller.abort();
  },[]);
+ useEffect(()=>{
+   if(!access)return;
+   const controller=new AbortController();
+   let busy=false;
+   const send=async()=>{
+     if(busy)return;
+     busy=true;
+     try{
+       const response=await fetch('/api/presence',{method:'POST',cache:'no-store',signal:controller.signal});
+       if(response.status!==204)throw new Error('Unable to report this browser as connected.');
+       if(!controller.signal.aborted)setPresenceError('');
+     }catch(error){if(!controller.signal.aborted)setPresenceError(`Connected user tracking unavailable: ${error.message}`)}
+     finally{busy=false}
+   };
+   const onVisible=()=>{if(document.visibilityState==='visible')send()};
+   send();
+   const timer=setInterval(send,30000);
+   document.addEventListener('visibilitychange',onVisible);
+   window.addEventListener('online',send);
+   return()=>{controller.abort();clearInterval(timer);document.removeEventListener('visibilitychange',onVisible);window.removeEventListener('online',send)};
+ },[access]);
  useEffect(()=>watchTheme(),[]);
  const adminApi=useRef(null);
  const adminChanges=useRef({list:[],configuration:false});
@@ -787,7 +910,7 @@ function App(){
  if(!access)return <p role="status">Checking access...</p>;
  if(route==='admin'&&!access.canAdmin)return <p className="connection-result error" role="alert">You are not authorized to access the administration page.</p>;
  const page=['flow-checking','folder-monitoring','settings','admin'].includes(route)?route:'monitoring';
- return <><Landing canAdmin={access.canAdmin} adUser={access.adUser||''} page={page} adminApi={adminApi} onAdminChanges={changes=>{adminChanges.current=changes}}/>
+ return <>{presenceError&&<p className="connection-result error" role="alert">{presenceError}</p>}<Landing canAdmin={access.canAdmin} adUser={access.adUser||''} page={page} adminApi={adminApi} onAdminChanges={changes=>{adminChanges.current=changes}}/>
    {leaving&&<LeaveAdmin changes={leaving.changes} busy={savingFirst} onStay={()=>setLeaving(null)} onDiscard={leave} onSave={saveAndLeave}/>}</>;
 }
 

@@ -17,6 +17,8 @@ This manual explains how to use Signal Central and how Portal Administrators con
 - [Administrator: access control](#administrator-access-control)
 - [Administrator: application update and files](#administrator-application-update-and-files)
 - [Administrator: export and import](#administrator-export-and-import)
+- [Administrator: configuration settings history](#administrator-configuration-settings-history)
+- [Administrator: connected users](#administrator-connected-users)
 - [Troubleshooting](#troubleshooting)
 
 ## Getting started
@@ -122,7 +124,7 @@ These settings are stored in the current browser, so each TV or PC can have its 
 ## Administrator: before you configure
 
 1. Sign in with an account allowed to use **Admin** and select **Admin**.
-2. Use **Signals and connections**, **Flow checks**, **Network file paths**, and **Who can open Admin** under Configuration. System options include **Application update**, **Files**, and **Export and import**.
+2. Use **Signals and connections**, **Flow checks**, **Network file paths**, and **Who can open Admin** under Configuration. System options include **Application update**, **Files**, **Export and import**, **Configuration settings history**, and **Connected user**.
 3. In an editor, **Apply** stages the change. To make staged configuration live, select **Save configuration** in the unsaved-changes bar. Select **Discard** to reload saved settings.
 4. Review the success or error message. Saving does not automatically test connections. Portal Admin entries may save separately if another configuration section fails validation; read the result carefully.
 
@@ -320,6 +322,22 @@ Edit server files only when authorized and after taking an appropriate backup; i
 5. Review paths, server names, permissions, and service identity on the destination. Select **Save configuration** to apply, or **Discard** to restore saved settings.
 
 Import replaces the settings on screen but does not itself save them. Both export types can contain sensitive configuration.
+
+## Administrator: configuration settings history
+
+1. Open **Admin → Configuration settings history**, below **Export and import**.
+2. Each row represents one save, with the newest first. Select a row or **View details** to see its settings and their old and new values. Use the search box to filter by user, time, source, setting or value, and select **Refresh** to reload.
+3. History covers portal configuration and Admin account saves, plus `configuration.json`, `config.signalcentral.json` and `web.config` saved through **Admin → Files**. Importing settings is recorded when you save them, not when you stage the import.
+
+Passwords, encrypted credentials, SQL query text and unclassified values are redacted; values in `web.config` are redacted. The Windows user is supplied by IIS; if it is unavailable the history says **Identity unavailable**. Changes made outside Signal Central are not recorded. History is kept beside the portal configuration and expires after 30 days; cleanup also runs hourly while the API is running. If a change saves but history cannot be recorded, a warning is displayed. The file is not a tamper-proof audit log and separate API processes are not coordinated.
+
+## Administrator: connected users
+
+1. Open **Admin → Connected user**, below **Export and import**.
+2. Review the Windows identities and their last-seen times. Select **Refresh** for an immediate update; the list also refreshes every 30 seconds while open.
+3. Each browser tab sends a heartbeat every 30 seconds. A user remains on the list for two minutes after the latest heartbeat. Multiple tabs using the same Windows identity share one row; visitors whose identity is unavailable share an **Identity unavailable** row.
+
+The list is an estimate: sleeping tabs or network interruptions can make open browsers disappear, and a closed tab's user remains until the two-minute timeout unless another tab sends a heartbeat. Identities come from IIS, not browser-supplied names. The list is kept in the current API process's memory, resets on restart, and is not shared across separate API instances.
 
 ## Troubleshooting
 

@@ -13,7 +13,7 @@ The API and the React page run in **one Node.js process on one port (3002)**. On
 Run `npm install` once first. Set `PORT` to use another port. Under the launcher (auto-update, IIS) the
 launcher starts `server.mjs` itself; see [AUTO-UPDATE.md](AUTO-UPDATE.md).
 
-- **Admin** in the menu opens `#/admin` in the same tab. A visited Monitoring page stays loaded behind it and keeps refreshing; its status is shown at the top of Administration. One section shows at a time: Signals and connections, Flow checks, Network file paths, Who can open Admin, Application update, Files, and Export and import.
+- **Admin** in the menu opens `#/admin` in the same tab. A visited Monitoring page stays loaded behind it and keeps refreshing; its status is shown at the top of Administration. One section shows at a time: Signals and connections, Flow checks, Network file paths, Who can open Admin, Application update, Files, Export and import, Configuration settings history, and Connected user.
 - **Monitoring** is the workspace landing page. **Flow checking** and **Folders** are in the menu.
 **Portal Admin access:** **Who can open Admin** maintains a list of allowed
 Active Directory users. Leave the list empty to allow everyone; when entries are
@@ -38,6 +38,30 @@ The launcher binds Node to `127.0.0.1` by default so remote clients must pass
 through IIS; set `HOST=0.0.0.0` only when intentionally exposing Node directly.
 The foot of the menu shows the browser identity forwarded by IIS and the running version.
 Administration separately shows the API process account.
+
+**Admin → Connected user** lists identities with a browser heartbeat in the last two minutes.
+Each open tab sends a heartbeat every 30 seconds; multiple tabs with the same Windows identity
+share a row, and visitors whose IIS identity is unavailable share an **Identity unavailable**
+row. The list refreshes every 30 seconds and has a manual **Refresh** button. It is an estimate,
+not a live connection count: sleeping tabs or network interruptions can temporarily disappear,
+and closing a tab does not immediately remove its user. Entries are held only in the API process's
+memory and are lost on restart; separate API instances do not share their lists. The list API is
+restricted by the Portal Admin allowlist. Correct identity forwarding through IIS is required.
+
+**Admin → Configuration settings history** records changes saved through the portal's
+configuration forms and Portal Admin accounts, and edits to `configuration.json`,
+`config.signalcentral.json` and `web.config` through **Admin → Files**. It shows the
+one row per save, newest first; select a row for its settings and previous and new values.
+Search filters the history by user, time, source, setting or value. Passwords,
+protected credentials, SQL query text and unclassified values are redacted; `web.config`
+values are redacted. Changes outside Signal Central and staged imports that have not been
+saved are not recorded. Missing IIS identities are shown as **Identity unavailable**.
+The history is stored in `configuration-history.json` beside the portal configuration,
+survives restarts and is restricted by the Portal Admin allowlist. Entries expire after
+30 days and are purged during reads, writes and an hourly background cleanup while the
+API is running. If history cannot be written, the save still succeeds with an explicit
+warning. This local file is not a tamper-proof audit log and is not coordinated across
+multiple API processes.
 
 **Flow checks** holds the queries used by Flow checking. Choose a flow type to see its checks listed in running order; drag a check (or use the Up and Down keys on its handle) to reorder it, and select it to edit it. The list shows which checks are off or have missing details. Each flow check uses a named SQL Server connection. SQL Server signals use their own named connections and timeouts in **Signals and connections → Connections**. Existing configurations and imports containing the former server and database fields remain compatible; those fields are discarded when saved or exported.
 

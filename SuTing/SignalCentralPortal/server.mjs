@@ -7,7 +7,8 @@ import { dirname, join, resolve } from 'node:path';
 import { userInfo } from 'node:os';
 import { mkdir, opendir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { createLocalAdminBoundary } from './local-access.mjs';
+import { createLocalAdminBoundary, getAuthenticatedAdUser } from './local-access.mjs';
+import { createConfigurationHistory, diffConfiguration, diffConfigurationFile } from './configuration-history.mjs';
 import { defaultFlowTypeId, defaultFlowTypes, validateFlowTypes } from './flow-types.mjs';
 import { sqlQueryWriteError, validateConnectionSettings, validateFileImpersonations, validateFileSignals, validateFtpSignals, validateSftpSignals, validateSqlSignals } from './monitoring-settings.mjs';
 import { inspectFileSignal, publicMonitoringResult, scanSignalPaths } from './file-monitoring.mjs';
@@ -336,16 +337,41 @@ export function createApp({
   configurationFile = process.env.SIGNAL_CONFIG_PATH ||
     (process.env.APP_DATA_DIR && join(process.env.APP_DATA_DIR, 'configuration.json')) ||
     fileURLToPath(new URL('./data/configuration.json', import.meta.url)),
+  configurationHistoryFile = join(dirname(configurationFile), 'configuration-history.json'),
+  historyNow = Date.now,
   sqlOperation = runSqlOperation,
   fileOperation = runImpersonatedFileOperation,
   sftpAccess = openSftpAccess,
   ftpAccess = openFtpAccess,
   platform = process.platform,
+  presenceNow = Date.now,
   // false: API only (dev mode mounts Vite instead of the built dist folder).
   client = true
 } = {}) {
 const app = express();
 const sharedCheck = createSingleFlight();
+const connectedUsers = new Map();
+const configurationHistory = createConfigurationHistory(configurationHistoryFile, { now:historyNow });
+const historyTimer = setInterval(() => {
+  configurationHistory.purge().catch(error => console.error('Failed to purge configuration history:', error.message));
+}, 60 * 60 * 1000);
+historyTimer.unref();
+async function recordHistory(req, source, changes) {
+  try {
+    await configurationHistory.record({ user:getAuthenticatedAdUser(req), source, changes:changes() });
+    return undefined;
+  } catch (error) {
+    console.error('Failed to record configuration history:', error.message);
+    return 'The change was saved, but configuration history could not be recorded. Contact an administrator.';
+  }
+}
+const presenceLifetime = 120000;
+const pruneConnectedUsers = now => {
+  for (const [key, user] of connectedUsers) {
+    if (now - user.seenAt < presenceLifetime) break;
+    connectedUsers.delete(key);
+  }
+};
 const drilldownKey = randomBytes(32);
 const drilldownSignature = (index, check, column, value, expires) =>
   createHmac('sha256', drilldownKey).update(JSON.stringify([index, check, column, value, expires])).digest('base64url');
@@ -355,13 +381,61 @@ const signDrilldownCells = (resultSets, index, check, expires) => resultSets.map
     value !== null && drilldownTable(set.columns[i])
       ? `${expires}.${drilldownSignature(index, check, set.columns[i], value, expires)}` : null)) };
 });
-app.use(createLocalAdminBoundary(configurationFile));
+app.post('/api/presence', (req, res) => {
+  const now = presenceNow();
+  pruneConnectedUsers(now);
+  const identity = getAuthenticatedAdUser(req);
+  const key = identity.toLowerCase();
+  connectedUsers.delete(key);
+  connectedUsers.set(key, { identity: identity || null, seenAt: now });
+  res.set('Cache-Control', 'no-store').status(204).end();
+});
+const adminBoundary = createLocalAdminBoundary(configurationFile);
+app.use(adminBoundary);
 app.use(express.json({ limit: '10mb' }));
 app.use((error, _req, res, next) => {
   if (error.type === 'entity.too.large') {
     return res.status(413).json({ success: false, message: 'Configuration request exceeds the 10 MiB limit.' });
   }
   next(error);
+});
+
+let configurationWrite = Promise.resolve();
+app.use((req, res, next) => {
+  const path = req.path.toLowerCase().replace(/\/+$/, '');
+  if (!((req.method === 'POST' && ['/api/admin/configuration', '/api/admin/portal-admins'].includes(path)) ||
+      (req.method === 'PUT' && path === '/api/admin/files/content'))) return next();
+  const previous = configurationWrite;
+  let release;
+  configurationWrite = new Promise(resolve => { release = resolve; });
+  previous.then(() => {
+    if (res.destroyed) return release();
+    let released = false;
+    const done = () => { if (!released) { released = true; release(); } };
+    const end = res.end;
+    res.end = function (...args) {
+      try { return end.apply(this, args); }
+      finally { done(); }
+    };
+    adminBoundary(req, res, next);
+  });
+});
+
+app.get('/api/admin/configuration-history', async (_req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try { res.json({ entries:await configurationHistory.list() }); }
+  catch (error) {
+    console.error('Failed to load configuration history:', error.message);
+    res.status(500).json({ message:'Unable to load configuration history.' });
+  }
+});
+
+app.get('/api/admin/connected-users', (_req, res) => {
+  pruneConnectedUsers(presenceNow());
+  const users = [...connectedUsers.values()]
+    .map(({ identity, seenAt }) => ({ identity, lastSeen: new Date(seenAt).toISOString() }))
+    .sort((a, b) => a.identity === null ? 1 : b.identity === null ? -1 : a.identity.localeCompare(b.identity));
+  res.set('Cache-Control', 'no-store').json({ users });
 });
 
 async function readConfiguration() {
@@ -432,6 +506,7 @@ app.post('/api/admin/portal-admins', async (req, res) => {
     }
     configuration = {};
   }
+  const previousPortalAdmins = configuration.portalAdmins || [];
   configuration.portalAdmins = portalAdmins;
   const temporaryFile = `${configurationFile}.${randomUUID()}.tmp`;
   try {
@@ -443,7 +518,9 @@ app.post('/api/admin/portal-admins', async (req, res) => {
         JSON.stringify(persistedConfiguration.portalAdmins) !== JSON.stringify(portalAdmins)) {
       throw new Error('Portal Admin users could not be verified after saving.');
     }
-    res.json({ success:true, portalAdmins:persistedConfiguration.portalAdmins });
+    const historyWarning = await recordHistory(req, 'Portal Admin accounts',
+      () => diffConfiguration({ portalAdmins:previousPortalAdmins }, { portalAdmins }));
+    res.json({ success:true, portalAdmins:persistedConfiguration.portalAdmins, ...(historyWarning ? { historyWarning } : {}) });
   } catch (error) {
     console.error('Failed to save Portal Admin users:', error.message);
     res.status(500).json({ success:false, message:`Unable to save Portal Admin users: ${error.message}` });
@@ -457,7 +534,14 @@ app.post('/api/admin/portal-admins', async (req, res) => {
 });
 
 registerAppUpdate(app);
-registerFileAdmin(app, { dataDir: dirname(configurationFile), appDir: fileURLToPath(new URL('.', import.meta.url)) });
+registerFileAdmin(app, {
+  dataDir: dirname(configurationFile), appDir: fileURLToPath(new URL('.', import.meta.url)),
+  shouldAuditFile: path => ['configuration.json', 'config.signalcentral.json', 'web.config'].includes(path.split('/').pop().toLowerCase()),
+  onFileSaved: (req, root, path, before, after) => {
+    const name = path.split('/').pop();
+    return recordHistory(req, `Files: ${root}/${path}`, () => diffConfigurationFile(name, before, after));
+  }
+});
 
 app.get('/api/admin/runtime-user', (_req, res) => {
   res.set('Cache-Control', 'no-store');
@@ -1137,8 +1221,15 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
     (check.impersonationId !== undefined && (typeof check.impersonationId !== 'string' || check.impersonationId.length > 100)))) {
     return res.status(400).json({ success: false, message: 'Each flow check requires a name, an existing SQL Server connection, a SQL query, and a boolean Enable setting. When file checking is enabled, enter a network path of up to 200 characters.' });
   }
-  let savedConfiguration;
-  try { savedConfiguration = await readConfiguration(); }
+  let savedConfiguration, savedRawConfiguration;
+  try {
+    savedConfiguration = await readConfiguration();
+    try { savedRawConfiguration = JSON.parse(await readFile(configurationFile, 'utf8')); }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      savedRawConfiguration = {};
+    }
+  }
   catch (error) {
     console.error('Failed to load configuration before saving:', error.message);
     return res.status(500).json({ success: false, message: 'Unable to load saved configuration before saving.' });
@@ -1332,7 +1423,8 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
     if (JSON.stringify(persistedPortalAdmins) !== JSON.stringify(portalAdmins)) {
       throw new Error('Portal Admin users could not be verified after saving.');
     }
-    res.json({ success: true, portalAdmins: persistedPortalAdmins });
+    const historyWarning = await recordHistory(req, 'Portal configuration', () => diffConfiguration(savedRawConfiguration, persistedConfiguration));
+    res.json({ success: true, portalAdmins: persistedPortalAdmins, ...(historyWarning ? { historyWarning } : {}) });
   } catch (error) {
     console.error('Failed to save configuration:', error.message);
     res.status(500).json({ success: false, message: `Unable to save configuration: ${error.message}` });

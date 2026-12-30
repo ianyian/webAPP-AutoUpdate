@@ -59,6 +59,8 @@ test('Admin opens in the same tab', () => {
   assert.match(settings, /<h1>Administration<\/h1>/);
   for (const section of ['Signals and connections', 'Flow checks', 'Network file paths', 'Who can open Admin', 'Application update', 'Files', 'Export and import']) assert.match(settings, new RegExp(`<h2>${section}</h2>`));
   assert.match(settings, /Export without passwords/);
+  assert.match(settings, /Connected user/);
+  assert.match(settings, /Configuration settings history/);
 });
 
 test('Existing slashless Admin links still display settings', () => {
@@ -314,6 +316,18 @@ test('Save sends network paths to the API before reporting success', async () =>
   assert.equal(body.paths[0].name, 'Archive Share 2');
   assert.deepEqual(body.portalAdmins, []);
   assert.ok(render().html.includes('Configuration saved'));
+});
+
+test('A successful save displays a history failure warning', async () => {
+  const render = componentControls(async () => ({
+    ok:true, json:async () => ({ success:true, portalAdmins:[], historyWarning:'The change was saved, but configuration history could not be recorded.' })
+  }));
+  await render.ready();
+  render().nodes.find(node => node.props?.['aria-label'] === 'Display name 1').props.onChange({ target:{value:'Changed'} });
+  const result = await render().nodes.find(node => node.props?.className === 'save-button').props.onClick();
+  assert.equal(result, false);
+  assert.match(render().html, /configuration history could not be recorded/);
+  assert.match(render().html, /Configuration saved/);
 });
 
 test('Portal Admin users are saved independently when other settings fail validation', async () => {
