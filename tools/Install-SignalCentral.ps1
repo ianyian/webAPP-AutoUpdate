@@ -32,8 +32,8 @@
   directory are never touched.
 
   Uninstall:  .\Install-SignalCentral.ps1 -Uninstall
-  removes the Windows service, IIS site and app pool. Files in -InstallDir
-  (including the data folder with configuration.json) are kept.
+  asks for the Windows service and IIS site names, then removes that service,
+  site and same-named app pool. Files and data are kept.
 
 .EXAMPLE
   .\tools\Install-SignalCentral.ps1
@@ -47,6 +47,9 @@
 
 .EXAMPLE
   .\tools\Install-SignalCentral.ps1 -Uninstall
+
+.EXAMPLE
+  .\tools\Install-SignalCentral.ps1 -Uninstall -ServiceName SignalCentralTest -SiteName SignalCentralTest -AcceptDefaults
 #>
 #Requires -Version 5.1
 #Requires -RunAsAdministrator
@@ -319,11 +322,41 @@ function Test-ServiceExists([string]$Name) {
   return [bool](Get-Service -Name $Name -ErrorAction SilentlyContinue)
 }
 
+# Interactive: ask for settings not given on the command line; Enter keeps the default.
+$script:BoundNames = @($PSBoundParameters.Keys)
+function Read-Setting([string]$Name, [string]$Label, [string]$Current, [string]$Hint) {
+  if (($script:BoundNames -contains $Name) -or $AcceptDefaults) { return $Current }
+  $shown = if ($Current) { $Current } else { $Hint }
+  $answer = Read-Host ("  {0} [{1}]" -f $Label, $shown)
+  if ([string]::IsNullOrWhiteSpace($answer)) { return $Current }
+  return $answer.Trim()
+}
+
 # ---------------------------------------------------------------- uninstall
 if ($Uninstall) {
   Write-Host "Signal Central - UNINSTALL" -ForegroundColor Cyan
-  if (-not $SkipIis -and $SiteName -ieq 'Default Web Site') {
-    Stop-WithError "Refusing to remove 'Default Web Site'. Run -Uninstall with -SkipIis, or with the Signal Central site's own -SiteName."
+  if (-not $AcceptDefaults) {
+    Write-Host 'Enter the installed names, or press Enter to keep the default shown in [ ].' -ForegroundColor Cyan
+  }
+  $ServiceName = Read-Setting 'ServiceName' 'Windows service name to remove' $ServiceName ''
+  if (-not $SkipIis) {
+    $SiteName = Read-Setting 'SiteName' 'IIS site and app pool name to remove' $SiteName ''
+  }
+  if ([string]::IsNullOrWhiteSpace($ServiceName) -or $ServiceName -match '[\*\?\[\]\\/]') {
+    Stop-WithError 'Specify an exact Windows service name without wildcard or path characters.'
+  }
+  if (-not $SkipIis -and ([string]::IsNullOrWhiteSpace($SiteName) -or $SiteName -match '[\*\?\[\]\\/]')) {
+    Stop-WithError 'Specify an exact IIS site name without wildcard or path characters.'
+  }
+  if (-not $SkipIis -and ($SiteName -ieq 'Default Web Site' -or $SiteName -ieq 'DefaultAppPool')) {
+    Stop-WithError "Refusing to remove IIS site or app pool '$SiteName'. Use -SkipIis or specify the Signal Central site's own -SiteName."
+  }
+
+  Write-Info "Windows service to remove : $ServiceName"
+  if (-not $SkipIis) { Write-Info "IIS site and app pool     : $SiteName" }
+  if (-not $AcceptDefaults) {
+    $go = Read-Host 'Remove these resources? [y/N]'
+    if (-not $go -or $go.Trim() -notmatch '^(y|yes)$') { Write-Host 'Cancelled.'; return }
   }
 
   Write-Step "Windows service '$ServiceName'"
@@ -332,7 +365,10 @@ if ($Uninstall) {
     if ($svc.Status -ne 'Stopped') { Stop-ServiceHard $ServiceName; Write-Ok 'Stopped.' }
     $script:Nssm = Get-Nssm
     if ($script:Nssm) { Invoke-Nssm remove $ServiceName confirm }
-    else { & sc.exe delete $ServiceName | Out-Null }
+    else {
+      & sc.exe delete $ServiceName | Out-Null
+      if ($LASTEXITCODE -ne 0) { Stop-WithError "Failed to remove service '$ServiceName' (sc.exe exit $LASTEXITCODE)." }
+    }
     Write-Ok 'Service removed.'
   } else {
     Write-Info 'Not installed, nothing to do.'
@@ -353,8 +389,7 @@ if ($Uninstall) {
   }
 
   Write-Host ''
-  Write-Host "Done. Files in $InstallDir were kept (including runtime\data with your settings)." -ForegroundColor Green
-  Write-Host "Delete that folder by hand if you no longer need it."
+  Write-Host 'Done. Installation files and data were kept.' -ForegroundColor Green
   return
 }
 
@@ -380,15 +415,6 @@ function Test-PortTaken([int]$P, [string]$OwnSite, [string]$OwnHost) {
   return [bool](Get-NetTCPConnection -State Listen -LocalPort $P -ErrorAction SilentlyContinue)
 }
 
-# Interactive: ask for every setting not given on the command line; Enter keeps the default.
-$script:BoundNames = @($PSBoundParameters.Keys)
-function Read-Setting([string]$Name, [string]$Label, [string]$Current, [string]$Hint) {
-  if (($script:BoundNames -contains $Name) -or $AcceptDefaults) { return $Current }
-  $shown = if ($Current) { $Current } else { $Hint }
-  $answer = Read-Host ("  {0} [{1}]" -f $Label, $shown)
-  if ([string]::IsNullOrWhiteSpace($answer)) { return $Current }
-  return $answer.Trim()
-}
 if (-not $AcceptDefaults) {
   Write-Host ''
   Write-Host 'Answer each question, or press Enter to keep the default shown in [ ].' -ForegroundColor Cyan

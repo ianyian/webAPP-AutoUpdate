@@ -1449,8 +1449,10 @@ test('Portal Admin allowlist blocks other and spoofed identities', async t => {
   assert.equal(blocked.status, 403);
   const allowed = await fetch(`${base}/api/admin/runtime-user`, { headers: { 'X-IIS-User': 'DOMAIN\\Alice' } });
   assert.equal(allowed.status, 200);
-  const runQuery = await fetch(`${base}/api/admin/run-sql-signal-query`, { method:'POST', headers: { 'X-IIS-User': 'DOMAIN\\Bob', 'Content-Type':'application/json' }, body:'{}' });
-  assert.equal(runQuery.status, 403);
+  for (const path of ['test-connection', 'test-sql-connection', 'test-sftp-server', 'test-ftp-server', 'run-sql-signal-query', 'run-flow-query', 'Test-SQL-Connection/']) {
+    const blockedPost = await fetch(`${base}/api/admin/${path}`, { method:'POST', headers: { 'X-IIS-User': 'DOMAIN\\Bob', 'Content-Type':'application/json' }, body:'{}' });
+    assert.equal(blockedPost.status, 403, path);
+  }
 });
 
   async function serveConfiguration(t, configurationFile, options = {}) {

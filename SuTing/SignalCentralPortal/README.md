@@ -16,7 +16,7 @@ launcher starts `server.mjs` itself; see [AUTO-UPDATE.md](AUTO-UPDATE.md).
 **Portal Admin access:** **Who can open Admin** maintains a list of allowed
 Active Directory users. Leave the list empty to allow everyone; when entries are
 present, only matching users can open the Administration page or use protected
-Admin APIs. Prefer `DOMAIN\\Username` entries. `Username` entries also match the
+Admin APIs, including every connection test and **Run Query**. Prefer `DOMAIN\\Username` entries. `Username` entries also match the
 same username from any domain but are less specific.
 
 The installer configures the IIS site with **Windows Authentication** enabled
