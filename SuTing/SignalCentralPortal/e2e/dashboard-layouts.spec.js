@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { chromium, expect, test } from '@playwright/test';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -83,7 +83,9 @@ test('Monitoring layouts show problems first, by category or compact and remembe
   await expect(layout).toHaveValue('category');
   await layout.selectOption('compact');
   await expect(page.locator('.monitoring-tile')).toHaveCount(11);
-  await expect(page.locator('.tile-description').first()).toBeHidden();
+  const tile = page.getByRole('button', { name: /^Open SFCCOM_B SQL/ });
+  await expect(tile).toHaveAttribute('title', /^SFCCOM_B: SFCCOM_B interface\n/);
+  await expect(tile).not.toContainText('SFCCOM_B interface');
   await page.getByRole('button', { name: /^Open SFCCOM_B SQL/ }).click();
   await expect(page.getByRole('heading', { name: 'SFCCOM_B - Query results' })).toBeVisible();
 });
@@ -94,6 +96,51 @@ test('Monitoring says so when every signal is OK', async ({ page }) => {
   await page.goto(`${url}/#/monitoring`);
   await expect(page.locator('.all-ok')).toHaveText('All 1 signals OK');
   await expect(page.locator('.problem-card')).toHaveCount(0);
+});
+
+test('Monitoring layout stays stable at a maximized 1440p screen with 125 percent zoom', async () => {
+  const browser = await chromium.launch({ channel:'msedge', ignoreDefaultArgs:['--hide-scrollbars'] });
+  try {
+    const page = await browser.newPage();
+    // 125% zoom reduces the physical screen's available CSS pixels; allow for Edge's browser chrome.
+    await page.setViewportSize({ width:2024, height:1030 });
+    const codes = ['SFCCOM FTP Monitor', 'INVMOV', 'SFCCOM_FILE', 'PACKSN', 'INVMOV FTP Monitor',
+      'ITMAML FTP Monitor', 'ORDERS', 'GRNREC', 'PRDBOM', 'ITMAML RESP', 'GRNREC RESP',
+      'ORDERS RESP', 'PRDBOM RESP', 'INVMOV RESP', 'SFCCOM', 'SFCCOM RESP', 'PACKSN RESP'];
+    await page.route('**/api/monitoring', route => route.fulfill({ json:Array.from({ length:17 }, (_, i) => ({
+      code:codes[i], description:'Interface', group:'ERP', type:'sql', direction:'Outbound',
+      server:'sql-server-01.example.internal.test', database:'MonitoringDB', tileOrder:i, autoRefresh:0
+    })) }));
+    await page.route('**/api/monitoring-sql/*?hours=*', route => {
+      const i = codes.indexOf(decodeURIComponent(new URL(route.request().url()).pathname.split('/').pop()));
+      return route.fulfill({ json:{
+        status:i < 9 ? 'Failed' : 'OK', errorMessage:i < 9 ? 'No new data generated' : i === 14
+          ? 'ffHistory Gaps: 110 ffPackageHistory Gaps: 2 ffPOHistory Gaps: 0 XMLGenerated Gaps: (null)' : 'NACK: 0 Completed: 1',
+        checkedAt:minutesAgo(1), resultSets:[]
+      } });
+    });
+    await page.goto(`${url}/#/monitoring`);
+    await page.addStyleTag({ content:'::-webkit-scrollbar { width:15px; height:15px; }' });
+    await expect(page.locator('.signals-monitoring h1')).toHaveText('9 signals need attention');
+    await page.getByRole('button', { name:'Pause pages: Problems' }).click();
+    for (const height of [1024, 1028, 1032]) {
+      await page.setViewportSize({ width:2008, height });
+      await page.waitForTimeout(300);
+      const sizes = await page.evaluate(async () => {
+        const values = [];
+        for (let i = 0; i < 20; i++) {
+          await new Promise(requestAnimationFrame);
+          const board = document.querySelector('.monitor-board');
+          const grid = board.querySelector('.signal-tile-grid');
+          values.push(`${board.getBoundingClientRect().width}:${board.getBoundingClientRect().height}:${getComputedStyle(grid).gridTemplateColumns}:${getComputedStyle(grid).fontSize}`);
+        }
+        return [...new Set(values)];
+      });
+      expect(sizes, `Layout should settle at height ${height}`).toHaveLength(1);
+    }
+  } finally {
+    await browser.close();
+  }
 });
 
 test('Tile bars show the signal type at the bottom without status icons', async ({ page }) => {

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { once } from 'node:events';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir, userInfo } from 'node:os';
@@ -284,6 +284,187 @@ test('Flow check Run Query and save reject physical table writes', async t => {
   assert.match((await blocked.json()).message, /Flow check "New".*UPDATE dbo\.Orders/);
 });
 
+test('Cache usage counts requests, survives a restart and saves cache contents only when enabled', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'signal-cache-usage-'));
+  t.after(() => rm(directory, { recursive:true, force:true }));
+  let now = Date.parse('2026-06-15T12:00:00Z'), fail = false, app;
+  const options = {
+    platform:'win32', monitoringNow:() => now,
+    sqlOperation:async () => {
+      if (fail) throw new Error('Database unavailable');
+      return JSON.stringify({ resultSets:[{ columns:['Status','ErrorMessage'], rows:[['OK','']] }] });
+    }
+  };
+  const start = async () => {
+    app = createApp({ configurationFile:join(directory, 'configuration.json'), client:false, ...options });
+    const server = app.listen(0);
+    await new Promise(resolve => server.once('listening', resolve));
+    t.after(() => server.close());
+    return `http://127.0.0.1:${server.address().port}`;
+  };
+  let base = await start();
+  const post = (path, body) => fetch(`${base}${path}`, { method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify(body) });
+  const connection = { id:'db', name:'DB', server:'SQL', database:'DB', timeout:30, authentication:'Windows (service account)', username:'' };
+  const signal = { ...newSqlSignal(), code:'USAGE', connectionId:'db', query:"SELECT '{LastUTCTimeStamp}'", autoRefresh:1 };
+  assert.equal((await post('/api/admin/configuration', { connection:{ timeout:30 }, paths:[], flowChecks:[], sqlConnections:[connection], sqlSignals:[signal] })).status, 200);
+  const check = suffix => fetch(`${base}/api/monitoring-sql/USAGE?hours=24${suffix || ''}`);
+  const usage = async () => (await fetch(`${base}/api/admin/cache-usage?days=7`)).json();
+  const contentDirectory = join(directory, 'cache-content');
+
+  await check();
+  await check();
+  await app.locals.flushCacheUsage();
+  await assert.rejects(readdir(contentDirectory), { code:'ENOENT' }, 'Contents are not saved unless enabled');
+  assert.equal((await post('/api/admin/cache-usage/settings', { saveContent:'yes' })).status, 400);
+  assert.equal((await post('/api/admin/cache-usage/settings', { saveContent:true })).status, 200);
+  await check('&refresh=1');
+  fail = true;
+  assert.equal((await check('&refresh=1')).status, 502);
+  await app.locals.flushCacheUsage();
+
+  const files = await readdir(contentDirectory);
+  assert.equal(files.length, 1);
+  const content = JSON.parse(await readFile(join(contentDirectory, files[0]), 'utf8'));
+  assert.equal(content.signal, 'USAGE');
+  assert.equal(content.timeWindowHours, 24);
+  assert.equal(content.cached, true);
+  assert.match(content.input.query, new RegExp(content.input.windowStartUtc));
+  assert.equal(content.result.status, 'OK');
+
+  base = await start();
+  const restored = await usage();
+  assert.equal(restored.saveContent, true);
+  assert.equal(restored.entries, 0);
+  const { requests, cacheHits, sourceChecks, manualRefreshes, errors, contentFile } = restored.rows[0];
+  assert.deepEqual({ requests, cacheHits, sourceChecks, manualRefreshes, errors, contentFile },
+    { requests:4, cacheHits:1, sourceChecks:3, manualRefreshes:2, errors:1, contentFile:`cache-content/${files[0]}` });
+  now += 31 * 24 * 60 * 60 * 1000;
+  assert.deepEqual((await usage()).rows, [], 'Usage older than 30 days is removed');
+});
+
+test('Current API requests restart with each cache entry while chart history is kept', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'signal-cache-current-'));
+  t.after(() => rm(directory, { recursive:true, force:true }));
+  let now = new Date(2026, 5, 15, 9, 30).getTime(), calls = 0;
+  const { server } = await serveConfiguration(t, join(directory, 'configuration.json'), {
+    platform:'win32', monitoringNow:() => now,
+    sqlOperation:async () => { calls++; return JSON.stringify({ resultSets:[{ columns:['Status','ErrorMessage'], rows:[['OK','']] }] }); }
+  });
+  const connection = { id:'db', name:'DB', server:'SQL', database:'DB', timeout:30, authentication:'Windows (service account)', username:'' };
+  const signal = { ...newSqlSignal(), code:'LIVE', connectionId:'db', query:'SELECT 1', autoRefresh:1 };
+  const api = (path, body) => fetch(`http://127.0.0.1:${server.address().port}${path}`,
+    body && { method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify(body) });
+  const save = autoRefresh => api('/api/admin/configuration', { connection:{ timeout:30 }, paths:[], flowChecks:[], sqlConnections:[connection], sqlSignals:[{ ...signal, autoRefresh }] });
+  assert.equal((await save(1)).status, 200);
+  const check = () => api('/api/monitoring-sql/LIVE?hours=24');
+  const row = async () => (await (await api('/api/admin/cache-usage')).json()).rows[0];
+
+  await check();
+  await check();
+  await check();
+  assert.equal((await row()).currentRequests, 3);
+  now += 60 * 60000;
+  assert.equal((await row()).currentRequests, 0, 'Expired entries count nothing');
+  await check();
+  const current = await row();
+  assert.equal(current.currentRequests, 1);
+  assert.equal(current.requests, 4);
+  assert.deepEqual(current.trend.slice(9), [3, 1]);
+
+  const detail = await (await api('/api/admin/cache-usage/detail?type=sql&code=LIVE&hours=24&days=7')).json();
+  assert.equal(detail.timeline.length, 6 * 24 + 11);
+  assert.deepEqual([detail.byHour[9], detail.byHour[10], detail.byWeekday[1], detail.requests, detail.hourlyRequests], [3, 1, 4, 4, 4]);
+  assert.equal((await api('/api/admin/cache-usage/detail?type=sql&code=LIVE&hours=24&days=2')).status, 400);
+  assert.equal(calls, 2, 'Viewing usage never runs a source check');
+
+  assert.equal((await save(0)).status, 200);
+  assert.equal((await row()).currentRequests, null, 'Disabled caching is known before the next request');
+});
+
+test('Cache usage setting API reports write failures without changing the active setting', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'signal-cache-setting-'));
+  t.after(() => rm(directory, { recursive:true, force:true }));
+  const app = createApp({ configurationFile:join(directory, 'configuration.json'), client:false });
+  const server = app.listen(0);
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}/api/admin/cache-usage`;
+  const change = () => fetch(`${base}/settings`, {
+    method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify({ saveContent:true })
+  });
+  const target = join(directory, 'cache-usage.json');
+  await mkdir(target);
+  assert.equal((await change()).status, 500);
+  assert.equal((await (await fetch(base)).json()).saveContent, false);
+  await rm(target, { recursive:true });
+  assert.equal((await change()).status, 200);
+  assert.equal((await (await fetch(base)).json()).saveContent, true);
+});
+
+test('Monitoring caches SQL checks by signal and window, shares concurrent checks, and respects expiry and manual refresh', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'signal-sql-cache-'));
+  t.after(() => rm(directory, { recursive:true, force:true }));
+  let now = 1000000, calls = 0, fail = false, release;
+  const api = await serveConfiguration(t, join(directory, 'configuration.json'), {
+    platform:'win32', monitoringNow:() => now,
+    sqlOperation:async () => {
+      calls++;
+      if (release) await new Promise(resolve => { release.resolve = resolve; });
+      if (fail) throw new Error('Database unavailable');
+      return JSON.stringify({ resultSets:[{ columns:['Status','ErrorMessage'], rows:[['OK', String(calls)]] }] });
+    }
+  });
+  const connection = { id:'db', name:'DB', server:'SQL', database:'DB', timeout:30, authentication:'Windows (service account)', username:'' };
+  const signal = { ...newSqlSignal(), code:'CACHE', connectionId:'db', query:'SELECT 1', autoRefresh:1 };
+  const config = { connection:{ timeout:30 }, paths:[], flowChecks:[], sqlConnections:[connection], sqlSignals:[signal] };
+  assert.equal((await api.save(config)).status, 200);
+  const base = `http://127.0.0.1:${api.server.address().port}/api/monitoring-sql/CACHE`;
+  const get = async suffix => { const response = await fetch(`${base}${suffix}`); return { status:response.status, body:await response.json() }; };
+  assert.equal(calls, 0, 'No checks run without a request');
+  const first = await get('?hours=24');
+  assert.equal(calls, 1);
+  assert.deepEqual(await get('?hours=24'), first);
+  assert.equal(calls, 1);
+  await get('?hours=6');
+  assert.equal(calls, 2, 'Different windows are cached separately');
+  const remaining = async () => (await fetch(`${base}?hours=24`)).headers.get('x-cache-expires-in-ms');
+  assert.equal(await remaining(), '60000');
+  now += 59999;
+  assert.equal(await remaining(), '1', 'An older cached result reports only the time it has left');
+  assert.equal(calls, 2);
+  now++;
+  await get('?hours=24');
+  assert.equal(calls, 3, 'A request after expiry triggers a check');
+
+  release = {};
+  const firstRefresh = get('?hours=24&refresh=1');
+  while (!release.resolve) await new Promise(resolve => setTimeout(resolve, 5));
+  const concurrent = get('?hours=24');
+  const secondRefresh = get('?hours=24&refresh=1');
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(calls, 4);
+  release.resolve();
+  release = null;
+  const refreshed = await firstRefresh;
+  assert.deepEqual(await concurrent, refreshed);
+  assert.deepEqual(await secondRefresh, refreshed);
+  assert.deepEqual(await get('?hours=24'), refreshed);
+  assert.equal(calls, 4);
+  fail = true;
+  assert.equal((await get('?hours=24&refresh=1')).status, 502);
+  assert.equal((await get('?hours=24')).status, 502, 'A failed refresh must not return an old successful result');
+  fail = false;
+  await get('?hours=24');
+  assert.equal(calls, 7);
+  assert.equal((await api.save({ ...config, sqlSignals:[{ ...signal, autoRefresh:0 }] })).status, 200);
+  await get('?hours=24');
+  await get('?hours=24');
+  assert.equal(calls, 9, 'Zero interval does not cache page loads');
+  assert.equal((await api.save(config)).status, 200);
+  await get('?hours=24');
+  assert.equal(calls, 10, 'Saving configuration invalidates previous results');
+});
+
 test('SQL monitoring runs the configured query and reports its status independently of file signals', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'signal-sql-monitoring-'));
   t.after(() => rm(directory, { recursive:true, force:true }));
@@ -360,7 +541,7 @@ test('SQL monitoring runs the configured query and reports its status independen
     [{ columns:['Status','status','ErrorMessage'], rows:[['OK','OK',null]] }]
   ]) {
     output = JSON.stringify({ resultSets });
-    response = await fetch(`${sqlBase}/ITEM`);
+    response = await fetch(`${sqlBase}/ITEM?refresh=1`);
     assert.equal(response.status, 502);
     const invalid = await response.json();
     assert.match(invalid.message, /first result table/i);
@@ -978,6 +1159,25 @@ test('Flow file checks can use a file-based impersonation to access the network 
   assert.equal(used.status,400,'An impersonation used by a flow check cannot be removed');
 });
 
+test('File signal checks share cached scans and manual refresh replaces the result', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'signal-file-cache-'));
+  t.after(() => rm(directory, { recursive:true, force:true }));
+  const folder = join(directory, 'files');
+  await mkdir(folder);
+  const signal = { ...newFileSignal(), code:'LOCAL', pattern:'*.txt', format:'TXT', autoRefresh:1,
+    paths:[{ role:'WIP / Active', path:folder, subfolders:false }] };
+  const api = await serveConfiguration(t, join(directory, 'configuration.json'));
+  assert.equal((await api.save({ connection:{ timeout:30 }, paths:[], flowChecks:[], fileSignals:[signal] })).status, 200);
+  const url = `http://127.0.0.1:${api.server.address().port}/api/monitoring/LOCAL?hours=24`;
+  const initial = await (await fetch(url)).json();
+  assert.equal(initial.count, 0);
+  await writeFile(join(folder, 'new.txt'), 'hello');
+  assert.deepEqual(await (await fetch(url)).json(), initial);
+  const updated = await (await fetch(`${url}&refresh=1`)).json();
+  assert.equal(updated.count, 1);
+  assert.deepEqual(await (await fetch(url)).json(), updated);
+});
+
 test('SFTP signals persist with their SFTP server and are monitored through an SFTP session', async t => {
   const directory=await mkdtemp(join(tmpdir(),'signal-sftp-signals-'));
   t.after(()=>rm(directory,{recursive:true,force:true}));
@@ -1030,6 +1230,8 @@ test('SFTP signals persist with their SFTP server and are monitored through an S
   assert.equal(sessions[0].secret,'');
   assert.deepEqual(sessions[0].reads.sort(),['/out/wip/a.json','/out/wip/sub/b.json']);
   assert.ok(sessions.every(session=>session.closed));
+  assert.deepEqual(await (await fetch(`${root}/api/monitoring-sftp/PARTNER_OUT?hours=24`)).json(), result);
+  assert.equal(sessions.length, 1, 'A cached SFTP check does not open a new session');
 
   const fileId=result.paths[0].files.find(file=>file.name==='sub/b.json').id;
   const content=await fetch(`${root}/api/monitoring-sftp/PARTNER_OUT/files/${fileId}`);
@@ -1039,7 +1241,7 @@ test('SFTP signals persist with their SFTP server and are monitored through an S
   assert.ok(sessions.every(session=>session.closed),'Every SFTP session is closed after use');
 
   tree['/out/wip']=undefined;
-  const unreadable=await (await fetch(`${root}/api/monitoring-sftp/PARTNER_OUT?hours=24`)).json();
+  const unreadable=await (await fetch(`${root}/api/monitoring-sftp/PARTNER_OUT?hours=24&refresh=1`)).json();
   assert.equal(unreadable.status,'Unknown');
   assert.equal(unreadable.paths[0].error,'Unable to read this path or its file details.');
 });
@@ -1088,6 +1290,10 @@ test('FTP signals protect credentials, monitor files, and transfer their configu
   assert.equal(result.count, 1);
   assert.equal(sessions[0].secret, 'ftp-test-secret');
   assert.equal(sessions[0].server._secret, undefined);
+  assert.deepEqual(await (await fetch(`${root}/api/monitoring-ftp/REMOTE?hours=24`)).json(), result);
+  assert.equal(sessions.length, 1, 'A cached FTP check does not open a new session');
+  await fetch(`${root}/api/monitoring-ftp/REMOTE?hours=24&refresh=1`);
+  assert.equal(sessions.length, 2, 'Manual refresh opens a new FTP session');
   const id = result.paths[0].files[0].id;
   assert.equal(await (await fetch(`${root}/api/monitoring-ftp/REMOTE/files/${id}`)).text(), '{"needle":1}');
   assert.deepEqual((await (await fetch(`${root}/api/monitoring-ftp/REMOTE/search?q=needle`)).json()).matches, [id]);

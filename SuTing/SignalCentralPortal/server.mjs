@@ -6,9 +6,10 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
 import { userInfo } from 'node:os';
 import { mkdir, opendir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createLocalAdminBoundary, getAuthenticatedAdUser } from './local-access.mjs';
 import { createConfigurationHistory, diffConfiguration, diffConfigurationFile } from './configuration-history.mjs';
+import { cacheContentName, createCacheUsage } from './cache-usage.mjs';
 import { defaultFlowTypeId, defaultFlowTypes, validateFlowTypes } from './flow-types.mjs';
 import { sqlQueryWriteError, validateConnectionSettings, validateFileImpersonations, validateFileSignals, validateFtpSignals, validateSftpSignals, validateSqlSignals } from './monitoring-settings.mjs';
 import { inspectFileSignal, publicMonitoringResult, scanSignalPaths } from './file-monitoring.mjs';
@@ -42,6 +43,77 @@ function createSingleFlight() {
     if (!running.has(key)) running.set(key, Promise.resolve().then(task).finally(() => running.delete(key)));
     return running.get(key);
   };
+}
+
+// Tells the browser when to ask again, so a result that is already old is not kept for a full interval.
+function sendMonitoringResult(res, { statusCode, body, expiresInMs }) {
+  if (expiresInMs !== undefined) res.set('X-Cache-Expires-In-Ms', String(expiresInMs));
+  res.status(statusCode).json(body);
+}
+
+// identity: { type, code, hours } of the check, used for usage counts and saved cache contents.
+function createMonitoringCache(now, usage) {
+  const entries = new Map();
+  const running = new Map();
+  const maxBytes = 32 * 1024 * 1024;
+  let bytes = 0;
+  let generation = 0;
+  const remove = key => {
+    const entry = entries.get(key);
+    if (entry) { bytes -= entry.size; entries.delete(key); }
+  };
+  const check = (identity, source, minutes, force, task) => {
+    const key = createHash('sha256').update(source).digest('hex');
+    const shared = running.get(key);
+    if (shared) {
+      shared.session.requests++;
+      usage.count(identity, 'requests', 'sharedWaits');
+      return shared.operation;
+    }
+    const entry = entries.get(key);
+    if (!force && minutes > 0 && entry && now() - entry.time < minutes * 60000) {
+      entries.delete(key);
+      entries.set(key, entry);
+      entry.session.requests++;
+      usage.count(identity, 'requests', 'cacheHits');
+      return Promise.resolve({ ...entry.value, expiresInMs:minutes * 60000 - (now() - entry.time) });
+    }
+    remove(key);
+    usage.count(identity, 'requests', 'sourceChecks', ...(force ? ['manualRefreshes'] : []));
+    const started = generation;
+    const startedAt = now();
+    // Requests answered by this check and by the cache entry it creates.
+    const session = { requests:1 };
+    const operation = Promise.resolve().then(task).then(({ input, ...result }) => {
+      let cached = false;
+      const finishedAt = now();
+      if (started === generation && minutes > 0 && result.statusCode === 200) {
+        const size = Buffer.byteLength(JSON.stringify(result));
+        if (size <= maxBytes) {
+          while (entries.size >= 500 || bytes + size > maxBytes) remove(entries.keys().next().value);
+          entries.set(key, { identity, value:result, time:finishedAt, expires:finishedAt + minutes * 60000, size, session });
+          bytes += size;
+          cached = true;
+        }
+      }
+      if (result.statusCode !== 200) usage.count(identity, 'errors');
+      usage.writeContent(identity, {
+        signal:identity.code, type:identity.type, timeWindowHours:identity.hours,
+        checkStarted:new Date(startedAt).toISOString(), checkFinished:new Date(finishedAt).toISOString(),
+        manualRefresh:force, cached, cacheExpires:cached ? new Date(finishedAt + minutes * 60000).toISOString() : null,
+        input, statusCode:result.statusCode, result:result.body
+      });
+      return cached ? { ...result, expiresInMs:minutes * 60000 } : result;
+    }, error => {
+      usage.count(identity, 'errors');
+      throw error;
+    }).finally(() => { if (running.get(key)?.operation === operation) running.delete(key); });
+    running.set(key, { identity, session, operation });
+    return operation;
+  };
+  check.snapshot = () => ({ entries:[...entries.values()], bytes, checking:[...running.values()] });
+  check.clear = () => { generation++; entries.clear(); running.clear(); bytes = 0; };
+  return check;
 }
 
 // Folder and file checks on monitored paths: at most 4 at once, leaving the other threads free.
@@ -345,17 +417,25 @@ export function createApp({
   ftpAccess = openFtpAccess,
   platform = process.platform,
   presenceNow = Date.now,
+  monitoringNow = Date.now,
   // false: API only (dev mode mounts Vite instead of the built dist folder).
   client = true
 } = {}) {
 const app = express();
 const sharedCheck = createSingleFlight();
+const cacheUsage = createCacheUsage(dirname(configurationFile), { now:monitoringNow });
+const cachedMonitoringCheck = createMonitoringCache(monitoringNow, cacheUsage);
 const connectedUsers = new Map();
 const configurationHistory = createConfigurationHistory(configurationHistoryFile, { now:historyNow });
 const historyTimer = setInterval(() => {
   configurationHistory.purge().catch(error => console.error('Failed to purge configuration history:', error.message));
+  cacheUsage.purge().catch(error => console.error('Failed to purge cache usage:', error.message));
 }, 60 * 60 * 1000);
 historyTimer.unref();
+setInterval(() => {
+  cacheUsage.flush().catch(error => console.error('Failed to write cache usage data:', error.message));
+}, 60 * 1000).unref();
+app.locals.flushCacheUsage = () => cacheUsage.flush();
 async function recordHistory(req, source, changes) {
   try {
     await configurationHistory.record({ user:getAuthenticatedAdUser(req), source, changes:changes() });
@@ -427,6 +507,65 @@ app.get('/api/admin/configuration-history', async (_req, res) => {
   catch (error) {
     console.error('Failed to load configuration history:', error.message);
     res.status(500).json({ message:'Unable to load configuration history.' });
+  }
+});
+
+app.get('/api/admin/cache-usage', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const days = Number(req.query.days ?? 1);
+  if (![1, 7, 30].includes(days)) return res.status(400).json({ message:'Invalid cache usage period.' });
+  try {
+    const { entries, bytes, checking } = cachedMonitoringCheck.snapshot();
+    const live = new Map(entries.map(entry => [cacheContentName(entry.identity), entry]));
+    const inProgress = new Map(checking.map(run => [cacheContentName(run.identity), run.session]));
+    const files = await cacheUsage.contentFiles();
+    const configuration = await readConfiguration();
+    const uncached = new Set(Object.entries({ sql:'sqlSignals', file:'fileSignals', sftp:'sftpSignals', ftp:'ftpSignals' })
+      .flatMap(([type, list]) => (configuration[list] || []).filter(signal => !(signal?.autoRefresh > 0))
+        .map(signal => JSON.stringify([type, signal?.code]))));
+    const rows = cacheUsage.summary(days).map(row => {
+      const name = cacheContentName(row);
+      const entry = live.get(name);
+      const session = inProgress.get(name) ?? (entry && entry.expires > monitoringNow() ? entry.session : null);
+      return { ...row,
+        // Requests of the current cache entry; null when the signal is not cached at all.
+        currentRequests:uncached.has(JSON.stringify([row.type, row.code])) ? null : session?.requests ?? 0,
+        trend:cacheUsage.trend(row, days),
+        cached:entry ? { created:new Date(entry.time).toISOString(), expires:new Date(entry.expires).toISOString(),
+          expired:entry.expires <= monitoringNow(), size:entry.size } : null,
+        contentFile:files.has(name) ? `cache-content/${name}` : null };
+    });
+    res.json({ saveContent:cacheUsage.saveContent(), entries:entries.length, bytes, rows });
+  } catch (error) {
+    console.error('Failed to load cache usage:', error.message);
+    res.status(500).json({ message:'Unable to load cache usage.' });
+  }
+});
+
+// Chart data for one row, loaded only when an administrator opens it. It never runs a source check.
+app.get('/api/admin/cache-usage/detail', (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const days = Number(req.query.days ?? 1);
+  const hours = Number(req.query.hours);
+  const { type, code } = req.query;
+  if (![1, 7, 30].includes(days) || !Number.isInteger(hours) || typeof type !== 'string' || typeof code !== 'string') {
+    return res.status(400).json({ message:'Invalid cache usage request.' });
+  }
+  res.json(cacheUsage.detail({ type, code, hours }, days));
+});
+
+app.post('/api/admin/cache-usage/settings', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const saveContent = req.body?.saveContent;
+  if (typeof saveContent !== 'boolean') return res.status(400).json({ message:'saveContent must be true or false.' });
+  try {
+    const changed = await cacheUsage.setSaveContent(saveContent);
+    const historyWarning = await recordHistory(req, 'Cache usage', () => changed
+      ? [{ setting:'Save cache contents', before:String(!saveContent), after:String(saveContent) }] : []);
+    res.json({ saveContent, ...(historyWarning ? { historyWarning } : {}) });
+  } catch (error) {
+    console.error('Failed to save the cache usage setting:', error.message);
+    res.status(500).json({ message:'Unable to save the cache usage setting.' });
   }
 });
 
@@ -539,6 +678,7 @@ registerFileAdmin(app, {
   shouldAuditFile: path => ['configuration.json', 'config.signalcentral.json', 'web.config'].includes(path.split('/').pop().toLowerCase()),
   onFileSaved: (req, root, path, before, after) => {
     const name = path.split('/').pop();
+    if (root === 'data' && resolve(dirname(configurationFile), path) === resolve(configurationFile)) cachedMonitoringCheck.clear();
     return recordHistory(req, `Files: ${root}/${path}`, () => diffConfigurationFile(name, before, after));
   }
 });
@@ -913,7 +1053,7 @@ async function fileAccessForSignal(signal) {
       if (typeof result.content !== 'string') throw new Error('Invalid file response.');
       return Buffer.from(result.content, 'base64').toString('utf8');
     },
-    cacheKey: account._secret
+    cacheKey: JSON.stringify([account.username, account._secret])
   };
 }
 
@@ -1025,26 +1165,31 @@ app.get('/api/monitoring-sql/:code', async (req, res) => {
     const connection = connections.find(item => item.id === signal.connectionId);
     const validation = validateStoredSqlConnection(connection);
     if (validation) throw new Error(validation);
-    // Screens that refresh the same tile at the same moment share one query (and one powershell.exe).
-    const output = await sharedCheck(JSON.stringify(['sql', hours, signal, connection]), async () => {
+    const response = await cachedMonitoringCheck({ type:'sql', code:signal.code, hours },
+      JSON.stringify(['sql', hours, signal, connection]), signal.autoRefresh, req.query.refresh === '1', async () => {
       let password = '';
       if (connection.authentication === 'SQL account' || (connection.authentication === 'Windows (service account)' && connection.username?.trim())) {
         if (!connection._secret) throw new Error('The saved SQL Server connection has no password.');
         password = await sqlProcesses(() => unprotectSecret(connection._secret, platform));
       }
-      return sqlOperation(connection, 'monitoring-query', {
-        authentication: connection.authentication, username: connection.username, password,
-        query: substituteSqlSignalPlaceholders(signal.query, signal.frequency, signal.overdue, hours)
+      const queryTime = Date.now();
+      const query = substituteSqlSignalPlaceholders(signal.query, signal.frequency, signal.overdue, hours, queryTime);
+      const input = { server:connection.server, database:connection.database,
+        windowStartUtc:new Date(queryTime - hours * 3600000).toISOString(), query };
+      const output = await sqlOperation(connection, 'monitoring-query', {
+        authentication: connection.authentication, username: connection.username, password, query
       });
+      const result = JSON.parse(output);
+      if (!validResultTables(result?.resultSets)) throw new Error('The query returned invalid result tables.');
+      const status = sqlSignalStatus(result.resultSets);
+      const checkedAt = new Date().toISOString();
+      if (!status) {
+        return { statusCode:502, input, body:{ message:'The first result table must contain a row with one valid Status and one ErrorMessage column.',
+          resultSets:result.resultSets, checkedAt } };
+      }
+      return { statusCode:200, input, body:{ ...status, resultSets:result.resultSets, checkedAt } };
     });
-    const result = JSON.parse(output);
-    if (!validResultTables(result?.resultSets)) throw new Error('The query returned invalid result tables.');
-    const status = sqlSignalStatus(result.resultSets);
-    if (!status) {
-      return res.status(502).json({ message: 'The first result table must contain a row with one valid Status and one ErrorMessage column.',
-        resultSets: result.resultSets, checkedAt: new Date().toISOString() });
-    }
-    res.json({ ...status, resultSets: result.resultSets, checkedAt: new Date().toISOString() });
+    sendMonitoringResult(res, response);
   } catch (error) {
     console.error('SQL Server monitoring failed:', error.message);
     res.status(502).json({ message: 'Unable to load SQL Server signal. Check the connection and SQL query result.' });
@@ -1119,9 +1264,16 @@ for (const { prefix, kind, signals, prepare } of fileSignalSources) {
       const signal = (await signals()).find(item => item.code === req.params.code);
       if (!signal) return res.status(404).json({ message: 'Signal not found.' });
       const { key, run } = await prepare(signal);
-      const result = await sharedCheck(JSON.stringify([kind, hours, signal, key]),
-        () => run((access, guard) => guard(() => inspectFileSignal(signal, hours, Date.now(), access, key))));
-      res.set('Cache-Control', 'no-store').json(publicMonitoringResult(result));
+      const response = await cachedMonitoringCheck({ type:kind, code:signal.code, hours },
+        JSON.stringify([kind, hours, signal, key]), signal.autoRefresh, req.query.refresh === '1', async () => {
+          let checkTime;
+          const result = await run((access, guard) =>
+            guard(() => inspectFileSignal(signal, hours, checkTime = Date.now(), access, key)));
+          const input = { paths:signal.paths, pattern:signal.pattern, format:signal.format,
+            windowStartUtc:new Date(checkTime - hours * 3600000).toISOString() };
+          return { statusCode:200, input, body:publicMonitoringResult(result) };
+        });
+      sendMonitoringResult(res.set('Cache-Control', 'no-store'), response);
     } catch (error) {
       console.error(`Failed to check ${kind} monitoring signal:`, error.message);
       res.status(500).json({ message: 'Unable to check this signal.' });
@@ -1418,6 +1570,7 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
     await mkdir(dirname(configurationFile), { recursive: true });
     await writeFile(temporaryFile, `${JSON.stringify(configuration, null, 2)}\n`, { flag: 'wx' });
     await rename(temporaryFile, configurationFile);
+    cachedMonitoringCheck.clear();
     const persistedConfiguration = JSON.parse(await readFile(configurationFile, 'utf8'));
     const persistedPortalAdmins = Array.isArray(persistedConfiguration.portalAdmins) ? persistedConfiguration.portalAdmins : [];
     if (JSON.stringify(persistedPortalAdmins) !== JSON.stringify(portalAdmins)) {
