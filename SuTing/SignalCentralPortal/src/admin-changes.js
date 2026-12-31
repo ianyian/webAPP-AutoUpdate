@@ -10,10 +10,12 @@ const lists = [
   ['portalAdmins', 'Admin account', item => item],
   ['sqlConnections', 'SQL connection', item => item.name, item => item.id],
   ['sftpServers', 'SFTP server', item => item.name, item => item.id],
+  ['ftpServers', 'FTP server', item => item.name, item => item.id],
   ['fileImpersonations', 'file access account', item => item.name, item => item.id],
   ['fileSignals', 'file signal', item => item.code],
   ['sqlSignals', 'SQL signal', item => item.code],
   ['sftpSignals', 'SFTP signal', item => item.code],
+  ['ftpSignals', 'FTP signal', item => item.code],
   ['flowTypes', 'flow type', item => item.name, item => item.id],
   ['flowChecks', 'flow check', item => item.name],
   ['paths', 'network path', item => item.name]

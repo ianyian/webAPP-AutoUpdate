@@ -3,7 +3,7 @@ export const groups = ['ERP', 'Customer', 'Internal'];
 export const SEVERITY = { Failed: 0, Overdue: 1, Unknown: 2 };
 export const isProblem = status => status in SEVERITY;
 export const signalKey = signal => `${signal.type || 'file'}:${signal.code}`;
-export const typeName = signal => ({ sql: 'SQL', sftp: 'SFTP' })[signal.type] || 'File';
+export const typeName = signal => ({ sql: 'SQL', sftp: 'SFTP', ftp: 'FTP' })[signal.type] || 'File';
 export const typeLabel = signal => `${typeName(signal)} ${signal.direction === 'Inbound' ? 'in' : 'out'}`;
 export const plural = (count, noun) => `${count} ${noun}${count === 1 ? '' : 's'}`;
 

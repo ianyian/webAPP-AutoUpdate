@@ -250,6 +250,40 @@ test('Run Query executes an unsaved SQL signal query and reports the tile status
   assert.equal(calls.length, 3);
 });
 
+test('Flow check Run Query and save reject physical table writes', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'flow-sql-run-'));
+  t.after(() => rm(directory, { recursive:true, force:true }));
+  const file = join(directory, 'configuration.json');
+  const sqlConnection = { id:'erp', name:'ERP', server:'SQL', database:'DB', timeout:30, authentication:'Windows (service account)', username:'' };
+  const legacy = { name:'Legacy', connectionId:'erp', query:'DELETE FROM dbo.Log; SELECT @sn;' };
+  const base = { connection:{ timeout:30 }, paths:[], sqlConnections:[sqlConnection], sqlSignals:[] };
+  await writeFile(file, JSON.stringify({ ...base, flowChecks:[legacy] }));
+  const calls = [];
+  const resultSets = [{ columns:['Serial'], rows:[['SN1']] }];
+  const api = await serveConfiguration(t, file, { platform:'win32',
+    sqlOperation:async (connection, operation, parameters) => { calls.push({ operation, parameters }); return JSON.stringify({ hasRecords:true, resultSets }); } });
+  const url = `http://127.0.0.1:${api.server.address().port}/api/admin/run-flow-query`;
+  const run = body => fetch(url, { method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify(body) });
+
+  const scratch = 'INSERT INTO @items VALUES (@sn); SELECT * FROM @items';
+  const response = await run({ connection:sqlConnection, query:scratch, serialNumber:' SN1 ' });
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).resultSets, resultSets);
+  assert.equal(calls[0].operation, 'flow');
+  assert.equal(calls[0].parameters.query, scratch);
+  assert.equal(calls[0].parameters.serialNumber, 'SN1');
+  const blockedRun = await run({ connection:sqlConnection, query:'UPDATE dbo.Orders SET id = 1', serialNumber:'SN1' });
+  assert.equal(blockedRun.status, 400);
+  assert.match((await blockedRun.json()).message, /must not change physical tables/);
+  assert.equal((await run({ connection:sqlConnection, query:'SELECT 1', serialNumber:' ' })).status, 400);
+  assert.equal(calls.length, 1);
+
+  assert.equal((await api.save({ ...base, flowChecks:[legacy] })).status, 200);
+  const blocked = await api.save({ ...base, flowChecks:[legacy, { ...legacy, name:'New', query:'UPDATE dbo.Orders SET id = 1' }] });
+  assert.equal(blocked.status, 400);
+  assert.match((await blocked.json()).message, /Flow check "New".*UPDATE dbo\.Orders/);
+});
+
 test('SQL monitoring runs the configured query and reports its status independently of file signals', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'signal-sql-monitoring-'));
   t.after(() => rm(directory, { recursive:true, force:true }));
@@ -1010,6 +1044,88 @@ test('SFTP signals persist with their SFTP server and are monitored through an S
   assert.equal(unreadable.paths[0].error,'Unable to read this path or its file details.');
 });
 
+test('FTP signals protect credentials, monitor files, and transfer their configuration', async t => {
+  if (process.platform !== 'win32') return t.skip('Windows DPAPI is required.');
+  const directory = await mkdtemp(join(tmpdir(), 'signal-ftp-signals-'));
+  t.after(() => rm(directory, { recursive:true, force:true }));
+  const sessions = [], now = Date.now();
+  const file = join(directory, 'configuration.json');
+  const api = await serveConfiguration(t, file, {
+    ftpAccess: async (server, secret) => {
+      const session = { server, secret, closed:false };
+      sessions.push(session);
+      return {
+        posix:true,
+        list:async path => {
+          if (path !== '/wip') throw new Error('No such path');
+          return [{ name:'a.json', file:true, directory:false, size:12, birthtimeMs:now, modifiedMs:now }];
+        },
+        read:async () => '{"needle":1}',
+        close:() => { session.closed = true; }
+      };
+    }
+  });
+  const server = { id:'ftp', name:'Partner FTP', host:'files.example', port:21, username:'reader', password:'ftp-test-secret' };
+  const signal = { ...newFileSignal(), code:'REMOTE', pattern:'*.json', format:'JSON', failedWhen:'Parse error',
+    ftpServerId:'ftp', paths:[{ role:'WIP / Active', path:'/wip', subfolders:false }] };
+  const base = { connection:{ timeout:30 }, paths:[], flowChecks:[], fileSignals:[], sqlSignals:[], sqlConnections:[], sftpServers:[], ftpServers:[server], ftpSignals:[signal] };
+  assert.equal((await api.save({ ...base, ftpSignals:[{ ...signal, ftpServerId:'missing' }] })).status, 400);
+  assert.equal((await api.save({ ...base, ftpServers:[{ ...server, port:0 }] })).status, 400);
+  assert.equal((await api.save(base)).status, 200);
+  const saved = await (await api.get()).json();
+  assert.equal(saved.ftpServers[0].hasSecret, true);
+  assert.equal('password' in saved.ftpServers[0], false);
+  assert.equal('_secret' in saved.ftpServers[0], false);
+  assert.doesNotMatch(await readFile(file, 'utf8'), /ftp-test-secret/);
+  assert.equal((await api.save({ ...saved, ftpServers:[] })).status, 400);
+  assert.equal((await api.save({ ...saved, ftpServers:[{ ...saved.ftpServers[0], username:'other' }] })).status, 400);
+
+  const root = `http://127.0.0.1:${api.server.address().port}`;
+  const list = await (await fetch(`${root}/api/monitoring`)).json();
+  assert.equal(list.find(item => item.code === 'REMOTE').type, 'ftp');
+  const result = await (await fetch(`${root}/api/monitoring-ftp/REMOTE?hours=24`)).json();
+  assert.equal(result.status, 'OK');
+  assert.equal(result.count, 1);
+  assert.equal(sessions[0].secret, 'ftp-test-secret');
+  assert.equal(sessions[0].server._secret, undefined);
+  const id = result.paths[0].files[0].id;
+  assert.equal(await (await fetch(`${root}/api/monitoring-ftp/REMOTE/files/${id}`)).text(), '{"needle":1}');
+  assert.deepEqual((await (await fetch(`${root}/api/monitoring-ftp/REMOTE/search?q=needle`)).json()).matches, [id]);
+  assert.ok(sessions.every(session => session.closed));
+
+  const transfer = (action, body) => fetch(`${root}/api/admin/configuration/${action}`, {
+    method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify(body)
+  });
+  const portable = await (await transfer('export', { ...saved, portable:true })).json();
+  assert.equal(portable.configuration.ftpServers[0].requiresPassword, true);
+  assert.doesNotMatch(JSON.stringify(portable), /ftp-test-secret|protectedSecret|"password"\s*:/);
+  const destination = await serveConfiguration(t, join(directory, 'destination.json'));
+  const imported = await (await fetch(`http://127.0.0.1:${destination.server.address().port}/api/admin/configuration/import`, {
+    method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify(portable)
+  })).json();
+  assert.equal(imported.configuration.ftpSignals[0].ftpServerId, 'ftp');
+  assert.equal((await destination.save(imported.configuration)).status, 400);
+  imported.configuration.ftpServers[0].password = 'replacement';
+  assert.equal((await destination.save(imported.configuration)).status, 200);
+  const renamed = structuredClone(portable);
+  renamed.configuration.ftpServers[0].id = 'remote-id';
+  renamed.configuration.ftpSignals[0].ftpServerId = 'remote-id';
+  const matched = await (await fetch(`http://127.0.0.1:${destination.server.address().port}/api/admin/configuration/import`, {
+    method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify(renamed)
+  })).json();
+  assert.equal(matched.configuration.ftpSignals[0].ftpServerId, 'ftp');
+  assert.equal(matched.configuration.ftpServers[0].requiresPassword, undefined);
+  assert.equal((await destination.save(matched.configuration)).status, 200);
+  const legacy = structuredClone(portable);
+  delete legacy.configuration.ftpServers;
+  delete legacy.configuration.ftpSignals;
+  const legacyResult = await fetch(`http://127.0.0.1:${destination.server.address().port}/api/admin/configuration/import`, {
+    method:'POST', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify(legacy)
+  });
+  assert.equal(legacyResult.status, 200);
+  assert.equal((await legacyResult.json()).configuration.ftpServers[0].id, 'ftp');
+});
+
 test('Empty flow results report the query table or configured file path', async t => {
   const directory=await mkdtemp(join(tmpdir(),'signal-flow-source-'));
   t.after(()=>rm(directory,{recursive:true,force:true}));
@@ -1333,8 +1449,136 @@ test('Portal Admin allowlist blocks other and spoofed identities', async t => {
   assert.equal(blocked.status, 403);
   const allowed = await fetch(`${base}/api/admin/runtime-user`, { headers: { 'X-IIS-User': 'DOMAIN\\Alice' } });
   assert.equal(allowed.status, 200);
-  const runQuery = await fetch(`${base}/api/admin/run-sql-signal-query`, { method:'POST', headers: { 'X-IIS-User': 'DOMAIN\\Bob', 'Content-Type':'application/json' }, body:'{}' });
-  assert.equal(runQuery.status, 403);
+  for (const path of ['test-connection', 'test-sql-connection', 'test-sftp-server', 'test-ftp-server', 'run-sql-signal-query', 'run-flow-query', 'Test-SQL-Connection/']) {
+    const blockedPost = await fetch(`${base}/api/admin/${path}`, { method:'POST', headers: { 'X-IIS-User': 'DOMAIN\\Bob', 'Content-Type':'application/json' }, body:'{}' });
+    assert.equal(blockedPost.status, 403, path);
+  }
+});
+
+test('Connected users group heartbeats by identity, expire after two minutes, and require Admin access', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'signal-presence-'));
+  t.after(() => rm(directory, { recursive:true, force:true }));
+  const configurationFile = join(directory, 'configuration.json');
+  await writeFile(configurationFile, JSON.stringify({ portalAdmins:['DOMAIN\\Alice'] }));
+  let now = Date.parse('2026-01-01T00:00:00Z');
+  const server = createApp({ configurationFile, presenceNow:() => now }).listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const heartbeat = async headers => fetch(`${base}/api/presence`, { method:'POST', headers });
+  const list = async headers => fetch(`${base}/api/admin/connected-users`, { headers });
+  const alice = { 'X-IIS-User':'DOMAIN\\Alice' };
+  assert.equal((await heartbeat(alice)).status, 204);
+  now += 1000;
+  assert.equal((await heartbeat({ 'X-IIS-User':'domain\\alice' })).status, 204);
+  assert.equal((await heartbeat({ 'X-IIS-User':'DOMAIN\\Bob' })).status, 204);
+  assert.equal((await heartbeat({})).status, 204);
+  assert.equal((await heartbeat({ 'X-Forwarded-User':'DOMAIN\\Mallory' })).status, 204);
+  assert.equal((await list({ 'X-IIS-User':'DOMAIN\\Bob' })).status, 403);
+  assert.equal((await fetch(`${base}/api/admin/CONNECTED-USERS/`, { headers:{ 'X-IIS-User':'DOMAIN\\Bob' } })).status, 403);
+  const response = await list(alice);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.deepEqual((await response.json()).users.map(user => user.identity), ['domain\\alice','DOMAIN\\Bob',null]);
+  now += 119999;
+  assert.equal((await (await list(alice)).json()).users.length, 3);
+  await heartbeat(alice);
+  now++;
+  assert.deepEqual((await (await list(alice)).json()).users, [{ identity:'DOMAIN\\Alice', lastSeen:new Date(now - 1).toISOString() }]);
+  now += 119999;
+  assert.deepEqual((await (await list(alice)).json()).users, []);
+});
+
+test('Configuration history records portal and named file saves, redacts secrets and requires Admin access', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'signal-history-api-'));
+  t.after(() => rm(directory, { recursive:true, force:true }));
+  const configurationFile = join(directory, 'configuration.json');
+  await writeFile(configurationFile, JSON.stringify({ connection:{timeout:30}, paths:[], flowChecks:[], portalAdmins:['DOMAIN\\Alice'] }));
+  await writeFile(join(directory, 'config.signalcentral.json'), '{"port":3002,"token":"old-secret"}');
+  await writeFile(join(directory, 'web.config'), '<configuration><add name="password" value="old-secret"/></configuration>');
+  const server = createApp({ configurationFile }).listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const alice = { 'X-IIS-User':'DOMAIN\\Alice', 'Content-Type':'application/json' };
+  const post = (path, body, headers = alice, method = 'POST') => fetch(`${base}${path}`, { method, headers, body:JSON.stringify(body) });
+  const save = await post('/api/admin/configuration', { connection:{timeout:45}, paths:[], flowChecks:[], portalAdmins:['DOMAIN\\Alice'] });
+  assert.equal(save.status, 200);
+  assert.equal((await save.json()).historyWarning, undefined);
+  const file = await post('/api/admin/files/content', { root:'data', path:'config.signalcentral.json', text:'{"port":3003,"token":"new-secret"}' }, alice, 'PUT');
+  assert.equal(file.status, 200);
+  const xml = await post('/api/admin/files/content', { root:'data', path:'web.config', text:'<configuration><add name="password" value="new-secret"/></configuration>' }, alice, 'PUT');
+  assert.equal(xml.status, 200);
+  const admins = await post('/api/admin/portal-admins', {portalAdmins:['DOMAIN\\Alice','DOMAIN\\Carol']});
+  assert.equal(admins.status, 200);
+  const editedConfiguration = JSON.parse(await readFile(configurationFile, 'utf8'));
+  editedConfiguration.connection.timeout = 50;
+  const configurationEdit = await post('/api/admin/files/content',
+    {root:'data',path:'configuration.json',text:JSON.stringify(editedConfiguration)}, alice, 'PUT');
+  assert.equal(configurationEdit.status, 200);
+  const denied = await fetch(`${base}/api/admin/CONFIGURATION-HISTORY/`, { headers:{'X-IIS-User':'DOMAIN\\Bob'} });
+  assert.equal(denied.status, 403);
+  const response = await fetch(`${base}/api/admin/configuration-history`, { headers:alice });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  const { entries } = await response.json();
+  assert.equal(entries.length, 5);
+  assert.deepEqual(entries.map(entry => entry.source), ['Files: data/configuration.json', 'Portal Admin accounts',
+    'Files: data/web.config', 'Files: data/config.signalcentral.json', 'Portal configuration']);
+  assert.ok(entries.every(entry => entry.user === 'DOMAIN\\Alice'));
+  assert.deepEqual(entries[4].changes.find(change => change.setting === 'connection.timeout'),
+    {setting:'connection.timeout', before:'30', after:'45'});
+  assert.deepEqual(entries[3].changes.find(change => change.setting === 'port'),
+    {setting:'port', before:'3002', after:'3003'});
+  assert.deepEqual(entries[0].changes.find(change => change.setting === 'connection.timeout'),
+    {setting:'connection.timeout', before:'45', after:'50'});
+  assert.ok(entries[1].changes.some(change => change.after === '"DOMAIN\\\\Carol"'));
+  assert.doesNotMatch(JSON.stringify(entries), /old-secret|new-secret/);
+});
+
+test('Configuration and file saves succeed with a warning when history cannot be written', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'signal-history-warning-'));
+  t.after(() => rm(directory, { recursive:true, force:true }));
+  const configurationFile = join(directory, 'configuration.json');
+  await writeFile(configurationFile, JSON.stringify({connection:{timeout:30}, paths:[], flowChecks:[]}));
+  const server = createApp({ configurationFile, configurationHistoryFile:directory }).listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const request = (path, body, method) => fetch(`${base}${path}`, { method, headers:{'Content-Type':'application/json'}, body:JSON.stringify(body) });
+  const response = await request('/api/admin/configuration', {connection:{timeout:45}, paths:[], flowChecks:[]}, 'POST');
+  const result = await response.json();
+  assert.equal(response.status, 200);
+  assert.match(result.historyWarning, /saved.*history could not be recorded/i);
+  assert.equal(JSON.parse(await readFile(configurationFile, 'utf8')).connection.timeout, 45);
+  const file = await request('/api/admin/files/content', {root:'data',path:'configuration.json',text:'{"connection":{"timeout":60}}'}, 'PUT');
+  assert.equal(file.status, 200);
+  assert.match((await file.json()).historyWarning, /saved.*history could not be recorded/i);
+  assert.equal(JSON.parse(await readFile(configurationFile, 'utf8')).connection.timeout, 60);
+});
+
+test('Concurrent configuration saves record the actual previous value for each change', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'signal-history-concurrent-'));
+  t.after(() => rm(directory, { recursive:true, force:true }));
+  const configurationFile = join(directory, 'configuration.json');
+  await writeFile(configurationFile, JSON.stringify({connection:{timeout:30}, paths:[], flowChecks:[]}));
+  const server = createApp({configurationFile}).listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const save = timeout => fetch(`${base}/api/admin/configuration`, {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({connection:{timeout}, paths:[], flowChecks:[]})
+  });
+  const responses = await Promise.all([save(40), save(50)]);
+  assert.ok(responses.every(response => response.status === 200));
+  const {entries} = await (await fetch(`${base}/api/admin/configuration-history`)).json();
+  assert.equal(entries.length, 2);
+  const newest = entries[0].changes.find(change => change.setting === 'connection.timeout');
+  const oldest = entries[1].changes.find(change => change.setting === 'connection.timeout');
+  assert.equal(oldest.before, '30');
+  assert.equal(newest.before, oldest.after);
+  assert.equal(Number(newest.after), JSON.parse(await readFile(configurationFile, 'utf8')).connection.timeout);
 });
 
   async function serveConfiguration(t, configurationFile, options = {}) {

@@ -166,14 +166,14 @@ test('Monitoring automatically refreshes enabled intervals and keeps manual tile
     return route.fulfill({ json: { status: 'OK', count: 0, latest: null, checkedAt: new Date().toISOString(), reasons: [], paths: [] } });
   });
   await page.goto(`${url}/#/monitoring`);
-  await expect(page.getByRole('button', { name: 'Open AUTO files' })).toContainText('OK');
-  await expect(page.getByRole('button', { name: 'Open MANUAL files' })).toContainText('OK');
+  await expect(page.getByRole('button', { name: 'Open AUTO files' })).toHaveAccessibleName(/, OK$/);
+  await expect(page.getByRole('button', { name: 'Open MANUAL files' })).toHaveAccessibleName(/, OK$/);
   expect(requests).toEqual({ AUTO: 1, MANUAL: 1 });
   await page.clock.fastForward(61000);
   await expect.poll(() => requests.AUTO).toBe(2);
   const autoTile = page.locator('.monitoring-tile').filter({ hasText: 'AUTO' }).first();
   await expect(autoTile.locator('.tile-refreshing')).toBeVisible();
-  await expect(autoTile).toContainText('OK');
+  await expect(autoTile.locator('.signal-tile-main')).toHaveAccessibleName(/, OK$/);
   finishAutoRefresh();
   await expect(autoTile.locator('.tile-refreshing')).toHaveCount(0);
   expect(requests.MANUAL).toBe(1);
@@ -206,14 +206,14 @@ test('Monitoring shows independent refresh indicators for file and SQL tiles', a
   await expect.poll(() => pending.sql.length).toBe(1);
   pending.file.shift()(success);
   await expect(file.locator('.tile-refreshing')).toHaveCount(0);
-  await expect(file).toContainText('OK');
+  await expect(file.locator('.signal-tile-main')).toHaveAccessibleName(/, OK$/);
   await expect(sql.locator('.tile-refreshing')).toBeVisible();
   pending.sql.shift()(success);
   await expect(sql.locator('.tile-refreshing')).toHaveCount(0);
 
   await sql.getByRole('button', { name:'Refresh ITEM SQL signal' }).click();
   await expect(sql.locator('.tile-refreshing')).toBeVisible();
-  await expect(sql).toContainText('OK');
+  await expect(sql.locator('.signal-tile-main')).toHaveAccessibleName(/, OK$/);
   await expect(file.locator('.tile-refreshing')).toHaveCount(0);
   await expect.poll(() => pending.sql.length).toBe(1);
   pending.sql.shift()({ status:500, json:{ message:'Procedure failed' } });
@@ -249,7 +249,7 @@ test('Monitoring tile background follows status and updates on refresh', async (
   for (const [next, colour, part] of [['OK', 'rgb(27, 122, 69)', lamp], ['Overdue', 'rgb(245, 168, 0)', tile], ['Unknown', 'rgb(89, 99, 110)', tile], ['Failed', 'rgb(195, 18, 47)', tile]]) {
     status = next;
     await page.getByRole('button', { name: 'Refresh STATUS' }).click();
-    await expect(tile).toContainText(next);
+    await expect(tile.locator('.signal-tile-main')).toHaveAccessibleName(new RegExp(`, ${next}$`));
     await expect(part).toHaveCSS('background-color', colour);
   }
 });
@@ -334,7 +334,7 @@ test('Monitoring displays SQL and file signals with the same code independently'
   await page.goto(`${url}/#/monitoring`);
   const file = page.getByRole('button', { name:'Open ITEM files' });
   const sql = page.locator('.monitoring-tile').filter({ hasText:'SQL signal' });
-  await expect(file).toContainText('OK');
+  await expect(file).toHaveAccessibleName(/, OK$/);
   await expect(file).toContainText('In WIP, last 24 h1');
   await expect(sql).toContainText('SQL out');
   await expect(sql).toContainText(`${server} / ${database}`);
@@ -349,7 +349,7 @@ test('Monitoring displays SQL and file signals with the same code independently'
   await expect(sql.getByRole('button', { name:'Open ITEM files' })).toHaveCount(0);
   sqlStatus = 'OK';
   await sql.getByRole('button', { name:'Refresh ITEM SQL signal' }).click();
-  await expect(sql).toContainText('OK');
+  await expect(sql.locator('.signal-tile-main')).toHaveAccessibleName(/, OK$/);
   await expect(sql).not.toContainText('SQL failed detail');
   await expect(sql.locator('.tile-lamp')).toHaveCSS('background-color', 'rgb(27, 122, 69)');
   // With one shared SQL source the heading names it, not every tile.
@@ -791,6 +791,120 @@ test('SFTP signal settings select an SFTP server, persist and appear on Monitori
   }
 });
 
+test('FTP servers and signals can be configured and monitored', async ({ page }) => {
+  test.skip(process.platform !== 'win32', 'Windows DPAPI is required.');
+  let original;
+  try { original = await readFile(configurationFile); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  await writeFile(configurationFile, JSON.stringify({ connection:{ timeout:30 }, paths:[], flowChecks:[], fileSignals:[], sqlConnections:[], sftpServers:[] }));
+  try {
+    await page.route('**/api/monitoring-ftp/FTP_IN?hours=*', route => route.fulfill({ json:{
+      status:'OK', count:1, checkedAt:new Date().toISOString(), reasons:[],
+      paths:[{ role:'WIP / Active', path:'/inbound', error:null, files:[{ id:'one', name:'one.txt', created:new Date().toISOString(), size:4 }] }]
+    } }));
+    await page.route('**/api/monitoring-ftp/FTP_IN/files/one', route => route.fulfill({ contentType:'text/plain', body:'test' }));
+    await page.goto(`${url}/#/admin`);
+    await openSection(page, 'Signals and connections');
+    const card = page.locator('.admin-section').first();
+    await card.getByRole('tab', { name:'Connections' }).click();
+    await expect(card.getByRole('heading', { name:'FTP configurations' })).toBeVisible();
+    await card.getByRole('button', { name:'+ Add FTP server' }).click();
+    let dialog = page.getByRole('dialog', { name:'Add FTP server' });
+    await expect(dialog.getByText('FTP sends passwords and files unencrypted.', { exact:false })).toBeVisible();
+    await expect(dialog.getByLabel('Port')).toHaveValue('21');
+    await dialog.getByLabel('Name').fill('Partner');
+    await dialog.getByLabel('Host').fill('ftp.partner');
+    await dialog.getByLabel('User').fill('reader');
+    await dialog.getByLabel('Password').fill('ftp-test-secret');
+    await dialog.getByRole('button', { name:'Apply' }).click();
+    await card.getByRole('tab', { name:'FTP signals', exact:true }).click();
+    await card.getByRole('button', { name:'+ Add FTP Signal' }).click();
+    dialog = page.getByRole('dialog', { name:'Add FTP Signal' });
+    await expect(dialog.getByLabel('FTP server')).not.toHaveValue('');
+    await dialog.getByLabel('Signal code').fill('FTP_IN');
+    await dialog.getByLabel('File name pattern').fill('*.txt');
+    await dialog.getByRole('button', { name:'+ Add path' }).click();
+    await dialog.getByLabel('Signal path 1', { exact:true }).fill('/inbound');
+    await dialog.getByRole('button', { name:'Apply' }).click();
+    await page.getByRole('button', { name:'Save configuration', exact:true }).click();
+    await expect(page.getByText('Configuration saved', { exact:true })).toBeVisible();
+    const saved = JSON.parse(await readFile(configurationFile, 'utf8'));
+    expect(saved.ftpSignals[0].ftpServerId).toBe(saved.ftpServers[0].id);
+    expect(JSON.stringify(saved)).not.toContain('ftp-test-secret');
+    await page.reload();
+    await openSection(page, 'Signals and connections');
+    await card.getByRole('tab', { name:'FTP signals', exact:true }).click();
+    await expect(card.locator('tbody tr')).toContainText(['FTP_IN']);
+    await card.getByRole('tab', { name:'Connections' }).click();
+    await card.locator('.connection-settings-card').filter({ has:page.getByRole('heading', { name:'FTP configurations' }) }).getByRole('button', { name:'Edit' }).click();
+    dialog = page.getByRole('dialog', { name:'Edit FTP server' });
+    await dialog.getByRole('button', { name:'Delete' }).click();
+    await expect(dialog.getByRole('alert')).toContainText('used by an FTP signal');
+    await dialog.getByRole('button', { name:'Cancel' }).click();
+    await page.goto(`${url}/#/monitoring`);
+    const tile = page.locator('.monitoring-tile').filter({ hasText:'FTP_IN' });
+    await expect(tile).toContainText('FTP in');
+    await expect(tile).toContainText('FTP: Partner');
+    await tile.locator('.signal-tile-main').click();
+    dialog = page.getByRole('dialog', { name:'FTP_IN files' });
+    await expect(dialog).toContainText('FTP server Partner');
+    await dialog.getByRole('button', { name:'one.txt' }).click();
+    await expect(page.getByRole('dialog', { name:'one.txt' }).locator('pre')).toHaveText('test');
+  } finally {
+    if (original) await writeFile(configurationFile, original);
+    else await rm(configurationFile, { force:true });
+  }
+});
+
+test('Admin signal tables can be searched and paged without losing row identity', async ({ page }) => {
+  const fileSignals = Array.from({ length:12 }, (_, index) => ({ ...newFileSignal(), code:`ROW_${String(index + 1).padStart(2, '0')}`, description:`Signal ${index + 1}`, pattern:'*.txt' }));
+  await page.route('**/api/admin/configuration', route => route.fulfill({ json:{ connection:{ timeout:30 }, paths:[], flowChecks:[], fileSignals } }));
+  await page.goto(`${url}/#/admin`);
+  await openSection(page, 'Signals and connections');
+  const card = page.locator('.admin-section').first();
+  await card.getByRole('tab', { name:'File-based signals' }).click();
+  const rows = card.locator('tbody tr');
+  await expect(rows).toHaveCount(10);
+  await card.getByRole('button', { name:'Next' }).click();
+  await expect(rows).toHaveCount(2);
+  await expect(card.getByText('Showing 11–12 of 12')).toBeVisible();
+
+  const search = card.getByRole('searchbox', { name:'Search file-based signals' });
+  await search.fill('row_12');
+  await expect(rows).toHaveCount(1);
+  await rows.getByRole('button', { name:'Edit' }).click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByLabel('Signal code')).toHaveValue('ROW_12');
+  await dialog.getByRole('button', { name:'Cancel' }).click();
+  await search.fill('missing');
+  await expect(rows).toHaveCount(0);
+  await expect(card.getByText('No file-based signals match the search "missing".')).toBeVisible();
+
+  await search.fill('');
+  await card.getByLabel('Rows per page').selectOption('25');
+  await expect(rows).toHaveCount(12);
+
+  await rows.first().getByRole('checkbox').uncheck();
+  await card.getByLabel('Filter by enabled').selectOption('Disabled');
+  await expect(rows).toHaveCount(1);
+  await card.getByLabel('Filter by direction').selectOption('Outbound');
+  await expect(card.getByText('No file-based signals match the filters.')).toBeVisible();
+  await card.getByRole('button', { name:'+ Add file Signal' }).click();
+  await dialog.getByLabel('Signal code').fill('ADDED');
+  await dialog.getByLabel('File name pattern').fill('*.txt');
+  await dialog.getByRole('button', { name:'Apply' }).click();
+  await expect(rows).toHaveCount(13);
+  await expect(card.getByLabel('Filter by direction')).toHaveValue('');
+
+  await page.setViewportSize({ width:800, height:900 });
+  const table = card.locator('.monitoring-table');
+  for (const scroll of [0, 10000]) {
+    await table.evaluate((element, left) => { element.scrollLeft = left; }, scroll);
+    await expect(rows.first().locator('td').first()).toBeInViewport({ ratio:.9 });
+    await expect(rows.first().getByRole('button', { name:'Edit' })).toBeInViewport({ ratio:1 });
+  }
+});
+
 test('Connection Add actions work when randomUUID is unavailable on an HTTP origin', async ({ page }) => {
   await page.addInitScript(() => {
     Object.defineProperty(globalThis.crypto, 'randomUUID', { value:undefined, configurable:true });
@@ -1053,7 +1167,7 @@ test('Admin is available on workspace pages with temporary open access', async (
   }
   await page.goto(`${url}/#/admin`);
   await expect(page.getByRole('heading', { name: 'Administration' })).toBeVisible();
-  await expect(page.locator('.admin-nav button')).toHaveCount(7);
+  await expect(page.locator('.admin-nav button')).toHaveCount(9);
 });
 
 test('Flow types group Admin checks and select workspace execution', async ({ page }) => {
@@ -1070,31 +1184,33 @@ test('Flow types group Admin checks and select workspace execution', async ({ pa
     await page.goto(`${url}/#/admin`);
     await openSection(page, 'Flow checks');
     const types=page.locator('.flow-type');
+    const picker=page.getByLabel('Flow type to edit',{exact:true});
     await expect(types).toHaveCount(1);
     await expect(page.getByLabel('Flow type 1',{exact:true})).toHaveValue('unit flow type');
-    await expect(types.first()).toContainText('Flow check 1');
+    await expect(types).toContainText('Flow check 1');
     await page.getByRole('button',{name:'+ Add flow type',exact:true}).click();
     await page.getByLabel('Flow type 2',{exact:true}).fill('Package flow');
     await page.getByLabel('Flow type description 2',{exact:true}).fill('Package checks');
-    await types.nth(1).getByRole('button',{name:'+ Add flow check',exact:true}).click();
-    await types.nth(1).getByLabel('Flow Checking Name 2',{exact:true}).fill('Package check');
-    await types.nth(1).getByLabel('SQL Server connection 2',{exact:true}).selectOption({label:'FLOW'});
-    await types.nth(1).getByLabel('SQL Query 2',{exact:true}).fill('SELECT 2');
-    await types.first().getByRole('button',{name:'Collapse flow type unit flow type',exact:true}).click();
-    await expect(types.first().getByLabel('Flow Checking Name 1',{exact:true})).toBeHidden();
-    await expect(types.nth(1).getByLabel('SQL Query 2',{exact:true})).toHaveValue('SELECT 2');
-    await types.first().getByRole('button',{name:'Expand flow type unit flow type',exact:true}).click();
-    await expect(types.first().getByLabel('Flow Checking Name 1',{exact:true})).toHaveValue('Legacy check');
-    await types.nth(1).getByRole('button',{name:'Collapse flow type Package flow',exact:true}).click();
-    await types.nth(1).getByRole('button',{name:'+ Add flow check',exact:true}).click();
-    await expect(types.nth(1).getByLabel('SQL Query 2',{exact:true})).toHaveValue('SELECT 2');
-    await expect(types.nth(1).getByLabel('SQL Query 3',{exact:true})).toBeVisible();
-    await types.nth(1).getByRole('button',{name:'Remove flow check 3',exact:true}).click();
+    await page.getByRole('button',{name:'+ Add flow check',exact:true}).click();
+    await page.getByLabel('Flow Checking Name 2',{exact:true}).fill('Package check');
+    await page.getByLabel('SQL Server connection 2',{exact:true}).selectOption({label:'FLOW'});
+    await page.getByLabel('SQL Query 2',{exact:true}).fill('SELECT 2');
+    await picker.selectOption({label:'unit flow type'});
+    await expect(page.getByLabel('Flow Checking Name 1',{exact:true})).toHaveValue('Legacy check');
+    await expect(page.getByLabel('SQL Query 2',{exact:true})).toHaveCount(0);
+    await picker.selectOption({label:'Package flow'});
+    await expect(page.getByLabel('SQL Query 2',{exact:true})).toHaveValue('SELECT 2');
+    await page.getByRole('button',{name:'+ Add flow check',exact:true}).click();
+    await expect(page.getByLabel('SQL Query 3',{exact:true})).toBeVisible();
+    await expect(page.locator('.flow-list-row')).toHaveCount(2);
+    await page.getByRole('button',{name:'Remove flow check 3',exact:true}).click();
+    await expect(page.getByLabel('SQL Query 2',{exact:true})).toHaveValue('SELECT 2');
     await page.getByRole('button',{name:'Save configuration',exact:true}).click();
     await expect(page.getByText('Configuration saved',{exact:true})).toBeVisible();
     await page.reload();
     await openSection(page, 'Flow checks');
-    await expect(types.nth(1).getByLabel('Flow Checking Name 2',{exact:true})).toHaveValue('Package check');
+    await picker.selectOption({label:'Package flow'});
+    await expect(page.getByLabel('Flow Checking Name 2',{exact:true})).toHaveValue('Package check');
     const saved=JSON.parse(await readFile(configurationFile,'utf8'));
     let selected;
     await page.route('**/api/flow-checking',route=>{
@@ -1120,15 +1236,15 @@ test('Flow Checking adds removes and cancels unsaved entries', async ({ page }) 
   await page.goto(`${url}/#/admin`);
   await openSection(page, 'Flow checks');
   await expect(page.getByRole('button', { name: '+ Add flow check', exact: true })).toBeEnabled();
-  const original = await page.locator('.flow-check-entry').count();
+  const original = await page.locator('.flow-list-row').count();
   await page.getByRole('button', { name: '+ Add flow check', exact: true }).click();
-  await expect(page.locator('.flow-check-entry')).toHaveCount(original+1);
+  await expect(page.locator('.flow-list-row')).toHaveCount(original+1);
   await page.getByLabel(`Flow Checking Name ${original+1}`, { exact: true }).fill('Unsaved');
   await page.getByRole('button', { name: `Remove flow check ${original+1}`, exact: true }).click();
-  await expect(page.locator('.flow-check-entry')).toHaveCount(original);
+  await expect(page.locator('.flow-list-row')).toHaveCount(original);
   await page.getByRole('button', { name: '+ Add flow check', exact: true }).click();
   await page.getByRole('button', { name:'Discard', exact:true }).click();
-  await expect(page.locator('.flow-check-entry')).toHaveCount(original);
+  await expect(page.locator('.flow-list-row')).toHaveCount(original);
 });
 
 test('Admin configuration fills the available workspace at wide viewports', async ({page}) => {
@@ -1160,6 +1276,160 @@ test('Admin shows one section at a time and keeps edits when switching',async({p
   await page.getByRole('button',{name:'Discard',exact:true}).click();
   await expect(rows).toHaveCount(before);
   await expect(page.locator('.save-bar')).toHaveCount(0);
+});
+
+test('Configuration settings history groups saves, shows details and filters all changes', async ({ page }) => {
+  let original;
+  try { original = await readFile(configurationFile); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const historyFile = join(directory, 'configuration-history.json');
+  await rm(historyFile, { force:true });
+  try {
+    await writeFile(configurationFile, JSON.stringify({ connection:{timeout:30}, paths:[], flowChecks:[], portalAdmins:['DOMAIN\\Alice'] }));
+    await page.setExtraHTTPHeaders({ 'X-IIS-User':'DOMAIN\\Alice' });
+    const save = async (timeout, paths) => {
+      const response = await page.request.post(`${url}/api/admin/configuration`, {
+        headers:{'X-IIS-User':'DOMAIN\\Alice'},
+        data:{connection:{timeout}, paths, flowChecks:[], portalAdmins:['DOMAIN\\Alice']}
+      });
+      expect(response.status()).toBe(200);
+      expect((await response.json()).historyWarning).toBeUndefined();
+    };
+    await save(45, [{name:'Archive',value:'\\\\server\\archive'}]);
+    await page.goto(`${url}/#/admin`);
+    await openSection(page, 'Configuration settings history');
+    const section = page.locator('.admin-section:visible');
+    const rows = section.locator('.configuration-history-table tbody tr');
+    await expect(rows).toHaveCount(1);
+    await expect(rows.first()).toContainText('DOMAIN\\Alice');
+    await expect(rows.first()).toContainText('changes');
+    await expect(rows.first()).not.toContainText('connection.timeout');
+    await rows.first().locator('td').first().click();
+    const dialog = page.getByRole('dialog', {name:'Configuration change details'});
+    const firstChange = dialog.locator('tbody tr').filter({hasText:'connection.timeout'});
+    await expect(firstChange.locator('td').nth(1)).toHaveText('30');
+    await expect(firstChange.locator('td').nth(2)).toHaveText('45');
+    await expect(dialog).toContainText('Archive');
+    await dialog.getByRole('button',{name:'Close',exact:true}).click();
+    const nav = await page.locator('.admin-nav button').allTextContents();
+    expect(nav.indexOf('Configuration settings history')).toBe(nav.indexOf('Export and import') + 1);
+    const search = section.getByRole('searchbox',{name:'Search configuration history'});
+    await search.fill('aLiCe');
+    await save(60, []);
+    await section.getByRole('button', {name:'Refresh', exact:true}).click();
+    await expect(search).toHaveValue('aLiCe');
+    await expect(rows).toHaveCount(2);
+    await rows.first().getByRole('button',{name:'View details'}).click();
+    const latestChange = dialog.locator('tbody tr').filter({hasText:'connection.timeout'});
+    await expect(latestChange.locator('td').nth(1)).toHaveText('45');
+    await expect(latestChange.locator('td').nth(2)).toHaveText('60');
+    await dialog.getByRole('button',{name:'Close',exact:true}).click();
+    await search.fill('60');
+    await expect(rows).toHaveCount(1);
+    await rows.first().getByRole('button',{name:'View details'}).focus();
+    await page.keyboard.press('Enter');
+    await expect(dialog).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(dialog).toHaveCount(0);
+    await search.fill('archive');
+    await expect(rows).toHaveCount(2);
+    await search.fill('no-such-setting');
+    await expect(rows).toHaveCount(0);
+    await expect(section.getByRole('status')).toContainText('No configuration history match');
+    await search.clear();
+    await expect(rows).toHaveCount(2);
+  } finally {
+    if (original) await writeFile(configurationFile, original);
+    else await rm(configurationFile, { force:true });
+  }
+});
+
+test('Configuration history opens on the newest page and searches paged details', async ({ page }) => {
+  const entries = Array.from({length:12}, (_,index) => ({
+    when:new Date(Date.UTC(2026,0,12-index)).toISOString(), user:'DOMAIN\\Alice', source:`Save ${12-index}`,
+    changes:[{setting:`setting-${12-index}`,before:'old',after:'new'}]
+  }));
+  await page.route('**/api/admin/configuration-history', route => route.fulfill({json:{entries}}));
+  await page.goto(`${url}/#/admin`);
+  await openSection(page, 'Configuration settings history');
+  const section = page.locator('.admin-section:visible');
+  const rows = section.locator('.configuration-history-table tbody tr');
+  await expect(rows).toHaveCount(10);
+  await expect(rows.first()).toContainText('Save 12');
+  await section.getByRole('button',{name:'Next',exact:true}).click();
+  await expect(rows).toHaveCount(2);
+  await expect(rows.first()).toContainText('Save 2');
+  await section.getByRole('searchbox',{name:'Search configuration history'}).fill('setting-3');
+  await expect(rows).toHaveCount(1);
+  await expect(rows.first()).toContainText('Save 3');
+});
+
+test('File editor shows a warning when configuration history could not be recorded', async ({ page }) => {
+  const file = join(directory, 'web.config');
+  await writeFile(file, '<configuration/>');
+  try {
+    await page.route('**/api/admin/files/content', route => route.request().method() === 'PUT'
+      ? route.fulfill({ json:{saved:true,modified:new Date().toISOString(),historyWarning:'The change was saved, but configuration history could not be recorded.'} })
+      : route.continue());
+    await page.goto(`${url}/#/admin`);
+    await openSection(page, 'Files');
+    await page.getByRole('button', {name:'Edit web.config',exact:true}).click();
+    await page.getByLabel('Content of web.config').fill('<configuration><changed/></configuration>');
+    await page.locator('.file-editor').getByRole('button', {name:'Save',exact:true}).click();
+    await expect(page.locator('.file-browser [role="status"]')).toContainText('configuration history could not be recorded');
+  } finally {
+    await rm(file, {force:true});
+  }
+});
+
+test('Connected user lists active identities from multiple browsers and reports refresh errors', async ({ browser, page }) => {
+  let original;
+  try { original = await readFile(configurationFile); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  await writeFile(configurationFile, JSON.stringify({ connection:{timeout:30}, paths:[], flowChecks:[], portalAdmins:['DOMAIN\\Alice'] }));
+  const contexts = await Promise.all(['domain\\alice', 'DOMAIN\\Bob', ''].map(identity =>
+    browser.newContext(identity ? { extraHTTPHeaders:{ 'X-IIS-User':identity } } : {})));
+  try {
+    await page.setExtraHTTPHeaders({ 'X-IIS-User':'DOMAIN\\Alice' });
+    const adminPresence = page.waitForResponse(response => response.url().endsWith('/api/presence') && response.status() === 204);
+    await page.goto(`${url}/#/admin`);
+    await adminPresence;
+    for (const context of contexts) {
+      const visitor = await context.newPage();
+      const presence = visitor.waitForResponse(response => response.url().endsWith('/api/presence') && response.status() === 204);
+      await visitor.goto(`${url}/#/settings`);
+      await presence;
+    }
+    await openSection(page, 'Connected user');
+    const section = page.locator('.admin-section:visible');
+    await expect(section.locator('tbody tr')).toHaveCount(3);
+    await expect(section.locator('tbody tr')).toContainText(['domain\\alice', 'DOMAIN\\Bob', 'Identity unavailable']);
+    const nav = page.locator('.admin-nav button');
+    expect(await nav.allTextContents()).toEqual(expect.arrayContaining(['Export and import', 'Connected user']));
+    expect((await nav.allTextContents()).indexOf('Connected user')).toBe((await nav.allTextContents()).indexOf('Configuration settings history') + 1);
+    const denied = await contexts[1].request.get(`${url}/api/admin/connected-users`);
+    expect(denied.status()).toBe(403);
+    await page.route('**/api/admin/connected-users', route => route.fulfill({ status:503, json:{message:'Unable to load connected users.'} }));
+    await section.getByRole('button', { name:'Refresh', exact:true }).click();
+    await expect(section.getByRole('alert')).toHaveText('Unable to load connected users.');
+    await expect(section.locator('tbody tr')).toHaveCount(0);
+  } finally {
+    await Promise.all(contexts.map(context => context.close()));
+    if (original) await writeFile(configurationFile, original);
+    else await rm(configurationFile, { force:true });
+  }
+});
+
+test('A failed presence heartbeat is visible and clears after reconnecting', async ({ page }) => {
+  let failing = true;
+  await page.route('**/api/presence', route => failing
+    ? route.fulfill({ status:503, json:{message:'Unavailable'} })
+    : route.continue());
+  await page.goto(`${url}/#/settings`);
+  await expect(page.getByRole('alert')).toContainText('Connected user tracking unavailable');
+  failing = false;
+  const heartbeat = page.waitForResponse(response => response.url().endsWith('/api/presence') && response.status() === 204);
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await heartbeat;
+  await expect(page.getByRole('alert')).toHaveCount(0);
 });
 
 test('Leaving Admin with unsaved changes asks first and can save on the way out',async({page})=>{
@@ -1215,13 +1485,17 @@ test('Flow checks drag to reorder and persist their enable settings',async({page
   expect(saved.status()).toBe(200);
   await page.goto(`${url}/#/admin`);
   await openSection(page, 'Flow checks');
-  await expect(page.getByLabel('Flow Checking Name 1',{exact:true})).toHaveValue('First');
+  const names=page.locator('.flow-list-name');
+  const items=page.locator('.flow-list-item');
+  await expect(names).toHaveText(['First','Second','Third']);
   await expect(page.getByRole('button',{name:'Reorder flow check 1',exact:true})).toBeEnabled();
   await page.getByRole('button',{name:'Reorder flow check 1',exact:true}).dragTo(page.getByRole('button',{name:'Reorder flow check 3',exact:true}));
-  await expect(page.getByLabel('Flow Checking Name 1',{exact:true})).toHaveValue('Second');
-  await expect(page.getByLabel('Flow Checking Name 2',{exact:true})).toHaveValue('Third');
+  await expect(names).toHaveText(['Second','Third','First']);
+  // The editor stays on the check that moved.
   await expect(page.getByLabel('Flow Checking Name 3',{exact:true})).toHaveValue('First');
+  await items.nth(0).click();
   await expect(page.getByRole('checkbox',{name:'Enable flow check 1'})).not.toBeChecked();
+  await items.nth(1).click();
   await expect(page.getByRole('checkbox',{name:'Enable flow check 2'})).toBeChecked();
   await page.getByRole('button',{name:'Save configuration',exact:true}).click();
   await expect(page.getByText('Configuration saved',{exact:true})).toBeVisible();
@@ -1232,10 +1506,43 @@ test('Flow checks drag to reorder and persist their enable settings',async({page
   await expect(page.getByRole('checkbox',{name:'Enable flow check 1'})).not.toBeChecked();
   await page.getByRole('checkbox',{name:'Enable flow check 1'}).check();
   await page.getByRole('button',{name:'Reorder flow check 2',exact:true}).press('ArrowUp');
-  await expect(page.getByLabel('Flow Checking Name 1',{exact:true})).toHaveValue('Third');
+  await expect(names).toHaveText(['Third','Second','First']);
   await page.getByRole('button', { name:'Discard', exact:true }).click();
-  await expect(page.getByLabel('Flow Checking Name 1',{exact:true})).toHaveValue('Second');
-  await expect(page.getByRole('checkbox',{name:'Enable flow check 1'})).not.toBeChecked();
+  await expect(names).toHaveText(['Second','Third','First']);
+  await page.getByLabel('Search flow checks').fill('thi');
+  await expect(names).toHaveText(['Third']);
+  await page.getByLabel('Search flow checks').fill('');
+  await items.nth(0).click();
+  await expect(page.getByRole('checkbox',{name:'Enable flow check 1'})).not.toBeChecked();
+});
+
+test('Flow checks run the edited query in a popup and block physical table writes',async({page})=>{
+  const connection={id:'erp',name:'ERP database',server:'SQL-TEST',database:'FlowDB',timeout:30,authentication:'Windows (service account)',username:''};
+  const saved=await page.request.post(`${url}/api/admin/configuration`,{data:{connection:{timeout:30},paths:[],sqlConnections:[connection],sqlSignals:[],flowChecks:[{name:'Unit',connectionId:'erp',query:'SELECT @sn AS Serial'}]}});
+  expect(saved.status()).toBe(200);
+  let sent;
+  await page.route('**/api/admin/run-flow-query',route=>{
+    sent=route.request().postDataJSON();
+    return route.fulfill({json:{success:true,checkedAt:new Date().toISOString(),resultSets:[{columns:['Serial'],rows:[['SN-42']]}]}});
+  });
+  await page.goto(`${url}/#/admin`);
+  await openSection(page, 'Flow checks');
+  const run=page.getByRole('button',{name:'Run Query for flow check 1'});
+  const dialog=page.getByRole('dialog');
+  await run.click();
+  await dialog.getByLabel('Serial Number (@sn)').fill('SN-42');
+  await dialog.getByLabel('Serial Number (@sn)').press('Enter');
+  await expect(dialog.getByRole('cell',{name:'SN-42'})).toBeVisible();
+  expect(sent).toMatchObject({query:'SELECT @sn AS Serial',serialNumber:'SN-42',connection:{id:'erp'}});
+  await dialog.getByRole('button',{name:'Close'}).click();
+
+  await page.getByLabel('SQL Query 1',{exact:true}).fill('DELETE FROM dbo.Orders');
+  await run.click();
+  await expect(dialog.getByRole('alert')).toContainText('must not change physical tables');
+  await expect(dialog.getByRole('button',{name:'Run',exact:true})).toBeDisabled();
+  await dialog.getByRole('button',{name:'Close'}).click();
+  await page.getByRole('button',{name:'Save configuration',exact:true}).click();
+  await expect(page.getByText(/Flow check "Unit".*must not change physical tables/).first()).toBeVisible();
 });
 
 test('Flow Checking explains when all checks are disabled',async({page})=>{

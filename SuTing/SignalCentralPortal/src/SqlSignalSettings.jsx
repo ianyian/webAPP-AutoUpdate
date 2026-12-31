@@ -2,6 +2,7 @@ import React, { useRef, useState } from 'react';
 import { monitoringDirections, monitoringGroups, newSqlSignal, sqlQueryWriteError, validateSqlSignals } from '../monitoring-settings.mjs';
 import { sqlSignalSample } from '../sql-signal-sample.mjs';
 import ResultTables from './ResultTables.jsx';
+import SearchableList from './SearchableList.jsx';
 
 function QueryRunResults({ run, onClose }) {
   const { result } = run;
@@ -68,18 +69,19 @@ export default function SqlSignalSettings({ signals, connections, onChange, busy
       setEditing(null);
     }
   };
+  const connectionName = signal => connections.find(connection => connection.id === signal.connectionId)?.name || 'Missing connection';
   return <div className="monitoring-list">
     <div className="monitoring-list-heading"><strong>Template: SQL Server signal</strong><button className="add-button" disabled={busy} onClick={() => open(null)}>+ Add SQL Server Signal</button></div>
-    <div className="monitoring-table"><table><thead><tr>{['Signal','Description','Group','Direction','Connection','Key column','Frequency','Enabled',''].map((name,index) => <th key={index}>{name}</th>)}</tr></thead>
-      <tbody>{signals.map((signal,index) => <tr key={index}>
+    <SearchableList items={signals} label="SQL Server signals" signalFilters searchText={signal => [signal.code, signal.description, signal.group, signal.direction, connectionName(signal), signal.keyColumn]}>{rows => <div className="monitoring-table"><table><thead><tr>{['Signal','Description','Group','Direction','Connection','Key column','Frequency','Enabled',''].map((name,index) => <th key={index}>{name}</th>)}</tr></thead>
+      <tbody>{rows.map(({ item:signal, index }) => <tr key={index}>
         <td><strong>{signal.code}</strong></td><td>{signal.description}</td><td>{signal.group}</td><td>{signal.direction}</td>
-        <td>{connections.find(connection => connection.id === signal.connectionId)?.name || 'Missing connection'}</td>
+        <td>{connectionName(signal)}</td>
         <td>{signal.keyColumn || '—'}</td><td>{signal.frequency} min</td>
         <td><input type="checkbox" className="switch" aria-label={`Enable ${signal.code}`} checked={signal.enabled} disabled={busy} onChange={event => onChange(signals.map((item,i) => i === index ? { ...item, enabled:event.target.checked } : item))}/></td>
         <td><button className="refresh-button" disabled={busy} onClick={() => open(index)}>Edit</button></td>
       </tr>)}</tbody></table>
       {signals.length === 0 && <p>No SQL Server signals configured.</p>}
-    </div>
+    </div>}</SearchableList>
     {editing && <dialog className="content-dialog monitoring-dialog" ref={element => { if (element && !element.open) element.showModal(); }} onCancel={() => setEditing(null)} onClose={() => setEditing(null)} aria-labelledby="sql-signal-heading">
       <div className="content-dialog-heading"><h2 id="sql-signal-heading">{editing.index === null ? 'Add' : 'Edit'} SQL Server Signal</h2><div className="monitoring-actions">
         {editing.index !== null && <button type="button" className="cancel-button" onClick={remove}>Delete</button>}

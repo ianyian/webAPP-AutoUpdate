@@ -29,9 +29,14 @@ export function isAllowedPortalAdmin(identity, allowedUsers) {
   });
 }
 
+// Admin APIs that only Portal Admins may call, whatever the method.
+const adminOnlyPaths = new Set(['runtime-user', 'portal-admins', 'connected-users', 'configuration-history', 'test-connection', 'test-sql-connection', 'test-sftp-server',
+  'test-ftp-server', 'test-file-impersonation', 'run-sql-signal-query', 'run-flow-query'].map(name => `/api/admin/${name}`));
+
 export function createLocalAdminBoundary(configurationFile) {
   return async function localAdminBoundary(req, res, next) {
-    const path = req.url.split('?')[0];
+    // Express routes ignore letter case and a trailing slash, so the check must too.
+    const path = req.url.split('?')[0].toLowerCase().replace(/\/+$/, '');
     let allowedUsers = [];
     try {
       const configuration = JSON.parse(await readFile(configurationFile, 'utf8'));
@@ -47,7 +52,7 @@ export function createLocalAdminBoundary(configurationFile) {
       res.end(JSON.stringify({ canAdmin, adUser: identity || null }));
       return;
     }
-    if ((path === '/api/admin/runtime-user' || path === '/api/admin/portal-admins' || path.startsWith('/api/admin/files/') || path === '/api/admin/test-connection' || path === '/api/admin/run-sql-signal-query' || path === '/api/admin/test-file-impersonation' ||
+    if ((adminOnlyPaths.has(path) || path.startsWith('/api/admin/files/') ||
         (path.startsWith('/api/admin/app-update') && req.method !== 'GET') ||
         ((path === '/api/admin/configuration' || path.startsWith('/api/admin/configuration/')) && req.method !== 'GET')) && !canAdmin) {
       res.writeHead(403, { 'Content-Type': 'application/json' });

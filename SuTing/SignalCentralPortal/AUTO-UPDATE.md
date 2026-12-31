@@ -122,8 +122,16 @@ Set-ExecutionPolicy -Scope Process Bypass -Force
 先运行 `.\tools\Reset-SignalCentral.ps1`：备份 IIS 配置和设置文件夹，删除旧服务，把 Default Web Site 恢复到
 `%SystemDrive%\inetpub\wwwroot` + `DefaultAppPool`（下面的应用不动），然后再运行安装脚本。新版安装脚本会拒绝使用 `Default Web Site`。
 
-**卸载**：`.\tools\Install-SignalCentral.ps1 -Uninstall` 删除 Windows 服务、IIS 站点和应用程序池；
-安装目录里的文件（包括 `runtime\data` 里的设置）保留，需要时手动删除。
+**卸载**：`.\tools\Install-SignalCentral.ps1 -Uninstall` 会询问要删除的 Windows 服务名和 IIS 站点名
+（同时删除与站点同名的应用程序池），显示目标并要求确认。输入安装时使用的名称；默认均为 `SignalCentral`。
+也可以直接指定名称，例如：
+
+```powershell
+.\tools\Install-SignalCentral.ps1 -Uninstall -ServiceName SignalCentralTest -SiteName SignalCentralTest
+```
+
+使用 `-AcceptDefaults` 可跳过询问和确认（适合自动化，未指定的名称使用 `SignalCentral`）；
+使用 `-SkipIis` 仅删除服务，不询问或修改 IIS。安装目录和数据文件保留，需要时手动删除。
 
 **注意**：服务账号装好后**不要更换**：Signal Central 用 Windows DPAPI 加密保存的密码只有同一个账号能解密。
 服务账号还需要能访问 SQL Server 和被监控的网络路径。

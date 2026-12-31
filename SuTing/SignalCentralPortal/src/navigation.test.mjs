@@ -5,7 +5,7 @@ import vm from 'node:vm';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { transformWithOxc } from 'vite';
-import { validateFileSignals, validateSftpSignals, validateSqlSignals, monitoringGroups, monitoringDirections, monitoringFormats, monitoringRoles, monitoringFailures, monitoringColours, sqlAuthentications, sftpAuthentications, newFileSignal, newSftpSignal } from '../monitoring-settings.mjs';
+import { validateFileSignals, validateFtpSignals, validateSftpSignals, validateSqlSignals, monitoringGroups, monitoringDirections, monitoringFormats, monitoringRoles, monitoringFailures, monitoringColours, sqlAuthentications, sftpAuthentications, newFileSignal, newFtpSignal, newSftpSignal } from '../monitoring-settings.mjs';
 import { defaultFlowTypeId, defaultFlowTypes } from '../flow-types.mjs';
 import { sampleFlowQuery } from '../flow-sample-query.mjs';
 import { describeChanges } from './admin-changes.js';
@@ -22,7 +22,7 @@ function renderPage(hash, adUser='') {
   const location = { hash };
   let root;
   const context = vm.createContext({
-    validateFileSignals, validateSftpSignals, validateSqlSignals, defaultFlowTypeId, defaultFlowTypes, MonitoringSettings: () => null, AppUpdate: () => null, FileBrowser: () => null, Monitoring: () => null, describeChanges, Settings: () => null, watchTheme: () => () => {}, VersionBadge: () => null, Monitoring: () => React.createElement('h1', null, 'Signals'),
+    validateFileSignals, validateFtpSignals, validateSftpSignals, validateSqlSignals, defaultFlowTypeId, defaultFlowTypes, MonitoringSettings: () => null, AppUpdate: () => null, FileBrowser: () => null, Monitoring: () => null, describeChanges, Settings: () => null, watchTheme: () => () => {}, VersionBadge: () => null, FlowQueryRun: () => null, Monitoring: () => React.createElement('h1', null, 'Signals'),
     React: {
       ...React,
       createElement(type, props, ...children) {
@@ -59,6 +59,8 @@ test('Admin opens in the same tab', () => {
   assert.match(settings, /<h1>Administration<\/h1>/);
   for (const section of ['Signals and connections', 'Flow checks', 'Network file paths', 'Who can open Admin', 'Application update', 'Files', 'Export and import']) assert.match(settings, new RegExp(`<h2>${section}</h2>`));
   assert.match(settings, /Export without passwords/);
+  assert.match(settings, /Connected user/);
+  assert.match(settings, /Configuration settings history/);
 });
 
 test('Existing slashless Admin links still display settings', () => {
@@ -96,8 +98,9 @@ test('Connection editors render portable credential prompts without affecting th
       return [state[slot], value => { state[slot] = typeof value === 'function' ? value(state[slot]) : value; }];
     },
     structuredClone, monitoringGroups, monitoringDirections, monitoringFormats, monitoringRoles, monitoringFailures, monitoringColours,
-    sqlAuthentications, sftpAuthentications, newFileSignal, newSftpSignal, validateFileSignals, validateSftpSignals,
-    SqlSignalSettings: () => null
+    sqlAuthentications, sftpAuthentications, newFileSignal, newFtpSignal, newSftpSignal, validateFileSignals, validateFtpSignals, validateSftpSignals,
+    SqlSignalSettings: () => null,
+    SearchableList: ({ items, children }) => children(items.map((item, index) => ({ item, index })))
   });
   vm.runInContext(compiled.code, context);
   const component = vm.runInContext('MonitoringSettings', context);
@@ -163,7 +166,7 @@ function componentControls(fetch, configuration = {
   const confirmations = [];
   let confirmResult = true;
   const context = vm.createContext({
-    validateFileSignals, validateSftpSignals, validateSqlSignals, defaultFlowTypeId, defaultFlowTypes, sampleFlowQuery, MonitoringSettings: () => null, AppUpdate: () => null, FileBrowser: () => null, Monitoring: () => null, describeChanges, VersionBadge: () => null,
+    validateFileSignals, validateFtpSignals, validateSftpSignals, validateSqlSignals, defaultFlowTypeId, defaultFlowTypes, sampleFlowQuery, FlowQueryRun: () => null, MonitoringSettings: () => null, AppUpdate: () => null, FileBrowser: () => null, Monitoring: () => null, describeChanges, VersionBadge: () => null,
     React,
     AbortController,
     useState(initial) {
@@ -243,7 +246,9 @@ test('File exists checks can choose a file-based impersonation from the configur
   });
   await render.ready();
   const find = label => render().nodes.find(node => node.props?.['aria-label'] === label);
+  const openCheck = position => render().nodes.filter(node => node.props?.className === 'flow-list-item')[position - 1].props.onClick();
   assert.equal(find('Use file-based impersonation 1'), undefined, 'Only shown when "check file exists in path" is enabled');
+  openCheck(2);
   assert.equal(find('Use file-based impersonation 2').props.checked, false);
   assert.equal(find('File-based impersonation 2'), undefined);
   assert.match(render().html, /accessed with the API service account/);
@@ -267,8 +272,9 @@ test('Generate Sample SQL Query fills each flow check and confirms before replac
     ]
   });
   await render.ready();
+  const openCheck = position => render().nodes.filter(node => node.props?.className === 'flow-list-item')[position - 1].props.onClick();
   const textarea = (nodes, number) => nodes.find(node => node.props?.['aria-label'] === `SQL Query ${number}`);
-  const generate = number => render().nodes.find(node => node.props?.['aria-label'] === `Generate Sample SQL Query for flow check ${number}`);
+  const generate = number => { openCheck(number); return render().nodes.find(node => node.props?.['aria-label'] === `Generate Sample SQL Query for flow check ${number}`); };
   assert.ok(generate(1), 'Each flow check has a Generate Sample SQL Query button');
   assert.match(render().html, />Generate Sample SQL Query</);
 
@@ -310,6 +316,18 @@ test('Save sends network paths to the API before reporting success', async () =>
   assert.equal(body.paths[0].name, 'Archive Share 2');
   assert.deepEqual(body.portalAdmins, []);
   assert.ok(render().html.includes('Configuration saved'));
+});
+
+test('A successful save displays a history failure warning', async () => {
+  const render = componentControls(async () => ({
+    ok:true, json:async () => ({ success:true, portalAdmins:[], historyWarning:'The change was saved, but configuration history could not be recorded.' })
+  }));
+  await render.ready();
+  render().nodes.find(node => node.props?.['aria-label'] === 'Display name 1').props.onChange({ target:{value:'Changed'} });
+  const result = await render().nodes.find(node => node.props?.className === 'save-button').props.onClick();
+  assert.equal(result, false);
+  assert.match(render().html, /configuration history could not be recorded/);
+  assert.match(render().html, /Configuration saved/);
 });
 
 test('Portal Admin users are saved independently when other settings fail validation', async () => {

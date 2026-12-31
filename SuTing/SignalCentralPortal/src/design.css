@@ -144,9 +144,9 @@
   & .monitoring-tile{position:relative;display:grid;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);overflow:hidden}
   & .signal-tile-main{display:grid;grid-template-columns:2.9em minmax(0,1fr);width:100%;padding:0;border:0;background:none;color:inherit;font-size:1em;line-height:1.3;text-align:left;cursor:pointer;
     &:focus-visible{outline-offset:-4px}}
-  & .tile-lamp{display:grid;place-items:start center;padding-top:.85em;color:#fff;
-    & svg{width:1.8em;height:1.8em;stroke-width:3}
+  & .tile-lamp{display:flex;align-items:flex-end;justify-content:center;padding:.3em;color:#fff;
     &.status-not-loaded{border-right:1px dashed var(--soft);color:var(--soft)}}
+  & .tile-type{font-size:.68em;font-weight:700;line-height:1.15;text-align:center;overflow-wrap:normal}
   & .tile-body{display:flex;flex-direction:column;min-width:0;padding:.7em .85em .65em}
   & .tile-heading{display:flex;align-items:baseline;justify-content:space-between;gap:.5em;
     & strong{min-width:0;font:700 1.5em/1.1 var(--display-font);overflow-wrap:anywhere}
@@ -154,10 +154,10 @@
   & :is(.tile-description,.tile-connection){color:var(--soft);font-size:.94em;overflow-wrap:anywhere}
   & .tile-values{display:grid;gap:.05em;margin:auto 0 .45em;padding-top:.5em}
   & .tile-value{display:flex;align-items:baseline;justify-content:space-between;gap:.6em;
-    & b{font:700 1.2em/1.25 var(--display-font);white-space:nowrap}}
+    & b{font:700 1.5em/1.25 var(--display-font);white-space:nowrap}}
   & :is(.tile-reason,.tile-note){display:-webkit-box;overflow:hidden;overflow-wrap:anywhere;-webkit-line-clamp:3;-webkit-box-orient:vertical}
   & .tile-reason{font-weight:600;line-height:1.25}
-  & .tile-footer{display:flex;align-items:center;min-height:1.5em;padding-right:2.6em;color:var(--soft);font-size:.86em}
+  & .tile-footer{display:flex;align-items:center;min-height:1.5em;padding-right:3.45em;color:var(--soft);font-size:.65em}
   & .tile-refresh{position:absolute;right:.35em;bottom:.3em;display:grid;place-items:center;width:2.1em;height:2.1em;padding:0;font-size:inherit;border:0;border-radius:6px;background:none;color:var(--soft);cursor:pointer;
     & svg{width:1.2em;height:1.2em}
     &:hover{background:#8883}
@@ -171,19 +171,17 @@
   & .is-new::after{content:"";position:absolute;inset:0;border:.35em solid #fff;border-radius:8px;pointer-events:none;opacity:0;animation:new-flash 1s ease-in-out 5}
   & .problem-card{
     & .signal-tile-main{grid-template-columns:4.4em minmax(0,1fr)}
-    & .tile-lamp svg{width:2.9em;height:2.9em}
     & .tile-body{padding:.9em 1.1em .8em}
     & .tile-heading strong{font-size:2.1em}
     & .tile-heading span{font-size:1em}
     & .tile-reason{flex:1;font-size:1.3em}}
   & .problem-facts{display:flex;align-items:end;justify-content:space-between;gap:.4em 1.2em;margin:auto 0 .4em;padding-top:.6em}
-  & .problem-age{font:700 2.9em/.95 var(--display-font);white-space:nowrap;& small{display:block;font:500 .3em/1.3 var(--body-font)}}
+  & .problem-age{font:700 3.2em/.95 var(--display-font);white-space:nowrap;& small{display:block;font:500 .27em/1.3 var(--body-font)}}
   & .layout-compact,& .tv-grid.mini{
     & :is(.tile-description,.tile-connection,.tile-values,.tile-footer,.tile-refresh){display:none}
     & .tile-heading{flex-direction:column;gap:.1em}
     & .tile-heading strong{white-space:nowrap}
-    & .tile-body{justify-content:center;padding:.4em .7em}
-    & .tile-lamp{place-items:center;padding:0}}
+    & .tile-body{justify-content:center;padding:.4em .7em}}
   & .layout-compact .signal-tile-grid:not([data-size]){grid-template-columns:repeat(auto-fill,minmax(min(100%,13em),1fr))}
 
   /* TV mode */
@@ -245,6 +243,7 @@
       &:hover{background:#8882}
       &[aria-current]{background:var(--navy);color:#fff;font-weight:600}}}
   & .admin-main{width:auto;min-width:0;margin:0}
+  & .configuration-history-row{cursor:pointer;&:hover{background:var(--sunk)}}
   & .admin-section[hidden],& .admin-section [hidden]{display:none}
   & .section-head{display:flex;align-items:flex-start;flex-wrap:wrap;gap:12px;margin-bottom:16px;
     &>div{flex:1 1 300px}
@@ -262,6 +261,18 @@
   & .monitoring-list-heading{color:var(--soft);font-size:16px;& strong{font-weight:500}}
   & .monitoring-table{border:1px solid var(--line);border-radius:8px;background:var(--card);& table{min-width:0}&>p{margin:0;padding:18px;color:var(--soft)}}
   & .monitoring-table tr:first-child td{border-top:0}
+  & .monitoring-table :is(th,td):is(:first-child,:last-child){position:sticky;z-index:1}
+  & .monitoring-table :is(th,td):first-child{left:0;box-shadow:inset -1px 0 var(--line)}
+  & .monitoring-table :is(th,td):last-child{right:0;box-shadow:inset 1px 0 var(--line)}
+  & .monitoring-table td:is(:first-child,:last-child){background:var(--card)}
+  & .list-controls{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}
+  & :is(.list-search,.list-controls select){height:40px;padding:0 12px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink);font-size:15px}
+  & .list-search{width:min(360px,100%)}
+  & .list-empty{margin:0;padding:12px 2px;color:var(--soft)}
+  & .list-pager{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:8px 14px;margin-top:10px;color:var(--soft);font-size:15px;
+    &>span:first-child{margin-right:auto}
+    & select{height:34px;margin-left:6px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink)}
+    & button:disabled{opacity:.45;cursor:default}}
   & .connection-settings{padding:0}
   & .connection-settings-card{padding:16px;& h2{color:var(--ink);font-size:19px}}
   & .transfer-row{display:flex;align-items:center;flex-wrap:wrap;gap:12px 24px;margin-bottom:12px;padding:18px 20px;&>div{flex:1 1 280px}& p{margin:2px 0 0;color:var(--soft)}}
@@ -277,9 +288,22 @@
   & .flow-checking-panel #admin-flows{padding:0}
   & .flow-checking-panel :is(.flow-type,.flow-check-entry){border-color:var(--line);background:var(--card)}
   & .flow-checking-panel :is(.flow-type-heading,.flow-check-entry>.flow-check-heading){border-color:var(--line);background:var(--sunk);font-size:16px}
-  & .flow-checking-panel .flow-type-heading h3{color:var(--ink);font-size:18px}
+  & .flow-type-picker{min-height:40px;min-width:220px;max-width:100%;padding:0 12px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink);font-size:17px;font-weight:600}
+  & .flow-master{display:grid;grid-template-columns:minmax(230px,300px) minmax(0,1fr);align-items:start;gap:16px;margin-top:14px}
+  & .flow-checking-panel .flow-master>.flow-check-entry{margin-top:0;&>.form-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+  & .flow-list{display:flex;flex-direction:column;gap:8px;
+    & .list-search{width:100%}
+    & .flow-check-empty{margin:0}
+    & ol{max-height:65vh;overflow-y:auto;margin:0;padding:0;list-style:none}}
+  & .flow-list-row{display:flex;align-items:center;gap:6px;margin-bottom:6px;padding:4px 4px 4px 6px;border:1px solid var(--line);border-radius:6px;background:var(--card);
+    &.selected{border-color:var(--action);box-shadow:inset 3px 0 var(--action);background:var(--sunk)}
+    &.dragging{opacity:.5}}
+  & .flow-list-item{display:flex;flex:1;align-items:center;gap:8px;min-width:0;min-height:36px;border:0;background:none;color:var(--ink);font-size:15px;text-align:left;cursor:pointer}
+  & .flow-list-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  & .flow-checking-panel p.flow-list-warning,& .flow-list-warning{color:var(--failed-text)}
+  @media(max-width:900px){& .flow-master{grid-template-columns:minmax(0,1fr)}}
   & .flow-checking-panel .flow-enable{background:var(--ok-soft);color:var(--ink)}
-  & .flow-drag-handle,& .card-toggle{border-color:var(--line);background:var(--card);color:var(--soft)}
+  & .flow-drag-handle{border-color:var(--line);background:var(--card);color:var(--soft)}
   & .flow-search{flex-wrap:wrap;margin-bottom:16px}
   & .flow-canvas-scroll{border-color:var(--line);background:var(--ground)}
   & .flow-result{border-color:var(--line);&.matched{border-color:var(--ok);background:var(--ok);color:#fff}&.failed{border-color:var(--failed);background:var(--failed);color:#fff}&.no-records{background:var(--card);color:var(--ink)}& h2{color:inherit;font-size:19px}}

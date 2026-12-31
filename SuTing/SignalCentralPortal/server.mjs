@@ -7,11 +7,13 @@ import { dirname, join, resolve } from 'node:path';
 import { userInfo } from 'node:os';
 import { mkdir, opendir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { createLocalAdminBoundary } from './local-access.mjs';
+import { createLocalAdminBoundary, getAuthenticatedAdUser } from './local-access.mjs';
+import { createConfigurationHistory, diffConfiguration, diffConfigurationFile } from './configuration-history.mjs';
 import { defaultFlowTypeId, defaultFlowTypes, validateFlowTypes } from './flow-types.mjs';
-import { sqlQueryWriteError, validateConnectionSettings, validateFileImpersonations, validateFileSignals, validateSftpSignals, validateSqlSignals } from './monitoring-settings.mjs';
+import { sqlQueryWriteError, validateConnectionSettings, validateFileImpersonations, validateFileSignals, validateFtpSignals, validateSftpSignals, validateSqlSignals } from './monitoring-settings.mjs';
 import { inspectFileSignal, publicMonitoringResult, scanSignalPaths } from './file-monitoring.mjs';
 import { openSftpAccess } from './sftp-access.mjs';
+import { openFtpAccess } from './ftp-access.mjs';
 import { registerAppUpdate, serveClient } from './app-update.mjs';
 import { registerFileAdmin } from './file-admin.mjs';
 
@@ -48,6 +50,7 @@ const monitoringFileAccess = createLimiter(4);
 const sqlProcesses = createLimiter(4);
 // Each SFTP signal check opens its own SSH session; cap how many are open at once.
 const sftpSessions = createLimiter(4);
+const ftpSessions = createLimiter(4);
 
 function validateConnection(connection) {
   if (!connection || typeof connection.server !== 'string' || !connection.server.trim() ||
@@ -105,6 +108,9 @@ function publicConnectionSettings(configuration) {
   if (Array.isArray(configuration.sftpServers)) {
     result.sftpServers = configuration.sftpServers.map(({ _secret, ...item }) => ({ ...item, hasSecret: Boolean(_secret) }));
   }
+  if (Array.isArray(configuration.ftpServers)) {
+    result.ftpServers = configuration.ftpServers.map(({ _secret, ...item }) => ({ ...item, hasSecret: Boolean(_secret) }));
+  }
   if (Array.isArray(configuration.fileImpersonations)) {
     result.fileImpersonations = configuration.fileImpersonations.map(({ _secret, ...item }) => ({ ...item, hasSecret: Boolean(_secret) }));
   }
@@ -151,6 +157,7 @@ function keepLocalConnections(imported, local) {
   };
   const sql = merge(imported.sqlConnections, local.sqlConnections);
   const sftp = merge(imported.sftpServers, local.sftpServers);
+  const ftp = merge(imported.ftpServers, local.ftpServers);
   const files = merge(imported.fileImpersonations, local.fileImpersonations);
   const remap = (ids, value) => typeof value === 'string' && ids.has(value) ? ids.get(value) : value;
   const { portalAdmins: _importedPortalAdmins, ...configuration } = imported;
@@ -161,6 +168,7 @@ function keepLocalConnections(imported, local) {
       ...configuration,
       sqlConnections: sql.items,
       sftpServers: sftp.items,
+      ftpServers: ftp.items,
       fileImpersonations: files.items,
       flowChecks: configuration.flowChecks.map(check => {
         if (!check?.connectionId && !check?.impersonationId) return check;
@@ -172,9 +180,23 @@ function keepLocalConnections(imported, local) {
       }),
       sqlSignals: configuration.sqlSignals.map(signal => signal?.connectionId ? { ...signal, connectionId: remap(sql.ids, signal.connectionId) } : signal),
       fileSignals: configuration.fileSignals.map(signal => signal?.impersonationId ? { ...signal, impersonationId: remap(files.ids, signal.impersonationId) } : signal),
-      sftpSignals: configuration.sftpSignals.map(signal => signal?.sftpServerId ? { ...signal, sftpServerId: remap(sftp.ids, signal.sftpServerId) } : signal)
+      sftpSignals: configuration.sftpSignals.map(signal => signal?.sftpServerId ? { ...signal, sftpServerId: remap(sftp.ids, signal.sftpServerId) } : signal),
+      ftpSignals: configuration.ftpSignals.map(signal => signal?.ftpServerId ? { ...signal, ftpServerId: remap(ftp.ids, signal.ftpServerId) } : signal)
     }
   };
+}
+
+// First new or changed query that writes to a physical table; unchanged saved queries are not rechecked.
+function newSqlWriteError(items, savedItems) {
+  const saved = new Map();
+  for (const item of savedItems || []) saved.set(item?.query, (saved.get(item?.query) || 0) + 1);
+  for (const item of items) {
+    const remaining = saved.get(item.query) || 0;
+    if (remaining) { saved.set(item.query, remaining - 1); continue; }
+    const error = sqlQueryWriteError(item.query);
+    if (error) return { item, error };
+  }
+  return null;
 }
 
 function migrateSqlSignal(signal) {
@@ -315,15 +337,41 @@ export function createApp({
   configurationFile = process.env.SIGNAL_CONFIG_PATH ||
     (process.env.APP_DATA_DIR && join(process.env.APP_DATA_DIR, 'configuration.json')) ||
     fileURLToPath(new URL('./data/configuration.json', import.meta.url)),
+  configurationHistoryFile = join(dirname(configurationFile), 'configuration-history.json'),
+  historyNow = Date.now,
   sqlOperation = runSqlOperation,
   fileOperation = runImpersonatedFileOperation,
   sftpAccess = openSftpAccess,
+  ftpAccess = openFtpAccess,
   platform = process.platform,
+  presenceNow = Date.now,
   // false: API only (dev mode mounts Vite instead of the built dist folder).
   client = true
 } = {}) {
 const app = express();
 const sharedCheck = createSingleFlight();
+const connectedUsers = new Map();
+const configurationHistory = createConfigurationHistory(configurationHistoryFile, { now:historyNow });
+const historyTimer = setInterval(() => {
+  configurationHistory.purge().catch(error => console.error('Failed to purge configuration history:', error.message));
+}, 60 * 60 * 1000);
+historyTimer.unref();
+async function recordHistory(req, source, changes) {
+  try {
+    await configurationHistory.record({ user:getAuthenticatedAdUser(req), source, changes:changes() });
+    return undefined;
+  } catch (error) {
+    console.error('Failed to record configuration history:', error.message);
+    return 'The change was saved, but configuration history could not be recorded. Contact an administrator.';
+  }
+}
+const presenceLifetime = 120000;
+const pruneConnectedUsers = now => {
+  for (const [key, user] of connectedUsers) {
+    if (now - user.seenAt < presenceLifetime) break;
+    connectedUsers.delete(key);
+  }
+};
 const drilldownKey = randomBytes(32);
 const drilldownSignature = (index, check, column, value, expires) =>
   createHmac('sha256', drilldownKey).update(JSON.stringify([index, check, column, value, expires])).digest('base64url');
@@ -333,13 +381,61 @@ const signDrilldownCells = (resultSets, index, check, expires) => resultSets.map
     value !== null && drilldownTable(set.columns[i])
       ? `${expires}.${drilldownSignature(index, check, set.columns[i], value, expires)}` : null)) };
 });
-app.use(createLocalAdminBoundary(configurationFile));
+app.post('/api/presence', (req, res) => {
+  const now = presenceNow();
+  pruneConnectedUsers(now);
+  const identity = getAuthenticatedAdUser(req);
+  const key = identity.toLowerCase();
+  connectedUsers.delete(key);
+  connectedUsers.set(key, { identity: identity || null, seenAt: now });
+  res.set('Cache-Control', 'no-store').status(204).end();
+});
+const adminBoundary = createLocalAdminBoundary(configurationFile);
+app.use(adminBoundary);
 app.use(express.json({ limit: '10mb' }));
 app.use((error, _req, res, next) => {
   if (error.type === 'entity.too.large') {
     return res.status(413).json({ success: false, message: 'Configuration request exceeds the 10 MiB limit.' });
   }
   next(error);
+});
+
+let configurationWrite = Promise.resolve();
+app.use((req, res, next) => {
+  const path = req.path.toLowerCase().replace(/\/+$/, '');
+  if (!((req.method === 'POST' && ['/api/admin/configuration', '/api/admin/portal-admins'].includes(path)) ||
+      (req.method === 'PUT' && path === '/api/admin/files/content'))) return next();
+  const previous = configurationWrite;
+  let release;
+  configurationWrite = new Promise(resolve => { release = resolve; });
+  previous.then(() => {
+    if (res.destroyed) return release();
+    let released = false;
+    const done = () => { if (!released) { released = true; release(); } };
+    const end = res.end;
+    res.end = function (...args) {
+      try { return end.apply(this, args); }
+      finally { done(); }
+    };
+    adminBoundary(req, res, next);
+  });
+});
+
+app.get('/api/admin/configuration-history', async (_req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try { res.json({ entries:await configurationHistory.list() }); }
+  catch (error) {
+    console.error('Failed to load configuration history:', error.message);
+    res.status(500).json({ message:'Unable to load configuration history.' });
+  }
+});
+
+app.get('/api/admin/connected-users', (_req, res) => {
+  pruneConnectedUsers(presenceNow());
+  const users = [...connectedUsers.values()]
+    .map(({ identity, seenAt }) => ({ identity, lastSeen: new Date(seenAt).toISOString() }))
+    .sort((a, b) => a.identity === null ? 1 : b.identity === null ? -1 : a.identity.localeCompare(b.identity));
+  res.set('Cache-Control', 'no-store').json({ users });
 });
 
 async function readConfiguration() {
@@ -410,6 +506,7 @@ app.post('/api/admin/portal-admins', async (req, res) => {
     }
     configuration = {};
   }
+  const previousPortalAdmins = configuration.portalAdmins || [];
   configuration.portalAdmins = portalAdmins;
   const temporaryFile = `${configurationFile}.${randomUUID()}.tmp`;
   try {
@@ -421,7 +518,9 @@ app.post('/api/admin/portal-admins', async (req, res) => {
         JSON.stringify(persistedConfiguration.portalAdmins) !== JSON.stringify(portalAdmins)) {
       throw new Error('Portal Admin users could not be verified after saving.');
     }
-    res.json({ success:true, portalAdmins:persistedConfiguration.portalAdmins });
+    const historyWarning = await recordHistory(req, 'Portal Admin accounts',
+      () => diffConfiguration({ portalAdmins:previousPortalAdmins }, { portalAdmins }));
+    res.json({ success:true, portalAdmins:persistedConfiguration.portalAdmins, ...(historyWarning ? { historyWarning } : {}) });
   } catch (error) {
     console.error('Failed to save Portal Admin users:', error.message);
     res.status(500).json({ success:false, message:`Unable to save Portal Admin users: ${error.message}` });
@@ -435,7 +534,14 @@ app.post('/api/admin/portal-admins', async (req, res) => {
 });
 
 registerAppUpdate(app);
-registerFileAdmin(app, { dataDir: dirname(configurationFile), appDir: fileURLToPath(new URL('.', import.meta.url)) });
+registerFileAdmin(app, {
+  dataDir: dirname(configurationFile), appDir: fileURLToPath(new URL('.', import.meta.url)),
+  shouldAuditFile: path => ['configuration.json', 'config.signalcentral.json', 'web.config'].includes(path.split('/').pop().toLowerCase()),
+  onFileSaved: (req, root, path, before, after) => {
+    const name = path.split('/').pop();
+    return recordHistory(req, `Files: ${root}/${path}`, () => diffConfigurationFile(name, before, after));
+  }
+});
 
 app.get('/api/admin/runtime-user', (_req, res) => {
   res.set('Cache-Control', 'no-store');
@@ -701,6 +807,31 @@ app.post('/api/admin/run-sql-signal-query', async (req, res) => {
   }
 });
 
+app.post('/api/admin/run-flow-query', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const { connection, query, serialNumber } = req.body || {};
+  if (typeof query !== 'string' || !query.trim() || query.length > 1000000) {
+    return res.status(400).json({ success: false, message: 'Enter a SQL query to run.' });
+  }
+  if (typeof serialNumber !== 'string' || !serialNumber.trim()) {
+    return res.status(400).json({ success: false, message: 'Enter a Serial Number.' });
+  }
+  const writeError = sqlQueryWriteError(query);
+  if (writeError) return res.status(400).json({ success: false, message: writeError });
+  try {
+    const staged = await stagedSqlConnection(connection);
+    if (staged.message) return res.status(staged.status).json({ success: false, message: staged.message });
+    const result = JSON.parse(await sqlOperation(staged.connection, 'flow', {
+      ...staged.credentials, query, serialNumber: serialNumber.trim(), includeRows: true
+    }));
+    if (!validResultSets(result)) throw new Error('The query returned invalid result tables.');
+    res.json({ success: true, resultSets: result.resultSets, checkedAt: new Date().toISOString() });
+  } catch (error) {
+    console.error('Flow check query test failed:', error.message);
+    res.status(502).json({ success: false, message: error.message });
+  }
+});
+
 app.post('/api/admin/test-file-impersonation', async (req, res) => {
   const { id, username, password = '', path, requiresPassword } = req.body || {};
   if (typeof username !== 'string' || !username.trim() || username.length > 200 ||
@@ -726,22 +857,24 @@ app.post('/api/admin/test-file-impersonation', async (req, res) => {
   }
 });
 
-app.post('/api/admin/test-sftp-server', async (req, res) => {
-  const { host, port = 22 } = req.body || {};
+app.post(['/api/admin/test-sftp-server', '/api/admin/test-ftp-server'], async (req, res) => {
+  const sftp = req.path.endsWith('test-sftp-server');
+  const protocol = sftp ? 'SFTP' : 'FTP';
+  const { host, port = sftp ? 22 : 21 } = req.body || {};
   if (typeof host !== 'string' || !host.trim() || host.trim().length > 253 ||
       !Number.isInteger(port) || port < 1 || port > 65535) {
-    return res.status(400).json({ success: false, message: 'Enter a valid SFTP host and port.' });
+    return res.status(400).json({ success: false, message: `Enter a valid ${protocol} host and port.` });
   }
   const socket = connectSocket({ host: host.trim(), port });
   const timer = setTimeout(() => socket.destroy(new Error('Connection timed out.')), 5000);
   socket.once('connect', () => {
     clearTimeout(timer);
     socket.destroy();
-    res.json({ success: true, message: 'Host reachable; SSH authentication was not verified.' });
+    res.json({ success: true, message: `Host reachable; ${sftp ? 'SSH' : 'FTP'} authentication was not verified.` });
   });
   socket.once('error', error => {
     clearTimeout(timer);
-    res.status(502).json({ success: false, message: `Unable to reach SFTP host: ${error.message}` });
+    res.status(502).json({ success: false, message: `Unable to reach ${protocol} host: ${error.message}` });
   });
 });
 
@@ -800,6 +933,13 @@ async function monitoringSftpConfiguration() {
   return { signals: sftpSignals.filter(signal => signal.enabled), servers: sftpServers };
 }
 
+async function monitoringFtpConfiguration() {
+  const { ftpSignals = [], ftpServers = [] } = await readConfiguration();
+  const error = validateFtpSignals(ftpSignals, ftpServers);
+  if (error) throw new Error(error);
+  return { signals: ftpSignals.filter(signal => signal.enabled), servers: ftpServers };
+}
+
 // A signal source describes where a file-style signal's paths are read from. run(task) calls
 // task(access, guard): access is null for the API account, guard limits each file operation.
 async function prepareFileSignal(signal) {
@@ -825,11 +965,28 @@ async function prepareSftpSignal(signal) {
   };
 }
 
+async function prepareFtpSignal(signal) {
+  const { servers } = await monitoringFtpConfiguration();
+  const server = servers.find(item => item.id === signal.ftpServerId);
+  if (!server) throw new Error('The selected FTP server no longer exists.');
+  const { _secret, ...settings } = server;
+  if (!_secret) throw new Error(`The FTP server "${server.name}" has no saved password.`);
+  return {
+    key: JSON.stringify(['ftp', settings, _secret]),
+    run: task => ftpSessions(async () => {
+      const secret = await unprotectSecret(_secret, platform);
+      const access = await ftpAccess(settings, secret);
+      try { return await task(access, operation => operation()); }
+      finally { access.close(); }
+    })
+  };
+}
+
 const readSignalFile = (access, path) => access ? access.read(path) : readFile(path, 'utf8');
 
 app.get('/api/monitoring', async (_req, res) => {
   try {
-    const [signals, sql, sftp] = await Promise.all([monitoringSignals(), monitoringSqlConfiguration(), monitoringSftpConfiguration()]);
+    const [signals, sql, sftp, ftp] = await Promise.all([monitoringSignals(), monitoringSqlConfiguration(), monitoringSftpConfiguration(), monitoringFtpConfiguration()]);
     const publicSignal = ({ code, description, group, direction, tileOrder, colour, autoRefresh }) =>
       ({ code, description, group, direction, tileOrder, colour, autoRefresh });
     res.set('Cache-Control', 'no-store').json([
@@ -841,6 +998,10 @@ app.get('/api/monitoring', async (_req, res) => {
       ...sftp.signals.map(signal => {
         const { name, host } = sftp.servers.find(server => server.id === signal.sftpServerId);
         return { ...publicSignal(signal), type: 'sftp', server: name, host };
+      }),
+      ...ftp.signals.map(signal => {
+        const { name, host } = ftp.servers.find(server => server.id === signal.ftpServerId);
+        return { ...publicSignal(signal), type: 'ftp', server: name, host };
       })
     ]);
   } catch (error) {
@@ -892,7 +1053,8 @@ app.get('/api/monitoring-sql/:code', async (req, res) => {
 
 const fileSignalSources = [
   { prefix: '/api/monitoring', kind: 'file', signals: monitoringSignals, prepare: prepareFileSignal },
-  { prefix: '/api/monitoring-sftp', kind: 'sftp', signals: async () => (await monitoringSftpConfiguration()).signals, prepare: prepareSftpSignal }
+  { prefix: '/api/monitoring-sftp', kind: 'sftp', signals: async () => (await monitoringSftpConfiguration()).signals, prepare: prepareSftpSignal },
+  { prefix: '/api/monitoring-ftp', kind: 'ftp', signals: async () => (await monitoringFtpConfiguration()).signals, prepare: prepareFtpSignal }
 ];
 
 for (const { prefix, kind, signals, prepare } of fileSignalSources) {
@@ -1003,17 +1165,20 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
     req.body = req.body.configuration;
     if (req.body.fileImpersonations === undefined) req.body.fileImpersonations = [];
     if (req.body.sftpSignals === undefined) req.body.sftpSignals = [];
+    if (req.body.ftpSignals === undefined) req.body.ftpSignals = [];
+    if (req.body.ftpServers === undefined) req.body.ftpServers = [];
     if (['paths','flowChecks','fileSignals','sqlSignals','sqlConnections','sftpServers'].some(key => !Array.isArray(req.body[key]))) {
       return res.status(400).json({ success:false, message:'The import must contain all configuration sections.' });
     }
     if (!Array.isArray(req.body.fileImpersonations)) return res.status(400).json({ success:false, message:'File impersonations must be a list.' });
     if (!Array.isArray(req.body.sftpSignals)) return res.status(400).json({ success:false, message:'SFTP signals must be a list.' });
-    if (portableImport && [...req.body.sqlConnections, ...req.body.sftpServers, ...req.body.fileImpersonations].some(item =>
+    if (!Array.isArray(req.body.ftpSignals) || !Array.isArray(req.body.ftpServers)) return res.status(400).json({ success:false, message:'FTP signals and servers must be lists.' });
+    if (portableImport && [...req.body.sqlConnections, ...req.body.sftpServers, ...req.body.ftpServers, ...req.body.fileImpersonations].some(item =>
       !item || typeof item !== 'object' || typeof item.requiresPassword !== 'boolean' ||
       item.hasSecret !== false || 'password' in item || 'protectedSecret' in item || '_secret' in item)) {
       return res.status(400).json({ success:false, message:'Invalid portable configuration credentials.' });
     }
-    if (['flowChecks','sqlSignals','fileSignals','sftpSignals','sqlConnections','sftpServers','fileImpersonations'].some(key => req.body[key].some(item => !item || typeof item !== 'object'))) {
+    if (['flowChecks','sqlSignals','fileSignals','sftpSignals','ftpSignals','sqlConnections','sftpServers','ftpServers','fileImpersonations'].some(key => req.body[key].some(item => !item || typeof item !== 'object'))) {
       return res.status(400).json({ success:false, message:'The import contains invalid configuration entries.' });
     }
     let localConfiguration;
@@ -1056,8 +1221,15 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
     (check.impersonationId !== undefined && (typeof check.impersonationId !== 'string' || check.impersonationId.length > 100)))) {
     return res.status(400).json({ success: false, message: 'Each flow check requires a name, an existing SQL Server connection, a SQL query, and a boolean Enable setting. When file checking is enabled, enter a network path of up to 200 characters.' });
   }
-  let savedConfiguration;
-  try { savedConfiguration = await readConfiguration(); }
+  let savedConfiguration, savedRawConfiguration;
+  try {
+    savedConfiguration = await readConfiguration();
+    try { savedRawConfiguration = JSON.parse(await readFile(configurationFile, 'utf8')); }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      savedRawConfiguration = {};
+    }
+  }
   catch (error) {
     console.error('Failed to load configuration before saving:', error.message);
     return res.status(500).json({ success: false, message: 'Unable to load saved configuration before saving.' });
@@ -1073,6 +1245,7 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
   if (signalError) return res.status(400).json({ success: false, message: signalError });
   const sqlConnections = req.body?.sqlConnections === undefined ? (savedConfiguration.sqlConnections || []) : req.body.sqlConnections;
   const sftpServers = req.body?.sftpServers === undefined ? (savedConfiguration.sftpServers || []) : req.body.sftpServers;
+  const ftpServers = req.body?.ftpServers === undefined ? (savedConfiguration.ftpServers || []) : req.body.ftpServers;
   if (flowChecks.some(check => check.connectionId
     ? !sqlConnections.some(connection => connection.id === check.connectionId)
     : !(typeof check.server === 'string' && check.server.trim() && typeof check.database === 'string' && check.database.trim()))) {
@@ -1086,11 +1259,14 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
   const validationSqlConnections = portableImport
     ? sqlConnections.map(item => importMerge.kept.has(item) ? item : { ...item, hasSecret:item.requiresPassword })
     : sqlConnections;
-  const settingsError = validateConnectionSettings(validationSqlConnections, sftpServers);
+  const settingsError = validateConnectionSettings(validationSqlConnections, sftpServers, ftpServers);
   if (settingsError) return res.status(400).json({ success: false, message: settingsError });
   const sftpSignals = req.body?.sftpSignals === undefined ? (savedConfiguration.sftpSignals || []) : req.body.sftpSignals;
   const sftpSignalError = validateSftpSignals(sftpSignals, sftpServers);
   if (sftpSignalError) return res.status(400).json({ success: false, message: sftpSignalError });
+  const ftpSignals = req.body?.ftpSignals === undefined ? (savedConfiguration.ftpSignals || []) : req.body.ftpSignals;
+  const ftpSignalError = validateFtpSignals(ftpSignals, ftpServers);
+  if (ftpSignalError) return res.status(400).json({ success: false, message: ftpSignalError });
   const sqlSignals = req.body?.sqlSignals === undefined ? (savedConfiguration.sqlSignals === undefined ? [] : savedConfiguration.sqlSignals) : req.body.sqlSignals;
   const flowTypes = req.body?.flowTypes === undefined ? (importing ? defaultFlowTypes() : savedConfiguration.flowTypes) : req.body.flowTypes;
   const flowTypeError = validateFlowTypes(flowTypes, flowChecks);
@@ -1098,23 +1274,19 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
   const sqlSignalError = validateSqlSignals(sqlSignals, sqlConnections);
   if (sqlSignalError) return res.status(400).json({ success: false, message: sqlSignalError });
   // Queries saved before this rule existed keep working; new or changed queries are checked.
-  const savedSqlQueries = new Map();
-  for (const signal of savedConfiguration.sqlSignals || []) {
-    savedSqlQueries.set(signal?.query, (savedSqlQueries.get(signal?.query) || 0) + 1);
-  }
-  for (const signal of sqlSignals) {
-    const remaining = savedSqlQueries.get(signal.query) || 0;
-    if (remaining) savedSqlQueries.set(signal.query, remaining - 1);
-    const writeError = remaining ? null : sqlQueryWriteError(signal.query);
-    if (writeError) return res.status(400).json({ success: false, message: `Signal "${signal.code}": ${writeError}` });
-  }
+  const signalWrite = newSqlWriteError(sqlSignals, savedConfiguration.sqlSignals);
+  if (signalWrite) return res.status(400).json({ success: false, message: `Signal "${signalWrite.item.code}": ${signalWrite.error}` });
+  const flowWrite = newSqlWriteError(flowChecks, savedConfiguration.flowChecks);
+  if (flowWrite) return res.status(400).json({ success: false, message: `Flow check "${flowWrite.item.name.trim()}": ${flowWrite.error}` });
   const oldSqlSecrets = new Map((savedConfiguration.sqlConnections || []).map(item => [item.id, item._secret]));
   const oldSftpSecrets = new Map((savedConfiguration.sftpServers || []).map(item => [item.id, item._secret]));
+  const oldFtpSecrets = new Map((savedConfiguration.ftpServers || []).map(item => [item.id, item._secret]));
   const oldFileSecrets = new Map((savedConfiguration.fileImpersonations || []).map(item => [item.id, item._secret]));
   const storedSqlConnections = [];
   const storedSftpServers = [];
+  const storedFtpServers = [];
   const storedFileImpersonations = [];
-  for (const item of [...sqlConnections, ...sftpServers, ...fileImpersonations]) {
+  for (const item of [...sqlConnections, ...sftpServers, ...ftpServers, ...fileImpersonations]) {
     if (!portableImport && item.requiresPassword && !item.password) {
       return res.status(400).json({ success:false, message:`Enter the password or key passphrase for imported connection "${item.name}".` });
     }
@@ -1157,6 +1329,15 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
       const { password: _password, hasSecret: _hasSecret, protectedSecret: _protectedSecret, requiresPassword: _requiresPassword, _secret: _ignoredSecret, ...settings } = item;
       storedSftpServers.push({ ...settings, name: item.name.trim(), host: item.host.trim(), username: item.username.trim(), privateKeyFile: item.privateKeyFile.trim(), _secret: secret });
     }
+    for (const item of ftpServers) {
+      const previous = (savedConfiguration.ftpServers || []).find(server => server.id === item.id);
+      if (!importing && !item.password && !item.protectedSecret && previous && previous.username !== item.username.trim()) {
+        return res.status(400).json({ success:false, message:`Enter the password for the changed FTP user in "${item.name}".` });
+      }
+      const secret = item.password ? await protectSecret(item.password, platform) : item.protectedSecret || (importing ? undefined : oldFtpSecrets.get(item.id));
+      if (!secret && !(portableImport && item.requiresPassword)) return res.status(400).json({ success:false, message:`Enter a password for FTP server "${item.name}".` });
+      storedFtpServers.push({ id:item.id, name:item.name.trim(), host:item.host.trim(), port:item.port, username:item.username.trim(), _secret:secret });
+    }
   } catch (error) {
     console.error('Failed to protect a connection credential:', error.message);
     return res.status(500).json({ success: false, message: error.message });
@@ -1191,6 +1372,10 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
       code:signal.code.trim(), description:signal.description.trim(), group:signal.group, direction:signal.direction,
       sftpServerId:signal.sftpServerId, ...storedPathSignal(signal)
     })) } : {}),
+    ...(req.body?.ftpSignals !== undefined || savedConfiguration.ftpSignals !== undefined ? { ftpSignals: ftpSignals.map(signal => ({
+      code:signal.code.trim(), description:signal.description.trim(), group:signal.group, direction:signal.direction,
+      ftpServerId:signal.ftpServerId, ...storedPathSignal(signal)
+    })) } : {}),
     ...(req.body?.sqlSignals !== undefined || savedConfiguration.sqlSignals !== undefined ? { sqlSignals: sqlSignals.map(signal => ({
       code:signal.code.trim(), description:signal.description.trim(), group:signal.group, direction:signal.direction,
       tileOrder:signal.tileOrder, colour:signal.colour, connectionId:signal.connectionId,
@@ -1199,6 +1384,7 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
     })) } : {}),
     ...(req.body?.sqlConnections !== undefined || savedConfiguration.sqlConnections !== undefined ? { sqlConnections: storedSqlConnections } : {}),
     ...(req.body?.sftpServers !== undefined || savedConfiguration.sftpServers !== undefined ? { sftpServers: storedSftpServers } : {}),
+    ...(req.body?.ftpServers !== undefined || savedConfiguration.ftpServers !== undefined ? { ftpServers: storedFtpServers } : {}),
     ...(req.body?.fileImpersonations !== undefined || savedConfiguration.fileImpersonations !== undefined ? { fileImpersonations:storedFileImpersonations } : {}),
     paths: paths.map(path => ({
       name: path.name.trim(), value: path.value.trim(),
@@ -1217,8 +1403,10 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
       ...configuration,
       sqlSignals:configuration.sqlSignals || [],
       sftpSignals:configuration.sftpSignals || [],
+      ftpSignals:configuration.ftpSignals || [],
       sqlConnections:transferConnections(storedSqlConnections, sqlConnections),
       sftpServers:transferConnections(storedSftpServers, sftpServers),
+      ftpServers:transferConnections(storedFtpServers, ftpServers),
       fileImpersonations:transferConnections(storedFileImpersonations, fileImpersonations)
     };
     if (importing) return res.json({ success:true, configuration:transferable, addedConnections:importMerge.added });
@@ -1235,7 +1423,8 @@ app.post(['/api/admin/configuration', '/api/admin/configuration/export', '/api/a
     if (JSON.stringify(persistedPortalAdmins) !== JSON.stringify(portalAdmins)) {
       throw new Error('Portal Admin users could not be verified after saving.');
     }
-    res.json({ success: true, portalAdmins: persistedPortalAdmins });
+    const historyWarning = await recordHistory(req, 'Portal configuration', () => diffConfiguration(savedRawConfiguration, persistedConfiguration));
+    res.json({ success: true, portalAdmins: persistedPortalAdmins, ...(historyWarning ? { historyWarning } : {}) });
   } catch (error) {
     console.error('Failed to save configuration:', error.message);
     res.status(500).json({ success: false, message: `Unable to save configuration: ${error.message}` });

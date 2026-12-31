@@ -52,6 +52,10 @@ export function newSftpSignal(sftpServerId = '') {
   return { ...newFileSignal(), sftpServerId };
 }
 
+export function newFtpSignal(ftpServerId = '') {
+  return { ...newFileSignal(), ftpServerId };
+}
+
 function sqlTokens(query) {
   const tokens = [];
   const pattern = /--[^\r\n]*|\/\*|N?'(?:''|[^'])*'|\[(?:\]\]|[^\]])*\]|"(?:[^"]|"")*"|[\p{L}_@#$][\p{L}\p{N}_@#$]*|[^\s]/giuy;
@@ -159,7 +163,7 @@ export function sqlQueryWriteError(query) {
   return null;
 }
 
-// File-based and SFTP signals share every setting except where the paths are read from.
+// File-based and remote signals share every setting except where the paths are read from.
 function validatePathSignals(signals, { kind, label, checkSource }) {
   if (!Array.isArray(signals)) return `${kind[0].toUpperCase()}${kind.slice(1)} signals must be a list.`;
   const codes = new Set();
@@ -204,6 +208,14 @@ export function validateSftpSignals(signals, sftpServers) {
       ? `Select an existing SFTP server for signal "${signal.code}".` : null });
 }
 
+export function validateFtpSignals(signals, ftpServers) {
+  if (!Array.isArray(ftpServers)) return 'FTP servers must be a list.';
+  return validatePathSignals(signals, { kind:'FTP', label:'FTP signal', checkSource: signal =>
+    typeof signal.ftpServerId !== 'string' || !signal.ftpServerId ||
+      !ftpServers.some(server => server && server.id === signal.ftpServerId)
+      ? `Select an existing FTP server for signal "${signal.code}".` : null });
+}
+
 export function validateFileImpersonations(items) {
   if (!Array.isArray(items)) return 'File impersonations must be a list.';
   const ids = new Set(), names = new Set();
@@ -221,9 +233,9 @@ export function validateFileImpersonations(items) {
   return null;
 }
 
-export function validateConnectionSettings(sqlConnections, sftpServers) {
-  if (!Array.isArray(sqlConnections) || !Array.isArray(sftpServers)) return 'Connections must be lists.';
-  for (const [items, type] of [[sqlConnections, 'SQL Server'], [sftpServers, 'SFTP']]) {
+export function validateConnectionSettings(sqlConnections, sftpServers, ftpServers = []) {
+  if (!Array.isArray(sqlConnections) || !Array.isArray(sftpServers) || !Array.isArray(ftpServers)) return 'Connections must be lists.';
+  for (const [items, type] of [[sqlConnections, 'SQL Server'], [sftpServers, 'SFTP'], [ftpServers, 'FTP']]) {
     const ids = new Set();
     const names = new Set();
     for (const item of items) {
@@ -264,6 +276,14 @@ export function validateConnectionSettings(sqlConnections, sftpServers) {
       return 'Each SFTP server requires a host, valid port, user, authentication method, and valid credential fields.';
     }
     if (item.authentication === 'Private key file' && !item.privateKeyFile.trim()) return 'Private key authentication requires a key file path.';
+  }
+  for (const item of ftpServers) {
+    if (typeof item.host !== 'string' || !item.host.trim() || item.host.trim().length > 253 ||
+        !Number.isInteger(item.port) || item.port < 1 || item.port > 65535 ||
+        typeof item.username !== 'string' || !item.username.trim() || item.username.length > 200 ||
+        typeof item.password !== 'undefined' && (typeof item.password !== 'string' || item.password.length > 1000)) {
+      return 'Each FTP server requires a host, valid port, user, and valid credential fields.';
+    }
   }
   return null;
 }

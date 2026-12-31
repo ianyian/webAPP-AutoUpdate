@@ -1,5 +1,7 @@
 # Signal Central
 
+For an illustrated guide to using and configuring the portal, see the [User Manual](USER-MANUAL.md).
+
 The API and the React page run in **one Node.js process on one port (3002)**. One command starts everything:
 
 | Command | Use | Open |
@@ -11,12 +13,12 @@ The API and the React page run in **one Node.js process on one port (3002)**. On
 Run `npm install` once first. Set `PORT` to use another port. Under the launcher (auto-update, IIS) the
 launcher starts `server.mjs` itself; see [AUTO-UPDATE.md](AUTO-UPDATE.md).
 
-- **Admin** in the menu opens `#/admin` in the same tab. A visited Monitoring page stays loaded behind it and keeps refreshing; its status is shown at the top of Administration. One section shows at a time: Signals and connections, Flow checks, Network file paths, Who can open Admin, Application update, Files, and Export and import.
+- **Admin** in the menu opens `#/admin` in the same tab. A visited Monitoring page stays loaded behind it and keeps refreshing; its status is shown at the top of Administration. One section shows at a time: Signals and connections, Flow checks, Network file paths, Who can open Admin, Application update, Files, Export and import, Configuration settings history, and Connected user.
 - **Monitoring** is the workspace landing page. **Flow checking** and **Folders** are in the menu.
 **Portal Admin access:** **Who can open Admin** maintains a list of allowed
 Active Directory users. Leave the list empty to allow everyone; when entries are
 present, only matching users can open the Administration page or use protected
-Admin APIs. Prefer `DOMAIN\\Username` entries. `Username` entries also match the
+Admin APIs, including every connection test and **Run Query**. Prefer `DOMAIN\\Username` entries. `Username` entries also match the
 same username from any domain but are less specific.
 
 The installer configures the IIS site with **Windows Authentication** enabled
@@ -37,7 +39,31 @@ through IIS; set `HOST=0.0.0.0` only when intentionally exposing Node directly.
 The foot of the menu shows the browser identity forwarded by IIS and the running version.
 Administration separately shows the API process account.
 
-**Flow checks** holds the queries used by Flow checking. Each flow check uses a named SQL Server connection. SQL Server signals use their own named connections and timeouts in **Signals and connections → Connections**. Existing configurations and imports containing the former server and database fields remain compatible; those fields are discarded when saved or exported.
+**Admin → Connected user** lists identities with a browser heartbeat in the last two minutes.
+Each open tab sends a heartbeat every 30 seconds; multiple tabs with the same Windows identity
+share a row, and visitors whose IIS identity is unavailable share an **Identity unavailable**
+row. The list refreshes every 30 seconds and has a manual **Refresh** button. It is an estimate,
+not a live connection count: sleeping tabs or network interruptions can temporarily disappear,
+and closing a tab does not immediately remove its user. Entries are held only in the API process's
+memory and are lost on restart; separate API instances do not share their lists. The list API is
+restricted by the Portal Admin allowlist. Correct identity forwarding through IIS is required.
+
+**Admin → Configuration settings history** records changes saved through the portal's
+configuration forms and Portal Admin accounts, and edits to `configuration.json`,
+`config.signalcentral.json` and `web.config` through **Admin → Files**. It shows the
+one row per save, newest first; select a row for its settings and previous and new values.
+Search filters the history by user, time, source, setting or value. Passwords,
+protected credentials, SQL query text and unclassified values are redacted; `web.config`
+values are redacted. Changes outside Signal Central and staged imports that have not been
+saved are not recorded. Missing IIS identities are shown as **Identity unavailable**.
+The history is stored in `configuration-history.json` beside the portal configuration,
+survives restarts and is restricted by the Portal Admin allowlist. Entries expire after
+30 days and are purged during reads, writes and an hourly background cleanup while the
+API is running. If history cannot be written, the save still succeeds with an explicit
+warning. This local file is not a tamper-proof audit log and is not coordinated across
+multiple API processes.
+
+**Flow checks** holds the queries used by Flow checking. Choose a flow type to see its checks listed in running order; drag a check (or use the Up and Down keys on its handle) to reorder it, and select it to edit it. The list shows which checks are off or have missing details. Each flow check uses a named SQL Server connection. SQL Server signals use their own named connections and timeouts in **Signals and connections → Connections**. Existing configurations and imports containing the former server and database fields remain compatible; those fields are discarded when saved or exported.
 
 For a named SQL Server connection using Windows authentication, leave the username and password blank to use the API service account, or enter Windows credentials to impersonate that account for SQL operations. Impersonation uses an interactive Windows logon, so the account must be permitted to log on to the API host and must have access to the SQL Server and database. The password is protected with Windows DPAPI under the API service account. Remote browser users are not automatically impersonated.
 Administration displays the operating-system account running the API process. For remote visitors this is the host or service account, not the browser user's identity, and it does not indicate an authenticated Administrator role.
@@ -65,7 +91,7 @@ Existing invalid connection credentials can block a full configuration save. For
 Administration loads saved settings when opened or refreshed. Edits are listed in a bar at the bottom with **Discard** (reloads the saved configuration) and **Save configuration**; the bar only appears when something changed. Editors for a signal or connection stage their changes with **Apply**. Leaving Administration with unsaved changes asks first. If the saved configuration cannot be loaded, saving is not offered, so it cannot be overwritten.
 
 **Export settings** downloads a versioned JSON backup of all current on-screen
-configuration, including staged edits, SQL/SFTP connections, file impersonations, signals, network
+configuration, including staged edits, SQL/SFTP/FTP connections, file impersonations, signals, network
 paths, and flow checks. The configuration must pass the same validation as Save.
 Passwords and SFTP key passphrases are included only as Windows DPAPI ciphertext;
 restore requires the same Windows account and machine. Keep backups private.
@@ -74,7 +100,7 @@ Private key files themselves are not included.
 For a different machine, install a release with portable import support on both
 machines. On the source, click **Export for another machine**, then transfer the
 JSON file to the destination and use **Import settings**. Portable exports omit
-SQL, Windows and file impersonation passwords, SFTP passwords and key passphrases. In **Monitoring
+SQL, Windows and file impersonation passwords, FTP and SFTP passwords and key passphrases. In **Monitoring
 Settings → Connections**, re-enter each credential identified after import (only
 connections added because they do not exist on the destination) before
 clicking **Save configuration**. Passwords are protected using the destination
@@ -89,9 +115,9 @@ types can contain sensitive configuration, so transfer and store them securely.
 
 **Import settings** selects an exported JSON file and, after confirmation and
 validation, replaces the on-screen settings. It does not save them. This
-machine's saved **SQL Server connections, SFTP servers, file impersonations and
+machine's saved **SQL Server connections, SFTP servers, FTP servers, file impersonations and
 Portal Admin list are kept** with their saved passwords; the file's versions of
-them are ignored. Imported flow checks, SQL signals and file signals are linked
+them are ignored. Imported flow checks and signals are linked
 to the local connection with the same ID, or otherwise the same name
 (case-insensitive). An imported connection with no local match is added as a new
 connection; enter its password if the import message lists it. Unsaved on-screen
@@ -131,6 +157,12 @@ rules. The code and file name pattern are required. Tile group options are ERP,
 Customer, and Internal; directions are Inbound and Outbound; formats are XML,
 JSON, CSV, HTML, and TXT.
 
+Each signal and connection table has its own search box (matching names, codes,
+descriptions, servers, and paths; all words must match). Tables with more than
+10 rows are paged, with 10, 25, or 50 rows per page. Signal tables can also be
+filtered by group, direction, and enabled state, and keep the Signal and Edit
+columns in view when scrolled sideways.
+
 Record node/path and key field settings are no longer shown in the editor;
 previously saved values are preserved.
 
@@ -167,7 +199,7 @@ second result table. It confirms before replacing a non-empty query. The example
 uses synthetic data; adapt its SQL and monitoring rules before using it for a
 real signal. Save in the editor, then **Save configuration**, to persist it.
 
-The **Connections** tab manages named SQL Server connections and SFTP
+The **Connections** tab manages named SQL Server connections, SFTP and FTP
 servers. Adding connections supports internal HTTP deployments where the browser's
 `crypto.randomUUID()` API is unavailable, using `crypto.getRandomValues()` instead.
 SQL authentication supports the API service account or a SQL account;
@@ -189,13 +221,22 @@ and passphrase, and closes it afterwards. SFTP reports no creation time, so arri
 and WIP times use each file's modified time. The SSH host key is accepted without
 pinning.
 
+The **FTP configurations** section and **FTP signals** tab work like SFTP, using
+password authentication and port 21 by default. Standard FTP sends credentials and
+file contents unencrypted; use it only on a trusted network and prefer SFTP when
+available. FTPS is not supported. The Test action checks host reachability only.
+Each check opens one FTP session (at most four at once) and closes it afterwards.
+FTP arrival and WIP times use server modification times, obtained using MLSD or
+MDTM; a server without either cannot provide reliable timestamps and its paths
+are reported as unreadable. The API host must be able to reach passive data ports.
+
 The Display tab remains a placeholder.
 
 ## Monitoring dashboard
 
 **Monitoring** opens by default and is also available in the workspace sidebar. Enabled
-file-based, SFTP and SQL Server signals appear grouped and ordered by their saved settings. SFTP
-tiles are marked **SFTP** and show the server name; opening one browses and searches its files
+file-based, SFTP, FTP and SQL Server signals appear grouped and ordered by their saved settings. FTP and SFTP
+tiles are marked with their protocol and show the server name; opening one browses and searches its files
 like a file-based signal. Tiles
 load when the page opens, refresh individually, or refresh automatically at
 their configured interval; zero disables automatic refresh. Refresh all also
@@ -392,7 +433,20 @@ reset on a new search or when leaving the view.
 Write queries using an **unquoted `@sn` parameter**, for example
 `SELECT * FROM Units WHERE SerialNumber = @sn`. The serial number is bound as a
 Unicode SQL parameter, never substituted into query text. Saving in Admin still
-does not execute queries. Use trusted read-only queries and grant the API account
+does not execute queries.
+
+Each flow check has a **Run Query** button below SQL Query. It opens a popup
+where you enter a Serial Number and run the current query, including unsaved
+changes, against the selected connection. Every result table is shown; for a
+check with **check file exists in path**, the popup also shows the file name the
+query returned (the file itself is not looked for). It requires Portal Admin
+access.
+
+**Run Query** and **Save configuration** reject queries that insert, update,
+delete, merge or truncate physical tables, as for SQL Server signals; table
+variables and temporary tables are allowed. Saved queries are only rechecked
+once edited. The check cannot inspect stored procedures or dynamic SQL and is not
+a security boundary. Use trusted read-only queries and grant the API account
 only the required SELECT permissions; configured SQL executes with that account's
 permissions. SQL-only query results are sent to the browser running the search;
 avoid returning sensitive columns that users should not see. The SQL operation

@@ -12,6 +12,7 @@
     "theme:dark": "node scripts/make-dark-theme.mjs"
   },
   "dependencies": {
+    "basic-ftp": "^6.2.8",
     "csv-parse": "^7.0.3",
     "express": "latest",
     "parse5": "^8.1.1",

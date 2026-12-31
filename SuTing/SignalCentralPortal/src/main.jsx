@@ -3,11 +3,13 @@ import { createRoot } from 'react-dom/client';
 import MonitoringSettings from './MonitoringSettings.jsx';
 import Monitoring from './Monitoring.jsx';
 import FlowResultTables from './ResultTables.jsx';
+import FlowQueryRun from './FlowQueryRun.jsx';
 import AppUpdate, { VersionBadge } from './AppUpdate.jsx';
 import FileBrowser from './FileBrowser.jsx';
+import SearchableList from './SearchableList.jsx';
 import { defaultFlowTypeId, defaultFlowTypes } from '../flow-types.mjs';
 import { sampleFlowQuery } from '../flow-sample-query.mjs';
-import { validateFileSignals, validateSftpSignals, validateSqlSignals } from '../monitoring-settings.mjs';
+import { validateFileSignals, validateFtpSignals, validateSftpSignals, validateSqlSignals } from '../monitoring-settings.mjs';
 import Settings from './Settings.jsx';
 import { describeChanges } from './admin-changes.js';
 import { watchTheme } from './theme.js';
@@ -60,15 +62,19 @@ async function getConfiguration() {
   if(configuration.portalAdmins===undefined)configuration.portalAdmins=[];
   if(configuration.sqlConnections===undefined)configuration.sqlConnections=[];
   if(configuration.sftpServers===undefined)configuration.sftpServers=[];
+  if(configuration.ftpServers===undefined)configuration.ftpServers=[];
   if(configuration.fileImpersonations===undefined)configuration.fileImpersonations=[];
   if(configuration.sqlSignals===undefined)configuration.sqlSignals=[];
   if(configuration.sftpSignals===undefined)configuration.sftpSignals=[];
+  if(configuration.ftpSignals===undefined)configuration.ftpSignals=[];
   const fileSignalError=validateFileSignals(configuration.fileSignals,configuration.fileImpersonations);
   if(fileSignalError)throw new Error(`Invalid monitoring settings: ${fileSignalError}`);
   const sqlSignalError=validateSqlSignals(configuration.sqlSignals,configuration.sqlConnections);
   if(sqlSignalError)throw new Error(`Invalid monitoring settings: ${sqlSignalError}`);
   const sftpSignalError=validateSftpSignals(configuration.sftpSignals,configuration.sftpServers);
   if(sftpSignalError)throw new Error(`Invalid monitoring settings: ${sftpSignalError}`);
+  const ftpSignalError=validateFtpSignals(configuration.ftpSignals,configuration.ftpServers);
+  if(ftpSignalError)throw new Error(`Invalid monitoring settings: ${ftpSignalError}`);
   if(Array.isArray(configuration.flowChecks))configuration.flowChecks=configuration.flowChecks.map(check=>{
     if(!check)return check;
     const match=configuration.sqlConnections.find(connection=>connection.server===check.server&&connection.database===check.database);
@@ -310,12 +316,107 @@ function FolderMonitoring() {
 
 const adminSections=[
   ['Configuration',[['signals','Signals and connections'],['flows','Flow checks'],['paths','Network file paths'],['access','Who can open Admin']]],
-  ['System',[['update','Application update'],['files','Files'],['transfer','Export and import']]]
+  ['System',[['update','Application update'],['files','Files'],['transfer','Export and import'],['history','Configuration settings history'],['connected','Connected user']]]
 ];
+
+function ConfigurationHistory() {
+  const [entries,setEntries]=useState([]);
+  const [loading,setLoading]=useState(true);
+  const [error,setError]=useState('');
+  const [refresh,setRefresh]=useState(0);
+  const [selected,setSelected]=useState(null);
+  useEffect(()=>{
+    const controller=new AbortController();
+    const load=async()=>{
+      setLoading(true);setError('');
+      try{
+        const response=await fetch('/api/admin/configuration-history',{cache:'no-store',signal:controller.signal});
+        const result=await response.json();
+        if(!response.ok)throw new Error(result.message||'Unable to load configuration history.');
+        if(!Array.isArray(result.entries)||result.entries.some(entry=>!entry||!Array.isArray(entry.changes)))throw new Error('Invalid configuration history response.');
+        if(!controller.signal.aborted){setEntries(result.entries);setSelected(null)}
+      }catch(loadError){if(!controller.signal.aborted){setEntries([]);setError(loadError.message)}}
+      finally{if(!controller.signal.aborted)setLoading(false)}
+    };
+    load();
+    return()=>controller.abort();
+  },[refresh]);
+  return <>
+    <div className="section-head"><div><h2>Configuration settings history</h2><p>Changes saved through Signal Central during the last 30 days, newest first.</p></div>
+      <button type="button" className="refresh-button" disabled={loading} onClick={()=>setRefresh(value=>value+1)}>Refresh</button></div>
+    <p className="flow-note">Passwords and unclassified values are redacted. Changes made outside Signal Central are not recorded.</p>
+    {error&&<p className="connection-result error" role="alert">{error}</p>}
+    <SearchableList items={entries} label="configuration history" followAdded={false} alwaysShowSearch
+      searchText={entry=>[entry.when,new Date(entry.when).toLocaleString(),entry.user||'Identity unavailable',entry.source,
+        ...entry.changes.flatMap(change=>[change.setting,change.before,change.after])]}>
+      {rows=><div className="panel table-panel configuration-history-table"><table><thead><tr><th>Changed</th><th>By</th><th>Source</th><th>Changes</th><th></th></tr></thead><tbody>
+        {loading&&entries.length===0&&<tr><td colSpan="5">Loading configuration history...</td></tr>}
+        {!loading&&!error&&entries.length===0&&<tr><td colSpan="5">No configuration changes in the last 30 days.</td></tr>}
+        {rows.map(({item:entry,index})=><tr key={index} className="configuration-history-row" onClick={()=>setSelected(entry)}>
+          <td>{new Date(entry.when).toLocaleString()}</td><td>{entry.user||'Identity unavailable'}</td><td>{entry.source}</td>
+          <td>{entry.changes.length} {entry.changes.length===1?'change':'changes'}</td>
+          <td><button type="button" className="content-link" aria-haspopup="dialog">View details</button></td>
+        </tr>)}
+      </tbody></table></div>}
+    </SearchableList>
+    {selected&&<dialog className="content-dialog flow-results-dialog" ref={element=>{if(element&&!element.open)element.showModal()}}
+      onCancel={()=>setSelected(null)} onClose={()=>setSelected(null)} aria-labelledby="configuration-history-detail-heading">
+      <div className="content-dialog-heading"><div><h2 id="configuration-history-detail-heading">Configuration change details</h2>
+        <p>{new Date(selected.when).toLocaleString()} · {selected.user||'Identity unavailable'} · {selected.source}</p></div>
+        <button type="button" className="cancel-button" onClick={()=>setSelected(null)}>Close</button></div>
+      <div className="flow-result-table"><table><thead><tr><th>Setting</th><th>From</th><th>To</th></tr></thead><tbody>
+        {selected.changes.map((change,index)=><tr key={index}><td>{change.setting}</td><td>{change.before}</td><td>{change.after}</td></tr>)}
+      </tbody></table></div>
+    </dialog>}
+  </>;
+}
+
+function ConnectedUsers() {
+  const [users,setUsers]=useState([]);
+  const [loading,setLoading]=useState(true);
+  const [error,setError]=useState('');
+  const [refresh,setRefresh]=useState(0);
+  useEffect(()=>{
+    const controller=new AbortController();
+    let timer;
+    const load=async()=>{
+      setLoading(true);setError('');
+      try{
+        const response=await fetch('/api/admin/connected-users',{cache:'no-store',signal:controller.signal});
+        if(!response.headers.get('content-type')?.includes('application/json'))throw new Error('Connected users API unavailable.');
+        const result=await response.json();
+        if(!response.ok)throw new Error(result.message||'Unable to load connected users.');
+        if(!Array.isArray(result.users)||result.users.some(user=>!user||
+          (user.identity!==null&&(typeof user.identity!=='string'||!user.identity.trim()))||
+          typeof user.lastSeen!=='string'||Number.isNaN(Date.parse(user.lastSeen))))throw new Error('Invalid connected users response.');
+        if(!controller.signal.aborted)setUsers(result.users);
+      }catch(loadError){
+        if(!controller.signal.aborted){setUsers([]);setError(loadError.message)}
+      }finally{
+        if(!controller.signal.aborted){setLoading(false);timer=setTimeout(load,30000)}
+      }
+    };
+    load();
+    return()=>{controller.abort();clearTimeout(timer)};
+  },[refresh]);
+  return <>
+    <div className="section-head"><div><h2>Connected user</h2><p>Accounts seen in the last 2 minutes. Multiple tabs share one row; unidentified visitors share one row.</p></div>
+      <button type="button" className="refresh-button" disabled={loading} onClick={()=>setRefresh(value=>value+1)}>Refresh</button></div>
+    <p className="flow-note">Browser sleep or network interruptions can make an open tab disappear. This list resets when the API restarts.</p>
+    {error&&<p className="connection-result error" role="alert">{error}</p>}
+    <div className="panel table-panel"><table><thead><tr><th>Windows user</th><th>Last seen</th></tr></thead><tbody>
+      {loading&&users.length===0&&<tr><td colSpan="2">Loading connected users...</td></tr>}
+      {!loading&&!error&&users.length===0&&<tr><td colSpan="2">No active users.</td></tr>}
+      {users.map(user=><tr key={user.identity||''}><td>{user.identity||'Identity unavailable'}</td><td>{new Date(user.lastSeen).toLocaleString()}</td></tr>)}
+    </tbody></table></div>
+  </>;
+}
 
 function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {}) {
   const [draggedFlow,setDraggedFlow]=useState(null);
-  const [collapsedFlowTypes,setCollapsedFlowTypes]=useState({});
+  const [flowTypeChoice,setFlowTypeChoice]=useState('');
+  const [flowCheckChoice,setFlowCheckChoice]=useState(null);
+  const [flowSearch,setFlowSearch]=useState('');
   const [section,setSection]=useState('signals');
   const [filesOpened,setFilesOpened]=useState(false);
   const [fileChanged,setFileChanged]=useState(false);
@@ -334,8 +435,10 @@ function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {})
   const [fileSignals,setFileSignals]=useState([]);
   const [sqlSignals,setSqlSignals]=useState([]);
   const [sftpSignals,setSftpSignals]=useState([]);
+  const [ftpSignals,setFtpSignals]=useState([]);
   const [sqlConnections,setSqlConnections]=useState([]);
   const [sftpServers,setSftpServers]=useState([]);
+  const [ftpServers,setFtpServers]=useState([]);
   const [fileImpersonations,setFileImpersonations]=useState([]);
   const [loading,setLoading]=useState(true);
   const [saveState,setSaveState]=useState('');
@@ -352,7 +455,7 @@ function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {})
   const onScreen=configuration=>({
     connection:{timeout:String(configuration.connection.timeout)},paths:configuration.paths,flowChecks:configuration.flowChecks,
     flowTypes:configuration.flowTypes||defaultFlowTypes(),fileSignals:configuration.fileSignals,sqlSignals:configuration.sqlSignals,
-    sftpSignals:configuration.sftpSignals||[],sqlConnections:configuration.sqlConnections,sftpServers:configuration.sftpServers,
+    sftpSignals:configuration.sftpSignals||[],ftpSignals:configuration.ftpSignals||[],sqlConnections:configuration.sqlConnections,sftpServers:configuration.sftpServers,ftpServers:configuration.ftpServers||[],
     fileImpersonations:configuration.fileImpersonations||[],portalAdmins:Array.isArray(configuration.portalAdmins)?configuration.portalAdmins:[]
   });
   const applyConfiguration=configuration=>{
@@ -363,8 +466,10 @@ function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {})
     setFileSignals(configuration.fileSignals);
     setSqlSignals(configuration.sqlSignals);
     setSftpSignals(configuration.sftpSignals||[]);
+    setFtpSignals(configuration.ftpSignals||[]);
     setSqlConnections(configuration.sqlConnections);
     setSftpServers(configuration.sftpServers);
+    setFtpServers(configuration.ftpServers||[]);
     setFileImpersonations(configuration.fileImpersonations||[]);
     const savedAdmins=Array.isArray(configuration.portalAdmins)?configuration.portalAdmins:[];
     setPortalAdmins(savedAdmins);
@@ -418,7 +523,34 @@ function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {})
     const next=[...flowChecks];
     const [check]=next.splice(from,1);
     next.splice(to,0,check);
+    // Keep the editor on the same check after the positions change.
+    const open=selectedCheck.index;
+    setFlowCheckChoice(open===from?to:from<open&&to>=open?open-1:from>open&&to<=open?open+1:open);
     updateFlowChecks(next);
+  };
+  const selectedType=flowTypes.find(type=>type.id===flowTypeChoice)||flowTypes[0];
+  const typeChecks=flowChecks.map((check,index)=>({check,index}))
+    .filter(({check})=>(check.flowTypeId??defaultFlowTypeId)===selectedType?.id)
+    .map((entry,position)=>({...entry,position:position+1}));
+  const selectedCheck=typeChecks.find(entry=>entry.index===flowCheckChoice)||typeChecks[0];
+  const listedChecks=typeChecks.filter(({check})=>`${check.name}\n${check.query}\n${sqlConnections.find(item=>item.id===check.connectionId)?.name||''}`.toLowerCase().includes(flowSearch.trim().toLowerCase()));
+  const missingFlowFields=check=>[
+    !check.name.trim()&&'name',
+    !sqlConnections.some(item=>item.id===check.connectionId)&&'SQL connection',
+    !check.query.trim()&&'SQL query',
+    check.checkFileExists&&!check.filePath?.trim()&&'network path',
+    check.checkFileExists&&check.impersonationId==='__select__'&&'file-based impersonation'
+  ].filter(Boolean);
+  const addFlowCheck=()=>{
+    setFlowCheckChoice(flowChecks.length);
+    setFlowSearch('');
+    updateFlowChecks([...flowChecks,{flowTypeId:selectedType.id,name:'',connectionId:'',query:'',enabled:true,checkFileExists:false,filePath:'',impersonationId:''}]);
+  };
+  const removeFlowCheck=index=>{
+    const rest=typeChecks.filter(entry=>entry.index!==index);
+    const next=rest.find(entry=>entry.index>index)||rest[rest.length-1];
+    setFlowCheckChoice(next?next.index-(next.index>index?1:0):null);
+    updateFlowChecks(flowChecks.filter((_,i)=>i!==index));
   };
   const generateSampleQuery=index=>{
     const check=flowChecks[index];
@@ -439,6 +571,8 @@ function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {})
   const addFlowType=()=>{
     const bytes=globalThis.crypto.getRandomValues(new Uint8Array(16));
     const id=Array.from(bytes,byte=>byte.toString(16).padStart(2,'0')).join('');
+    setFlowTypeChoice(id);
+    setFlowSearch('');
     updateFlowTypes([...flowTypes,{id,name:'',description:''}]);
   };
   const saveConfiguration=async()=>{
@@ -462,8 +596,10 @@ function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {})
           fileSignals,
           sqlSignals,
           sftpSignals,
+          ftpSignals,
           sqlConnections,
           sftpServers,
+          ftpServers,
           fileImpersonations,
           paths:paths.map(path=>({...path,threshold:Number(path.threshold)}))
         })
@@ -478,14 +614,17 @@ function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {})
       setSavedPortalAdmins(result.portalAdmins);
       const savedSql=sqlConnections.map(({password,protectedSecret,requiresPassword,...item})=>({...item,hasSecret:item.authentication==='SQL account'||(item.authentication==='Windows (service account)'&&Boolean((item.username||'').trim())&&(Boolean(password)||item.hasSecret))}));
       const savedSftp=sftpServers.map(({password,protectedSecret,requiresPassword,...item})=>({...item,hasSecret:item.authentication==='Password'||Boolean(password)||item.hasSecret}));
+      const savedFtp=ftpServers.map(({password,protectedSecret,requiresPassword,...item})=>({...item,hasSecret:true}));
       const savedImpersonations=fileImpersonations.map(({password,protectedSecret,requiresPassword,...item})=>({...item,hasSecret:true}));
       setSqlConnections(savedSql);
       setSftpServers(savedSftp);
+      setFtpServers(savedFtp);
       setFileImpersonations(savedImpersonations);
-      setBaseline({connection,paths,flowChecks,flowTypes,fileSignals,sqlSignals,sftpSignals,sqlConnections:savedSql,sftpServers:savedSftp,fileImpersonations:savedImpersonations,portalAdmins:result.portalAdmins});
+      setBaseline({connection,paths,flowChecks,flowTypes,fileSignals,sqlSignals,sftpSignals,ftpSignals,sqlConnections:savedSql,sftpServers:savedSftp,ftpServers:savedFtp,fileImpersonations:savedImpersonations,portalAdmins:result.portalAdmins});
       setSaved(true);
+      if(result.historyWarning)setSaveMessage(result.historyWarning);
       onSaved?.();
-      return true;
+      return !result.historyWarning;
     }catch(error){
       const saveError=error.message;
       const requestedAdmins=[...new Map(portalAdmins.map(user=>[user.trim().toLowerCase(),user.trim()])).values()];
@@ -505,7 +644,7 @@ function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {})
           setPortalAdmins(result.portalAdmins);
           setSavedPortalAdmins(result.portalAdmins);
           setBaseline(current=>({...current,portalAdmins:result.portalAdmins}));
-          setSaveMessage(`Portal Admin users were saved. The other configuration was not saved: ${saveError}`);
+          setSaveMessage(`Portal Admin users were saved. The other configuration was not saved: ${saveError}${result.historyWarning ? ` ${result.historyWarning}` : ''}`);
           return;
         }catch(portalAdminError){
           setSaveMessage(`${saveError} Portal Admin users were also not saved: ${portalAdminError.message}`);
@@ -523,7 +662,7 @@ function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {})
       if(paths.some(path=>path.threshold===''||!Number.isSafeInteger(Number(path.threshold))||Number(path.threshold)<0))throw new Error('Threshold must be a non-negative safe integer.');
       const response=await fetch('/api/admin/configuration/export',{
         method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({connection:{...connection,timeout:Number(connection.timeout)},paths:paths.map(path=>({...path,threshold:Number(path.threshold)})),flowChecks,flowTypes,fileSignals,sqlSignals,sftpSignals,sqlConnections,sftpServers,fileImpersonations,portable})
+        body:JSON.stringify({connection:{...connection,timeout:Number(connection.timeout)},paths:paths.map(path=>({...path,threshold:Number(path.threshold)})),flowChecks,flowTypes,fileSignals,sqlSignals,sftpSignals,ftpSignals,sqlConnections,sftpServers,ftpServers,fileImpersonations,portable})
       });
       const result=await response.json();
       if(!response.ok)throw new Error(result.message||'Unable to export settings.');
@@ -539,7 +678,7 @@ function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {})
     const file=event.target.files?.[0];
     event.target.value='';
     if(!file)return;
-    if(!window.confirm('Replace on-screen settings with this file? This machine\'s saved connections (SQL Server, SFTP, file impersonation) and Portal Admin list are kept; flow checks and signals are linked to them by ID or name. Nothing is saved until Save configuration.'))return;
+    if(!window.confirm('Replace on-screen settings with this file? This machine\'s saved connections (SQL Server, SFTP, FTP, file impersonation) and Portal Admin list are kept; flow checks and signals are linked to them by ID or name. Nothing is saved until Save configuration.'))return;
     setTransferState('importing');setSaveMessage('');setTransferMessage('');
     try{
       if(file.size>10*1024*1024)throw new Error('Configuration file exceeds the 10 MiB limit.');
@@ -552,13 +691,13 @@ function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {})
       const result=await response.json();
       if(!response.ok||result.success!==true)throw new Error(result.message||'Unable to import settings.');
       applyConfiguration(result.configuration);
-      const missing=[...result.configuration.sqlConnections,...result.configuration.sftpServers,...(result.configuration.fileImpersonations||[])].filter(item=>item.requiresPassword).map(item=>item.name);
+      const missing=[...result.configuration.sqlConnections,...result.configuration.sftpServers,...(result.configuration.ftpServers||[]),...(result.configuration.fileImpersonations||[])].filter(item=>item.requiresPassword).map(item=>item.name);
       const added=Array.isArray(result.addedConnections)?result.addedConnections:[];
       setTransferMessage(`Settings imported. This machine's connections and Portal Admin list were kept. ${added.length?`Added connections not found on this machine: ${added.join(', ')}. `:''}${missing.length?`Re-enter passwords or key passphrases under Signals and connections → Connections for: ${missing.join(', ')}. `:''}Review them, then Save configuration to apply, or Discard to restore saved settings.`);
     }catch(error){setSaveMessage(error.message)}
     finally{setTransferState('')}
   };
-  const changes=describeChanges(baseline,{connection,paths,flowChecks,flowTypes,fileSignals,sqlSignals,sftpSignals,sqlConnections,sftpServers,fileImpersonations,portalAdmins});
+  const changes=describeChanges(baseline,{connection,paths,flowChecks,flowTypes,fileSignals,sqlSignals,sftpSignals,ftpSignals,sqlConnections,sftpServers,ftpServers,fileImpersonations,portalAdmins});
   const unsaved=[...changes,...(fileChanged?['Edited a server file (Files)']:[])];
   if(api)api.current={save:saveConfiguration};
   useEffect(()=>{
@@ -584,29 +723,44 @@ function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {})
         {transferMessage&&<p className="connection-result" role="status">{transferMessage}</p>}
         <section className="admin-section" hidden={section!=='signals'}>
           {heading('Signals and connections','What the dashboard watches, and the servers and accounts it uses.')}
-          <MonitoringSettings signals={fileSignals} busy={busy} onChange={next=>{setFileSignals(next);setSaved(false);setSaveMessage('')}} sqlSignals={sqlSignals} onSqlSignalsChange={next=>{setSqlSignals(next);setSaved(false);setSaveMessage('')}} sftpSignals={sftpSignals} onSftpSignalsChange={next=>{setSftpSignals(next);setSaved(false);setSaveMessage('')}} sqlConnections={sqlConnections} sftpServers={sftpServers} fileImpersonations={fileImpersonations} flowChecks={flowChecks} onConnectionsChange={next=>{if(next.sqlConnections)setSqlConnections(next.sqlConnections);if(next.sftpServers)setSftpServers(next.sftpServers);if(next.fileImpersonations)setFileImpersonations(next.fileImpersonations);setSaved(false);setSaveMessage('')}}/>
+          <MonitoringSettings signals={fileSignals} busy={busy} onChange={next=>{setFileSignals(next);setSaved(false);setSaveMessage('')}} sqlSignals={sqlSignals} onSqlSignalsChange={next=>{setSqlSignals(next);setSaved(false);setSaveMessage('')}} sftpSignals={sftpSignals} onSftpSignalsChange={next=>{setSftpSignals(next);setSaved(false);setSaveMessage('')}} ftpSignals={ftpSignals} onFtpSignalsChange={next=>{setFtpSignals(next);setSaved(false);setSaveMessage('')}} sqlConnections={sqlConnections} sftpServers={sftpServers} ftpServers={ftpServers} fileImpersonations={fileImpersonations} flowChecks={flowChecks} onConnectionsChange={next=>{if(next.sqlConnections)setSqlConnections(next.sqlConnections);if(next.sftpServers)setSftpServers(next.sftpServers);if(next.ftpServers)setFtpServers(next.ftpServers);if(next.fileImpersonations)setFileImpersonations(next.fileImpersonations);setSaved(false);setSaveMessage('')}}/>
         </section>
         <section className="admin-section flow-checking-panel" hidden={section!=='flows'}>
           {heading('Flow checks','Queries that run, in this order, when someone checks a serial number.',<button className="add-button" disabled={busy} onClick={addFlowType}>+ Add flow type</button>)}
           <div id="admin-flows">
           <p className="flow-note">SQL Server connections are managed under Signals and connections. Each flow check uses the selected connection's server, database, authentication and timeout.</p>
           {flowTypes.length===0&&<p className="flow-check-empty">No flow types configured.</p>}
-          {flowTypes.map((type,typeIndex)=><section className="flow-type" key={type.id}>
-          <div className="flow-check-heading flow-type-heading"><h3>{type.name||'New flow type'}</h3><span className="flow-count">{flowChecks.filter(check=>(check.flowTypeId??defaultFlowTypeId)===type.id).length} checks</span><button className="add-button" disabled={busy} onClick={()=>{setCollapsedFlowTypes(current=>({...current,[type.id]:false}));updateFlowChecks([...flowChecks,{flowTypeId:type.id,name:'',connectionId:'',query:'',enabled:true,checkFileExists:false,filePath:'',impersonationId:''}])}}>+ Add flow check</button><button className="text-button" disabled={busy} onClick={()=>{
-            if(flowChecks.some(check=>(check.flowTypeId??defaultFlowTypeId)===type.id)){setSaveMessage('Remove the checks in this flow type before removing it.');return}
+          {flowTypes.map((type,typeIndex)=>type===selectedType&&<section className="flow-type" key={type.id}>
+          <div className="flow-check-heading flow-type-heading"><select className="flow-type-picker" aria-label="Flow type to edit" value={type.id} onChange={event=>{setFlowTypeChoice(event.target.value);setFlowCheckChoice(null);setFlowSearch('')}}>{flowTypes.map(item=><option key={item.id} value={item.id}>{item.name||'New flow type'}</option>)}</select><span className="flow-count">{typeChecks.length} checks</span><button className="text-button" disabled={busy} onClick={()=>{
+            if(typeChecks.length){setSaveMessage('Remove the checks in this flow type before removing it.');return}
             updateFlowTypes(flowTypes.filter(item=>item.id!==type.id));
-          }}>Remove flow type</button><button type="button" className="card-toggle" aria-label={`${collapsedFlowTypes[type.id]?'Expand':'Collapse'} flow type ${type.name||'New flow type'}`} aria-expanded={!collapsedFlowTypes[type.id]} aria-controls={`flow-type-${type.id}`} onClick={()=>setCollapsedFlowTypes(current=>({...current,[type.id]:!current[type.id]}))}><Icon name="chevron" size={18}/></button></div>
-          <div id={`flow-type-${type.id}`} hidden={!!collapsedFlowTypes[type.id]}>
+          }}>Remove flow type</button></div>
+          <div id={`flow-type-${type.id}`}>
           <div className="form-grid"><label>Flow type<input aria-label={`Flow type ${typeIndex+1}`} maxLength={200} value={type.name} disabled={busy} onChange={event=>updateFlowTypes(flowTypes.map(item=>item.id===type.id?{...item,name:event.target.value}:item))}/></label><label>Description<input aria-label={`Flow type description ${typeIndex+1}`} maxLength={500} value={type.description} disabled={busy} onChange={event=>updateFlowTypes(flowTypes.map(item=>item.id===type.id?{...item,description:event.target.value}:item))}/></label></div>
-          {!flowChecks.some(check=>(check.flowTypeId??defaultFlowTypeId)===type.id)&&<p className="flow-check-empty">No flow checks configured.</p>}
-          {flowChecks.map((check,index)=>(check.flowTypeId??defaultFlowTypeId)===type.id&&<div className={`flow-check-entry ${draggedFlow===index?'dragging':''}`} data-flow-index={index} key={index}>
-            <div className="flow-check-heading"><button type="button" className="flow-drag-handle" disabled={busy} aria-label={`Reorder flow check ${index+1}`} title="Drag to reorder, or use Up and Down arrow keys" onPointerDown={event=>{if(event.button!==0)return;event.currentTarget.setPointerCapture(event.pointerId);setDraggedFlow(index)}} onPointerUp={event=>{if(draggedFlow===null)return;const target=document.elementFromPoint(event.clientX,event.clientY)?.closest('[data-flow-index]');if(target)moveFlowCheck(draggedFlow,Number(target.dataset.flowIndex));setDraggedFlow(null)}} onPointerCancel={()=>setDraggedFlow(null)} onLostPointerCapture={()=>setDraggedFlow(null)} onKeyDown={event=>{if(event.key==='ArrowUp'||event.key==='ArrowDown'){event.preventDefault();moveFlowCheck(index,index+(event.key==='ArrowUp'?-1:1))}}}>⋮⋮</button><strong>Flow check {index+1}{check.name.trim()&&<span className="flow-check-name"> · {check.name}</span>}</strong><label className="flow-enable"><input type="checkbox" aria-label={`Enable flow check ${index+1}`} checked={check.enabled} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,enabled:event.target.checked}:item))}/>Enable</label><button className="text-button" disabled={busy} aria-label={`Remove flow check ${index+1}`} onClick={()=>updateFlowChecks(flowChecks.filter((_,i)=>i!==index))}>Remove</button></div>
+          <div className="flow-master">
+          <div className="flow-list">
+            {typeChecks.length>0&&<input type="search" className="list-search" aria-label="Search flow checks" placeholder="Search flow checks…" value={flowSearch} onChange={event=>setFlowSearch(event.target.value)}/>}
+            {typeChecks.length===0&&<p className="flow-check-empty">No flow checks configured.</p>}
+            {typeChecks.length>0&&listedChecks.length===0&&<p className="flow-check-empty">No flow checks match the search.</p>}
+            <ol>{listedChecks.map(({check,index,position})=>{
+              const missing=missingFlowFields(check);
+              return <li className={`flow-list-row${index===selectedCheck.index?' selected':''}${draggedFlow===index?' dragging':''}`} data-flow-index={index} key={index}>
+                <button type="button" className="flow-drag-handle" disabled={busy} aria-label={`Reorder flow check ${index+1}`} title="Drag to reorder, or use Up and Down arrow keys" onPointerDown={event=>{if(event.button!==0)return;event.currentTarget.setPointerCapture(event.pointerId);setDraggedFlow(index)}} onPointerUp={event=>{if(draggedFlow===null)return;const target=document.elementFromPoint(event.clientX,event.clientY)?.closest('[data-flow-index]');if(target)moveFlowCheck(draggedFlow,Number(target.dataset.flowIndex));setDraggedFlow(null)}} onPointerCancel={()=>setDraggedFlow(null)} onLostPointerCapture={()=>setDraggedFlow(null)} onKeyDown={event=>{if(event.key==='ArrowUp'||event.key==='ArrowDown'){event.preventDefault();moveFlowCheck(index,index+(event.key==='ArrowUp'?-1:1))}}}>⋮⋮</button>
+                <button type="button" className="flow-list-item" aria-current={index===selectedCheck.index?'true':undefined} onClick={()=>setFlowCheckChoice(index)}><span>{position}</span><span className="flow-list-name">{check.name.trim()||'Unnamed check'}</span>{!check.enabled&&<span className="flow-count">Off</span>}{missing.length>0&&<span className="flow-list-warning" role="img" aria-label={`Missing ${missing.join(', ')}`} title={`Missing ${missing.join(', ')}`}>⚠</span>}</button>
+              </li>;
+            })}</ol>
+            <button type="button" className="add-button" disabled={busy} onClick={addFlowCheck}>+ Add flow check</button>
+          </div>
+          {typeChecks.filter(entry=>entry===selectedCheck).map(({check,index,position})=><div className="flow-check-entry" key={index}>
+            <div className="flow-check-heading"><strong>Flow check {position}{check.name.trim()&&<span className="flow-check-name"> · {check.name}</span>}</strong><label className="flow-enable"><input type="checkbox" aria-label={`Enable flow check ${index+1}`} checked={check.enabled} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,enabled:event.target.checked}:item))}/>Enable</label><button className="text-button" disabled={busy} aria-label={`Remove flow check ${index+1}`} onClick={()=>removeFlowCheck(index)}>Remove</button></div>
+            {missingFlowFields(check).length>0&&<p className="flow-impersonation-hint flow-list-warning">⚠ Missing {missingFlowFields(check).join(', ')}</p>}
             <div className="form-grid">
               <label>Flow Checking Name<input aria-label={`Flow Checking Name ${index+1}`} maxLength={200} value={check.name} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,name:event.target.value}:item))}/></label>
               <label>SQL Server connection<select aria-label={`SQL Server connection ${index+1}`} value={check.connectionId||''} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,connectionId:event.target.value}:item))}><option value="">Select a SQL Server connection</option>{sqlConnections.map(connection=><option key={connection.id} value={connection.id}>{connection.name}</option>)}</select></label>
             </div>
             <div className="flow-query-actions"><button type="button" className="add-button flow-sample-button" disabled={busy} aria-label={`Generate Sample SQL Query for flow check ${index+1}`} onClick={()=>generateSampleQuery(index)}>Generate Sample SQL Query</button><span>Inserts a commented example that explains the @sn parameter, how results are displayed, drill-down and things to take note of. It follows the "check file exists in path" setting below; save configuration to keep it.</span></div>
-            <label className="flow-query-label">SQL Query<textarea spellCheck={false} aria-label={`SQL Query ${index+1}`} rows={6} value={check.query} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,query:event.target.value}:item))}/></label>
+            <label className="flow-query-label">SQL Query<textarea spellCheck={false} aria-label={`SQL Query ${index+1}`} rows={14} value={check.query} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,query:event.target.value}:item))}/></label>
+            <div className="flow-query-actions"><FlowQueryRun label={`Run Query for flow check ${index+1}`} name={check.name} query={check.query} connection={sqlConnections.find(connection=>connection.id===check.connectionId)} checkFileExists={check.checkFileExists} disabled={busy}/><span>Run Query and Save configuration reject direct writes to physical tables. Table variables and temporary tables are allowed. Dynamic SQL and stored procedures are not inspected.</span></div>
             <label className="flow-file-toggle"><input type="checkbox" checked={check.checkFileExists} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,checkFileExists:event.target.checked}:item))}/>check file exists in path</label>
             {check.checkFileExists&&<label className="flow-query-label">Network path<input aria-label={`File network path ${index+1}`} maxLength={200} value={check.filePath} disabled={busy} placeholder="\\server\share" onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,filePath:event.target.value}:item))}/></label>}
             {check.checkFileExists&&<label className="flow-file-toggle"><input type="checkbox" aria-label={`Use file-based impersonation ${index+1}`} checked={Boolean(check.impersonationId)} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,impersonationId:event.target.checked?(fileImpersonations[0]?.id||'__select__'):''}:item))}/>use file-based impersonation to access the path</label>}
@@ -614,6 +768,7 @@ function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {})
             {check.checkFileExists&&check.impersonationId&&<label className="flow-query-label">File-based impersonation<select aria-label={`File-based impersonation ${index+1}`} value={check.impersonationId} disabled={busy} onChange={event=>updateFlowChecks(flowChecks.map((item,i)=>i===index?{...item,impersonationId:event.target.value}:item))}><option value="__select__">Select a file-based impersonation</option>{fileImpersonations.map(account=><option key={account.id} value={account.id}>{account.name}</option>)}</select></label>}
             {check.checkFileExists&&check.impersonationId&&fileImpersonations.length===0&&<p className="flow-impersonation-hint">No file-based impersonations configured. Add one under Signals and connections → Connections first.</p>}
           </div>)}
+          </div>
           </div>
           </section>)}
           </div>
@@ -657,6 +812,12 @@ function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {})
           <div className="panel transfer-row"><div><h3>Export for another machine</h3><p>Leaves out all passwords. You enter them again after importing.</p></div><button className="cancel-button" disabled={busy} onClick={()=>exportSettings(true)}>Export without passwords</button></div>
           <div className="panel transfer-row"><div><h3>Import settings</h3><p>Replaces the settings on screen. Connections and Admin accounts on this machine are kept. Nothing is live until you save.</p></div><button className="cancel-button" disabled={busy} onClick={()=>document.getElementById('admin-import-settings').click()}>{transferState==='importing'?'Importing...':'Import settings'}</button><input id="admin-import-settings" type="file" accept=".json,application/json" aria-label="Import settings file" hidden disabled={busy} onChange={importSettings}/></div>
         </section>
+        <section className="admin-section" hidden={section!=='history'}>
+          {section==='history'&&<ConfigurationHistory/>}
+        </section>
+        <section className="admin-section" hidden={section!=='connected'}>
+          {section==='connected'&&<ConnectedUsers/>}
+        </section>
       </div>
     </div>
     {changes.length>0&&<div className="save-bar" role="region" aria-label="Unsaved changes"><div><strong>{changes.length} unsaved {changes.length===1?'change':'changes'}</strong><span>{changes.slice(-3).join('. ')}{changes.length>3?` and ${changes.length-3} more`:''}</span>{saveMessage&&<span className="save-error" role="alert">{saveMessage}</span>}</div>
@@ -678,6 +839,7 @@ function App(){
  const [route,setRoute]=useState(getRoute());
  const [access,setAccess]=useState(null);
  const [accessError,setAccessError]=useState('');
+ const [presenceError,setPresenceError]=useState('');
  useEffect(()=>{
    const controller=new AbortController();
    const load=async()=>{
@@ -692,6 +854,27 @@ function App(){
    load();
    return()=>controller.abort();
  },[]);
+ useEffect(()=>{
+   if(!access)return;
+   const controller=new AbortController();
+   let busy=false;
+   const send=async()=>{
+     if(busy)return;
+     busy=true;
+     try{
+       const response=await fetch('/api/presence',{method:'POST',cache:'no-store',signal:controller.signal});
+       if(response.status!==204)throw new Error('Unable to report this browser as connected.');
+       if(!controller.signal.aborted)setPresenceError('');
+     }catch(error){if(!controller.signal.aborted)setPresenceError(`Connected user tracking unavailable: ${error.message}`)}
+     finally{busy=false}
+   };
+   const onVisible=()=>{if(document.visibilityState==='visible')send()};
+   send();
+   const timer=setInterval(send,30000);
+   document.addEventListener('visibilitychange',onVisible);
+   window.addEventListener('online',send);
+   return()=>{controller.abort();clearInterval(timer);document.removeEventListener('visibilitychange',onVisible);window.removeEventListener('online',send)};
+ },[access]);
  useEffect(()=>watchTheme(),[]);
  const adminApi=useRef(null);
  const adminChanges=useRef({list:[],configuration:false});
@@ -727,7 +910,7 @@ function App(){
  if(!access)return <p role="status">Checking access...</p>;
  if(route==='admin'&&!access.canAdmin)return <p className="connection-result error" role="alert">You are not authorized to access the administration page.</p>;
  const page=['flow-checking','folder-monitoring','settings','admin'].includes(route)?route:'monitoring';
- return <><Landing canAdmin={access.canAdmin} adUser={access.adUser||''} page={page} adminApi={adminApi} onAdminChanges={changes=>{adminChanges.current=changes}}/>
+ return <>{presenceError&&<p className="connection-result error" role="alert">{presenceError}</p>}<Landing canAdmin={access.canAdmin} adUser={access.adUser||''} page={page} adminApi={adminApi} onAdminChanges={changes=>{adminChanges.current=changes}}/>
    {leaving&&<LeaveAdmin changes={leaving.changes} busy={savingFirst} onStay={()=>setLeaving(null)} onDiscard={leave} onSave={saveAndLeave}/>}</>;
 }
 
