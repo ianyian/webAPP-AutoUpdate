@@ -42,6 +42,7 @@ The dashboard combines enabled SQL Server, file-based, SFTP, and FTP signals. Ea
 3. Choose a time window and a layout such as **Problems first**, **By category**, or **Compact tiles**.
 4. Select the refresh icon on a tile to recheck that signal, or **Refresh all** to reload signal settings and recheck all displayed signals.
 5. To inspect a signal, select its tile. SQL signals open query results; file-based, SFTP, and FTP signals open a list of matching files.
+6. To read a signal's description, hold the mouse pointer over its tile. The tooltip also shows the full problem message and last check time.
 
 | Status | Meaning |
 |---|---|
@@ -76,7 +77,9 @@ Content search and format checks read whole files and can be resource-intensive 
 
 The current solution is **browser-driven**, not a background monitoring service. An open Monitoring page requests enabled signals on load and schedules each automatic refresh according to its configured **Tile auto-refresh** value. A value of `0` disables automatic refresh, but manual refresh remains available. A visited Monitoring page continues refreshing while the user is in Admin in the same tab.
 
-With no browser or other client requesting checks, Signal Central does not periodically check the configured databases or file sources. An open browser tab can also be delayed or suspended by the browser or device. Simultaneous identical checks within one API process can share an in-progress check, but completed results are not a persistent shared cache. Choose refresh intervals and SQL queries with the expected number of viewers and database load in mind.
+With no browser or other client requesting checks, Signal Central does not periodically check the configured databases or file sources. An open browser tab can also be delayed or suspended by the browser or device.
+
+The server shares completed SQL, FTP, SFTP and file-signal results between browsers in an in-memory cache, separately for each signal and time window. A page load or automatic refresh uses the cached result until the configured **Tile auto-refresh** interval expires; the next request checks the source again. A tile that receives an already cached result refreshes when that result expires, not after another full interval. If the interval is `0`, each page load checks the source. A manual tile refresh or **Refresh all** requests a fresh check and updates the shared result; simultaneous checks for the same signal and window share one operation. Results show the actual check time. If a check fails, the old successful result is not returned as current. Saving configuration or restarting the Node app clears the cache, and entries can be evicted early if the cache is full. File content searches and previews, Flow Checking and network folder monitoring still access their sources separately.
 
 ## Flow checking
 
@@ -204,7 +207,7 @@ Open **Admin → Signals and connections**. Choose the signal-type tab and use i
 6. Optionally select **Run Query** to execute the current query immediately and inspect its returned tables.
 7. Select **Apply**, then **Save configuration**. Return to Monitoring and verify the tile.
 
-The query can use `{ExpectedFrequencyInMin}`, `{OverdueWhenNothingInMin}`, and `'{LastUTCTimeStamp}'`. The last placeholder represents the beginning of the selected time window in UTC. Use read-only queries and restrict database permissions: queries execute on tile load or refresh, and **Run Query executes immediately**. The editor blocks some direct writes to physical tables, but cannot inspect stored procedures or dynamic SQL and is not a security boundary. Do not return data that monitoring users should not see.
+The query can use `{ExpectedFrequencyInMin}`, `{OverdueWhenNothingInMin}`, and `'{LastUTCTimeStamp}'`. The last placeholder represents the beginning of the selected time window in UTC. Use read-only queries and restrict database permissions: queries execute when a source check is needed, and **Run Query executes immediately**. The editor blocks some direct writes to physical tables, but cannot inspect stored procedures or dynamic SQL and is not a security boundary. Do not return data that monitoring users should not see.
 
 ### File-based signal
 
@@ -322,6 +325,17 @@ Edit server files only when authorized and after taking an appropriate backup; i
 5. Review paths, server names, permissions, and service identity on the destination. Select **Save configuration** to apply, or **Discard** to restore saved settings.
 
 Import replaces the settings on screen but does not itself save them. Both export types can contain sensitive configuration.
+
+## Administrator: cache usage
+
+1. Open **Admin → Cache usage**. Choose **Today**, **Last 7 days** or **Last 30 days**, and select **Refresh** to update the figures.
+2. Each row is one signal and time window. **From cache** and **Shared waits** are requests that did not start a new source check; **Source checks** are actual SQL, FTP, SFTP or folder checks.
+   **Total API requests** counts requests across the selected period. **Current cache API requests** is the number of requests answered by the current cached result; it starts again when the cache expires or the signal is checked again. Select its line chart for a detail dialog with summary cards, cache status, creation and expiry times, and charts by time, hour and weekday (server time). Hover over a chart point for its request count.
+3. To validate results, turn on **Save cache contents to the data folder**. Then, on the monitoring page, refresh the signal.
+4. Open **Admin → Files**, then the data folder's `cache-content` folder. The file shows the time window, check times, the inputs used (such as the SQL query as run) and the result. Compare it with the source soon afterwards, because source data can change.
+5. Turn the setting off when you finish. Saved files can contain query results and file names.
+
+Counts are kept for 30 days and survive restarts, although up to the last minute can be lost.
 
 ## Administrator: configuration settings history
 

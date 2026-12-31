@@ -6,6 +6,7 @@ import FlowResultTables from './ResultTables.jsx';
 import FlowQueryRun from './FlowQueryRun.jsx';
 import AppUpdate, { VersionBadge } from './AppUpdate.jsx';
 import FileBrowser from './FileBrowser.jsx';
+import CacheUsage from './CacheUsage.jsx';
 import SearchableList from './SearchableList.jsx';
 import { defaultFlowTypeId, defaultFlowTypes } from '../flow-types.mjs';
 import { sampleFlowQuery } from '../flow-sample-query.mjs';
@@ -316,7 +317,7 @@ function FolderMonitoring() {
 
 const adminSections=[
   ['Configuration',[['signals','Signals and connections'],['flows','Flow checks'],['paths','Network file paths'],['access','Who can open Admin']]],
-  ['System',[['update','Application update'],['files','Files'],['transfer','Export and import'],['history','Configuration settings history'],['connected','Connected user']]]
+  ['System',[['update','Application update'],['files','Files'],['transfer','Export and import'],['history','Configuration settings history'],['connected','Connected user'],['cache','Cache usage']]]
 ];
 
 function ConfigurationHistory() {
@@ -817,6 +818,9 @@ function Admin({adUser='',summary=null,api=null,onChanges,onSaved,onClose} = {})
         </section>
         <section className="admin-section" hidden={section!=='connected'}>
           {section==='connected'&&<ConnectedUsers/>}
+        </section>
+        <section className="admin-section" hidden={section!=='cache'}>
+          {section==='cache'&&<CacheUsage/>}
         </section>
       </div>
     </div>

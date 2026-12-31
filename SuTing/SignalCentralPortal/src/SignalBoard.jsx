@@ -23,6 +23,11 @@ const checkedText = (signal, result) => result?.checkedAt
   : 'Not checked yet';
 const source = signal => signal.type === 'sql' ? [signal.server, signal.database].filter(Boolean).join(' / ')
   : ['sftp', 'ftp'].includes(signal.type) ? `${signal.type.toUpperCase()}: ${signal.server}` : '';
+// One tooltip for the whole tile: titles on inner elements would hide the description.
+const tooltip = (signal, result, ...details) => [
+  signal.description ? `${signal.code}: ${signal.description}` : signal.code, ...details,
+  result?.checkedAt && `Checked ${new Date(result.checkedAt).toLocaleString()}`
+].filter(Boolean).join('\n');
 
 function RefreshButton({ signal, view }) {
   const refreshing = view.refreshing(signal);
@@ -39,20 +44,20 @@ function Tile({ signal, view, showSource, showGroup }) {
   const reasons = view.reasons(signal);
   const age = problem ? silence(signal, result, reasons[0], view.now) : null;
   const { rows, note } = problem || !result ? { rows:[], note:"" } : metrics(signal, result, view.hours, view.now);
+  const context = [showGroup && signal.group, showSource && source(signal)].filter(Boolean).join('. ');
   return <article className={`monitoring-tile ${statusClass(status)}${problem ? ' solid' : ''}${view.isNew(signal) ? ' is-new' : ''}${view.refreshing(signal) ? ' refreshing' : ''}`}>
-    <button className="signal-tile-main" onClick={() => view.open(signal)} aria-label={`${openLabel(signal)}, ${view.isNew(signal) ? 'new, ' : ''}${status}`}>
+    <button className="signal-tile-main" title={tooltip(signal, result, problem && reasons.join(' '), note)} onClick={() => view.open(signal)} aria-label={`${openLabel(signal)}, ${view.isNew(signal) ? 'new, ' : ''}${status}`}>
       <span className={`tile-lamp ${statusClass(status)}`}><span className="tile-type">{typeLabel(signal)}</span></span>
       <span className="tile-body">
-        <span className="tile-heading"><strong title={signal.code}>{signal.code}</strong>{view.isNew(signal) && <span><em className="new-badge">New</em></span>}</span>
-        <span className="tile-description">{signal.description}{showGroup ? `, ${signal.group}` : ''}</span>
-        {showSource && source(signal) && <span className="tile-connection">{source(signal)}</span>}
+        <span className="tile-heading"><strong>{signal.code}</strong>{view.isNew(signal) && <span><em className="new-badge">New</em></span>}</span>
+        {context && <span className="tile-connection">{context}</span>}
         <span className="tile-values">
-          {problem && reasons.length > 0 && <span className="tile-reason" title={reasons.join(' ')}>{headline(reasons[0])}</span>}
+          {problem && reasons.length > 0 && <span className="tile-reason">{headline(reasons[0])}</span>}
           {age && <span className="tile-value"><span>{age.label.replace(/^s/, 'S')}</span><b>{age.count} {age.unit}</b></span>}
           {rows.map(([name, value], index) => <span className="tile-value" key={index}><span>{name}</span><b>{value}</b></span>)}
-          {note && <span className="tile-note" title={note}>{note}</span>}
+          {note && <span className="tile-note">{note}</span>}
         </span>
-        <span className="tile-footer" title={result?.checkedAt ? new Date(result.checkedAt).toLocaleString() : undefined}>{checkedText(signal, result)}</span>
+        <span className="tile-footer">{checkedText(signal, result)}</span>
         {view.refreshing(signal) && <span className="tile-refreshing visually-hidden">Refreshing...</span>}
       </span>
     </button>
@@ -65,16 +70,16 @@ function ProblemCard({ signal, view, showSource }) {
   const result = view.result(signal), status = view.status(signal), reasons = view.reasons(signal);
   const age = silence(signal, result, reasons[0], view.now);
   return <article className={`monitoring-tile problem-card solid ${statusClass(status)}${view.isNew(signal) ? ' is-new' : ''}${view.refreshing(signal) ? ' refreshing' : ''}`}>
-    <button className="signal-tile-main" onClick={() => view.open(signal)} aria-label={`${openLabel(signal)}, ${view.isNew(signal) ? 'new, ' : ''}${status}`}>
+    <button className="signal-tile-main" title={tooltip(signal, result, reasons.join(' '))} onClick={() => view.open(signal)} aria-label={`${openLabel(signal)}, ${view.isNew(signal) ? 'new, ' : ''}${status}`}>
       <span className={`tile-lamp ${statusClass(status)}`}><span className="tile-type">{typeLabel(signal)}</span></span>
       <span className="tile-body">
-        <span className="tile-heading"><strong title={signal.code}>{signal.code}</strong><span>{view.isNew(signal) && <em className="new-badge">New</em>}{status}</span></span>
-        <span className="tile-description">{[signal.description, showSource && source(signal)].filter(Boolean).join('. ')}</span>
+        <span className="tile-heading"><strong>{signal.code}</strong><span>{view.isNew(signal) && <em className="new-badge">New</em>}{status}</span></span>
+        {showSource && source(signal) && <span className="tile-connection">{source(signal)}</span>}
         <span className="problem-facts">
-          <span className="tile-reason" title={reasons.join(' ')}>{headline(reasons[0]) || status}</span>
+          <span className="tile-reason">{headline(reasons[0]) || status}</span>
           {age && <span className="problem-age">{age.count} {age.unit}<small>{age.label}</small></span>}
         </span>
-        <span className="tile-footer" title={result?.checkedAt ? new Date(result.checkedAt).toLocaleString() : undefined}>{checkedText(signal, result)}</span>
+        <span className="tile-footer">{checkedText(signal, result)}</span>
         {view.refreshing(signal) && <span className="tile-refreshing visually-hidden">Refreshing...</span>}
       </span>
     </button>

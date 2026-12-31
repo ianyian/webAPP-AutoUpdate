@@ -243,9 +243,53 @@ their configured interval; zero disables automatic refresh. Refresh all also
 reloads the saved signal configuration. The time selector filters the WIP file
 count by file creation time and supplies the SQL query's `{LastUTCTimeStamp}`
 placeholder; it does not change file health rules or the file list.
+
+The Node process keeps an on-demand, in-memory result cache shared by browsers for SQL,
+FTP, SFTP and file-based signals. A page load or automatic refresh uses a result for the
+same signal and time window until its tile auto-refresh interval expires; the next request
+then runs a new check. With auto-refresh set to zero, each page load checks the source.
+Cached responses carry the time left in `X-Cache-Expires-In-Ms`, and the browser refreshes
+the tile when that time is up rather than after another full interval.
+Manual tile refresh and Refresh all request fresh checks and update the cache. Concurrent
+requests for the same check share it, including manual refreshes while a check is running.
+Results include the original check time. Failed checks are not replaced with old successful
+results. Saving configuration clears the cache; restarting Node also clears it. Cache entries
+are bounded and may be evicted early, causing another source check. File viewing and content
+search, Flow Checking and network folder monitoring are not covered by this cache.
+No signal checks run on a schedule when browsers are not requesting them.
+
+**Admin → Cache usage** (Portal Admins only) shows, per signal and time window: API
+requests, requests served from the cache, requests that shared a running check, source
+checks (with manual refreshes), errors, the current cache entry and the content file.
+Choose Today, the last 7 days or the last 30 days. Only requests that reach a signal check
+are counted.
+
+**Total API requests** counts requests across the selected period.
+**Current cache API requests** counts the requests answered by the current cache entry. It restarts
+with each new source check (including a manual refresh), shows 0 once the entry expires, and
+shows **Caching disabled** for signals whose auto-refresh is 0. Its small line chart follows
+the chosen period (by hour for Today, otherwise by day); select it for requests over time,
+usage by hour and usage by weekday, in server local time. The detail dialog includes summary
+cards, cache status and timestamps, labelled axes and request counts on hovering over chart points.
+Requests counted before hourly
+history was introduced appear in daily figures only. The page refreshes every 30 seconds
+while open; viewing it never runs a source check.
+
+Counts are kept for 30 days in `cache-usage.json` in the data folder, written
+once a minute, so up to a minute of counts can be lost when the Node app stops.
+**Save cache contents to the data folder** is off by default. When on, each completed
+source check writes `cache-content\<type>-<code>-<hash>-<hours>h.json` in the background,
+replacing the previous file for that signal and window. It holds the check times, the
+inputs (SQL query as run, or paths, pattern and window start) and the returned result, and
+never connection credentials. Treat these files as sensitive. Files older than 30 days are
+removed. Admin → Files can open them up to 2 MB each.
+
 Red, amber and grey tiles are Failed, Overdue and Unknown. OK tiles are white with a green
 lamp, so problems stand out; every status also has its own symbol. The saved tile colour is
 kept in the configuration but no longer shown.
+
+To save space, tiles do not show the signal description. Hold the mouse pointer over a tile to
+see it, with the full problem message and last check time. Find signal still searches descriptions.
 
 A SQL message made only of name and number pairs, such as `NACK: 1 Completed: 54`, is shown as
 rows on the tile. When a message ends with an age in hours (`... since 621 hours ago`), the age
@@ -259,6 +303,9 @@ this browser. Lists that do not fit are split into pages that turn by themselves
 bar: problems stay longer than OK signals. On a wide window a page always fits without scrolling
 and holds at most the number of signals chosen in Settings (30), fewer when the text would become
 too small. Pages pause while someone points at a signal, types, or has a signal open.
+
+The monitoring page reserves vertical scrollbar space so tile columns stay stable near the
+viewport boundary, including at enlarged browser zoom.
 
 When a signal becomes a problem while the page is open, the pages jump to it, here and in TV mode.
 It comes first and is labelled **New** for 5 minutes. Problems that already existed when the page
@@ -285,8 +332,8 @@ stored per browser. The current look, light and dark, is in `src/design.css`, wh
 change colours there. `src/theme-dark.css` is generated from the older rules in `src/styles.css`;
 after changing colours in `styles.css`, run `npm run theme:dark` and commit both files.
 
-Each enabled SQL Server tile executes its configured SQL query using the saved
-SQL Server connection when it loads or refreshes. Every exact occurrence of
+Each enabled SQL Server tile uses its configured SQL query and saved connection when
+a source check is required, as described above. Every exact occurrence of
 `{ExpectedFrequencyInMin}` and `{OverdueWhenNothingInMin}` is replaced with the
 corresponding configured whole-minute value (including zero) before execution.
 For example, `SET @ExpectedFrequencyInMin = {ExpectedFrequencyInMin};` uses
@@ -303,7 +350,7 @@ The first row of the first result table must contain `Status` (one of `OK`,
 The returned status and message are displayed on the tile. Missing columns,
 an empty table, invalid status values, and execution failures produce an
 Unknown tile with an error. File and SQL signal codes may be the same.
-SQL queries must be safe to run on refresh: they can have side effects and run
+SQL queries must be safe to run during checks: they can have side effects and run
 with the connection account's permissions. The query determines how the time
 window and other supplied settings affect its results and status.
 Click a SQL tile to view all result tables from its latest refresh, including

@@ -155,6 +155,7 @@ test('Flow Checking and Folder monitoring fill the available workspace at wide v
 test('Monitoring automatically refreshes enabled intervals and keeps manual tiles idle', async ({ page }) => {
   await page.clock.install();
   const requests = { AUTO: 0, MANUAL: 0 };
+  const queryStrings = { AUTO: [], MANUAL: [] };
   let finishAutoRefresh;
   await page.route('**/api/monitoring', route => route.fulfill({ json: ['AUTO', 'MANUAL'].map(code => ({
     code, description: code, group: 'ERP', direction: 'Inbound', tileOrder: 0, colour: '#315d88', autoRefresh: code === 'AUTO' ? 1 : 0
@@ -162,6 +163,7 @@ test('Monitoring automatically refreshes enabled intervals and keeps manual tile
   await page.route('**/api/monitoring/*?hours=*', async route => {
     const code = new URL(route.request().url()).pathname.split('/').pop();
     requests[code]++;
+    queryStrings[code].push(new URL(route.request().url()).searchParams.get('refresh'));
     if (code === 'AUTO' && requests[code] === 2) await new Promise(resolve => { finishAutoRefresh = resolve; });
     return route.fulfill({ json: { status: 'OK', count: 0, latest: null, checkedAt: new Date().toISOString(), reasons: [], paths: [] } });
   });
@@ -179,6 +181,33 @@ test('Monitoring automatically refreshes enabled intervals and keeps manual tile
   expect(requests.MANUAL).toBe(1);
   await page.getByRole('button', { name: 'Refresh MANUAL' }).click();
   await expect.poll(() => requests.MANUAL).toBe(2);
+  expect(queryStrings.AUTO).toEqual([null, null]);
+  expect(queryStrings.MANUAL).toEqual([null, '1']);
+  await page.getByRole('button', { name:'Refresh all' }).click();
+  await expect.poll(() => requests).toEqual({ AUTO:3, MANUAL:3 });
+  expect(queryStrings.AUTO[2]).toBe('1');
+  expect(queryStrings.MANUAL[2]).toBe('1');
+  await page.getByLabel('Time window').selectOption('6');
+  await expect.poll(() => requests).toEqual({ AUTO:4, MANUAL:4 });
+  expect(queryStrings.AUTO[3]).toBeNull();
+  expect(queryStrings.MANUAL[3]).toBeNull();
+});
+
+test('Monitoring refreshes a tile when its cached server result expires', async ({ page }) => {
+  await page.clock.install();
+  let requests = 0;
+  await page.route('**/api/monitoring', route => route.fulfill({ json:[
+    { code:'AGED', description:'Aged', group:'ERP', direction:'Inbound', tileOrder:0, colour:'#315d88', autoRefresh:5 }
+  ] }));
+  await page.route('**/api/monitoring/AGED?hours=*', route => {
+    requests++;
+    return route.fulfill({ headers:{ 'X-Cache-Expires-In-Ms':requests === 1 ? '60000' : '300000' },
+      json:{ status:'OK', count:0, latest:null, checkedAt:new Date().toISOString(), reasons:[], paths:[] } });
+  });
+  await page.goto(`${url}/#/monitoring`);
+  await expect(page.getByRole('button', { name:'Open AGED files' })).toHaveAccessibleName(/, OK$/);
+  await page.clock.fastForward(61000);
+  await expect.poll(() => requests).toBe(2);
 });
 
 test('Monitoring shows independent refresh indicators for file and SQL tiles', async ({ page }) => {
@@ -195,8 +224,8 @@ test('Monitoring shows independent refresh indicators for file and SQL tiles', a
   await page.route('**/api/monitoring-sql/ITEM?hours=*', delay('sql'));
   const success = { json: { status:'OK', count:1, latest:null, checkedAt:new Date().toISOString(), reasons:[], paths:[] } };
   await page.goto(`${url}/#/monitoring`);
-  const file = page.locator('.monitoring-tile').filter({ hasText:'File signal' });
-  const sql = page.locator('.monitoring-tile').filter({ hasText:'SQL signal' });
+  const file = page.locator('.monitoring-tile').filter({ has:page.locator('[title*="File signal"]') });
+  const sql = page.locator('.monitoring-tile').filter({ has:page.locator('[title*="SQL signal"]') });
   await expect(file.locator('.tile-refreshing')).toBeVisible();
   await expect(sql.locator('.tile-refreshing')).toBeVisible();
   await expect(file.getByRole('status')).toHaveText('Refreshing ITEM file signal');
@@ -333,7 +362,7 @@ test('Monitoring displays SQL and file signals with the same code independently'
   });
   await page.goto(`${url}/#/monitoring`);
   const file = page.getByRole('button', { name:'Open ITEM files' });
-  const sql = page.locator('.monitoring-tile').filter({ hasText:'SQL signal' });
+  const sql = page.locator('.monitoring-tile').filter({ has:page.locator('[title*="SQL signal"]') });
   await expect(file).toHaveAccessibleName(/, OK$/);
   await expect(file).toContainText('In WIP, last 24 h1');
   await expect(sql).toContainText('SQL out');
@@ -436,6 +465,39 @@ test('Monitoring reads configured files through the real API', async ({ page }) 
   } finally {
     if (original) await writeFile(configurationFile, original);
     else await rm(configurationFile, { force: true });
+  }
+});
+
+test('Browsers share file signal results and manual refreshes update the server cache', async ({ page }) => {
+  let original;
+  try { original = await readFile(configurationFile); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const folder = join(directory, 'monitoring-shared-cache');
+  await mkdir(folder, { recursive:true });
+  await writeFile(join(folder, 'one.txt'), 'one');
+  const signal = { ...newFileSignal(), code:'SHARED', pattern:'*.txt', format:'TXT', frequency:0, maxWip:0, overdue:0, autoRefresh:60,
+    paths:[{ role:'WIP / Active', path:folder, subfolders:false }] };
+  await writeFile(configurationFile, JSON.stringify({ connection:{ timeout:1 }, paths:[], flowChecks:[], fileSignals:[signal] }));
+  const other = await page.context().newPage();
+  try {
+    await page.goto(`${url}/#/monitoring`);
+    await expect(page.getByRole('button', { name:'Open SHARED files' })).toContainText('In WIP, last 24 h1');
+    await writeFile(join(folder, 'two.txt'), 'two');
+    await other.goto(`${url}/#/monitoring`);
+    await expect(other.getByRole('button', { name:'Open SHARED files' })).toContainText('In WIP, last 24 h1');
+    await page.getByRole('button', { name:'Refresh SHARED' }).click();
+    await expect(page.getByRole('button', { name:'Open SHARED files' })).toContainText('In WIP, last 24 h2');
+    await other.reload();
+    await expect(other.getByRole('button', { name:'Open SHARED files' })).toContainText('In WIP, last 24 h2');
+    await writeFile(join(folder, 'three.txt'), 'three');
+    await other.getByRole('button', { name:'Refresh all' }).click();
+    await expect(other.getByRole('button', { name:'Open SHARED files' })).toContainText('In WIP, last 24 h3');
+    await page.reload();
+    await expect(page.getByRole('button', { name:'Open SHARED files' })).toContainText('In WIP, last 24 h3');
+  } finally {
+    await other.close();
+    if (original) await writeFile(configurationFile, original);
+    else await rm(configurationFile, { force:true });
   }
 });
 
@@ -1167,7 +1229,7 @@ test('Admin is available on workspace pages with temporary open access', async (
   }
   await page.goto(`${url}/#/admin`);
   await expect(page.getByRole('heading', { name: 'Administration' })).toBeVisible();
-  await expect(page.locator('.admin-nav button')).toHaveCount(9);
+  await expect(page.locator('.admin-nav button')).toHaveCount(10);
 });
 
 test('Flow types group Admin checks and select workspace execution', async ({ page }) => {
@@ -1337,6 +1399,63 @@ test('Configuration settings history groups saves, shows details and filters all
     await expect(section.getByRole('status')).toContainText('No configuration history match');
     await search.clear();
     await expect(rows).toHaveCount(2);
+  } finally {
+    if (original) await writeFile(configurationFile, original);
+    else await rm(configurationFile, { force:true });
+  }
+});
+
+test('Admin Cache usage shows real request counts and turns on content saving', async ({ page }) => {
+  let original;
+  try { original = await readFile(configurationFile); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const watched = join(directory, 'cache-usage-signal');
+  await mkdir(watched, { recursive:true });
+  try {
+    await writeFile(configurationFile, JSON.stringify({ connection:{timeout:30}, paths:[], flowChecks:[], fileSignals:[
+      { ...newFileSignal(), code:'CACHED', pattern:'*.txt', autoRefresh:5, paths:[{ role:'WIP / Active', path:watched, subfolders:false }] }
+    ] }));
+    const check = async () => expect((await page.request.get(`${url}/api/monitoring/CACHED?hours=24`)).status()).toBe(200);
+    await check();
+    await check();
+    await page.goto(`${url}/#/admin`);
+    await openSection(page, 'Cache usage');
+    const section = page.locator('.admin-section:visible');
+    await expect(section.getByRole('columnheader', { name:'Total API requests', exact:true })).toBeVisible();
+    await expect(section.getByRole('columnheader', { name:'Current cache API requests', exact:true })).toBeVisible();
+    const row = section.locator('.cache-usage-table tbody tr').filter({ hasText:'CACHED' });
+    await expect(row.locator('td')).toContainText(['CACHEDFile, last 24 hours', '2', '1', '0', '1', '0', '2', 'Until', '—']);
+    await row.getByRole('button', { name:'Request charts for CACHED, File, last 24 hours' }).click();
+    const charts = page.getByRole('dialog');
+    await expect(charts.locator('.cache-metrics > div').first()).toContainText('Current cache API requests2');
+    await expect(charts.locator('.cache-metrics > div').nth(1)).toContainText('Total API requests2');
+    await expect(charts.getByRole('region', { name:'Cache entry details' })).toContainText('Active');
+    await expect(charts.getByRole('img', { name:'Requests over time' })).toBeVisible();
+    await expect(charts.locator('.cache-line circle title').last()).toContainText('2 API requests');
+    await expect(charts.locator('.cache-bars').first().locator('li')).toHaveCount(24);
+    await page.screenshot({ path:'test-results/cache-usage-charts.png' });
+    await page.evaluate(()=>document.documentElement.dataset.theme='dark');
+    await page.screenshot({ path:'test-results/cache-usage-charts-dark.png' });
+    await charts.locator('.cache-bars').last().scrollIntoViewIfNeeded();
+    await page.screenshot({ path:'test-results/cache-usage-charts-breakdown.png' });
+    await page.setViewportSize({ width:600, height:800 });
+    expect(await charts.evaluate(element=>element.scrollWidth<=element.clientWidth)).toBe(true);
+    await page.screenshot({ path:'test-results/cache-usage-charts-mobile.png' });
+    await page.setViewportSize({ width:1280, height:720 });
+    await page.evaluate(()=>document.documentElement.dataset.theme='light');
+    await charts.getByRole('button', { name:'Close' }).click();
+    await expect(charts).toHaveCount(0);
+    const save = section.getByLabel('Save cache contents to the data folder');
+    await expect(save).not.toBeChecked();
+    await save.click();
+    await expect(save).toBeChecked();
+    expect((await page.request.get(`${url}/api/monitoring/CACHED?hours=24&refresh=1`)).status()).toBe(200);
+    await expect.poll(async () => {
+      await section.getByRole('button', { name:'Refresh', exact:true }).click();
+      return row.locator('td').last().textContent();
+    }).toContain('cache-content/file-CACHED-');
+    await page.screenshot({ path:'test-results/cache-usage.png', fullPage:true });
+    await save.click();
+    await expect(save).not.toBeChecked();
   } finally {
     if (original) await writeFile(configurationFile, original);
     else await rm(configurationFile, { force:true });

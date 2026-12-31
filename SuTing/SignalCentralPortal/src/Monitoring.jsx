@@ -142,6 +142,8 @@ export default function Monitoring({ active = true, reload = 0, onSummary } = {}
   const [selected, setSelected] = useState(null);
   const [generation, setGeneration] = useState(0);
   const refreshers = useRef({});
+  const loadedGeneration = useRef(0);
+  const forceNextLoad = useRef(false);
   const [now, setNow] = useState(Date.now());
   const [displayMode, setDisplayMode] = useState(() => localStorage.getItem(DISPLAY_MODE_KEY) === 'on');
   const [layout, setLayout] = useState(readLayout);
@@ -196,7 +198,12 @@ export default function Monitoring({ active = true, reload = 0, onSummary } = {}
     const controller = new AbortController();
     setLoading(true); setError('');
     fetch('/api/monitoring', { cache: 'no-store', signal: controller.signal }).then(jsonResponse)
-      .then(data => { if (!Array.isArray(data)) throw new Error('Invalid monitoring signal list.'); setSignals(data); })
+      .then(data => {
+        if (!Array.isArray(data)) throw new Error('Invalid monitoring signal list.');
+        forceNextLoad.current = generation !== loadedGeneration.current;
+        loadedGeneration.current = generation;
+        setSignals(data);
+      })
       .catch(error => { if (!controller.signal.aborted) setError(error.message); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
@@ -205,6 +212,8 @@ export default function Monitoring({ active = true, reload = 0, onSummary } = {}
     const controller = new AbortController();
     const timers = new Map();
     const busy = new Set();
+    const force = forceNextLoad.current;
+    forceNextLoad.current = false;
     setResults({});
     // Another time window can change a status by itself; that is not a new problem.
     if (history.current.hours !== hours) { history.current = { hours, statuses: {} }; setNewSince({}); }
@@ -214,15 +223,21 @@ export default function Monitoring({ active = true, reload = 0, onSummary } = {}
       statuses[key] = remember(statuses[key], status);
     };
     setRefreshing({});
-    const load = async signal => {
+    const load = async (signal, manual = false) => {
       const key = signalKey(signal);
       if (busy.has(key)) return;
       busy.add(key);
       setRefreshing(current => ({ ...current, [key]: true }));
       clearTimeout(timers.get(key));
+      let delay = signal.autoRefresh * 60000;
       try {
-        const url = signal.type === 'sql' ? `/api/monitoring-sql/${encodeURIComponent(signal.code)}?hours=${hours}` : `${filesApi(signal)}/${encodeURIComponent(signal.code)}?hours=${hours}`;
-        const data = await fetch(url, { cache: 'no-store', signal: controller.signal }).then(jsonResponse);
+        const base = signal.type === 'sql' ? `/api/monitoring-sql/${encodeURIComponent(signal.code)}` : `${filesApi(signal)}/${encodeURIComponent(signal.code)}`;
+        const url = `${base}?hours=${hours}${manual ? '&refresh=1' : ''}`;
+        const response = await fetch(url, { cache: 'no-store', signal: controller.signal });
+        // The result may already be old in the server cache: ask again when it expires there.
+        const expiresIn = response.headers.get('x-cache-expires-in-ms');
+        if (expiresIn !== null) delay = Math.min(delay, Math.max(Number(expiresIn), 1000));
+        const data = await jsonResponse(response);
         if (!controller.signal.aborted) { setResults(current => ({ ...current, [key]: data })); track(key, data.status); }
       } catch (error) {
         if (!controller.signal.aborted) { setResults(current => ({ ...current, [key]: { status: 'Unknown', reasons: [error.message], count: null, paths: null, resultSets: error.resultSets, checkedAt: error.checkedAt } })); track(key, 'Unknown'); }
@@ -234,12 +249,12 @@ export default function Monitoring({ active = true, reload = 0, onSummary } = {}
             delete next[key];
             return next;
           });
-          if (signal.autoRefresh > 0) timers.set(key, setTimeout(() => load(signal), signal.autoRefresh * 60000));
+          if (signal.autoRefresh > 0) timers.set(key, setTimeout(() => load(signal), delay));
         }
       }
     };
-    refreshers.current = Object.fromEntries(signals.map(signal => [signalKey(signal), () => load(signal)]));
-    signals.forEach(load);
+    refreshers.current = Object.fromEntries(signals.map(signal => [signalKey(signal), () => load(signal, true)]));
+    signals.forEach(signal => load(signal, force));
     return () => { controller.abort(); timers.forEach(clearTimeout); refreshers.current = {}; };
   }, [signals, hours]);
   const statusOf = signal => results[signalKey(signal)]?.status || 'Not loaded';
@@ -272,7 +287,7 @@ export default function Monitoring({ active = true, reload = 0, onSummary } = {}
     onPointerLeave={() => { pointing.current = 0; }}
     onKeyDown={() => { pointing.current = Date.now(); }}>
     <div className="page-heading"><div><h1>{summary}</h1><p>Select a signal to see its files or query results.</p></div>
-      <div className="signals-controls"><input type="search" aria-label="Find signal" value={query} onChange={event => setQuery(event.target.value)} placeholder="Find signal"/><select aria-label="Time window" value={hours} onChange={event => setHours(Number(event.target.value))}><option value={1}>Last hour</option><option value={6}>Last 6 hours</option><option value={24}>Last 24 hours</option><option value={168}>Last 7 days</option><option value={720}>Last 30 days</option></select><select aria-label="Dashboard layout" value={layout} onChange={event => setLayout(event.target.value)}>{layouts.map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select><button className="cancel-button" onClick={() => setGeneration(value => value + 1)}><BoardIcon name="refresh"/>Refresh all</button><button className="save-button" onClick={() => showTv(true)} title="Fill the screen for a TV"><BoardIcon name="tv"/>TV mode</button></div>
+      <div className="signals-controls"><input type="search" aria-label="Find signal" value={query} onChange={event => setQuery(event.target.value)} placeholder="Find signal"/><select aria-label="Time window" value={hours} onChange={event => setHours(Number(event.target.value))}><option value={1}>Last hour</option><option value={6}>Last 6 hours</option><option value={24}>Last 24 hours</option><option value={168}>Last 7 days</option></select><select aria-label="Dashboard layout" value={layout} onChange={event => setLayout(event.target.value)}>{layouts.map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select><button className="cancel-button" onClick={() => setGeneration(value => value + 1)}><BoardIcon name="refresh"/>Refresh all</button><button className="save-button" onClick={() => showTv(true)} title="Fill the screen for a TV"><BoardIcon name="tv"/>TV mode</button></div>
     </div>
     {error && <p className="connection-result error" role="alert">{error}</p>}
     {loading && <p role="status">Loading signals...</p>}
